@@ -10,6 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/scan"
 )
@@ -401,6 +406,175 @@ func TestAppleProtectedFilesOnCaseSensitiveVolume(t *testing.T) {
 	}
 }
 
+// hostServer starts an HTTP server on the Mac that answers 200. It returns
+// the port and a cleanup.
+func hostServer(t *testing.T, bind string) (int, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", bind+":0")
+	if err != nil {
+		t.Fatalf("listening on %s: %v", bind, err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "host\n")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().(*net.TCPAddr).Port, func() { _ = srv.Close() }
+}
+
+// peerServer starts a container on the default network with a live HTTP
+// server and returns its address.
+func peerServer(t *testing.T) string {
+	t.Helper()
+	name := fmt.Sprintf("asb-it-peer-%d", time.Now().UnixNano())
+	if out, err := exec.Command("container", "run", "-d", "--name", name,
+		"python:3.12-slim", "python", "-m", "http.server", "8080", "--bind", "0.0.0.0").CombinedOutput(); err != nil {
+		t.Fatalf("peer container: %v\n%s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("container", "delete", "--force", name).Run() })
+	addr := ""
+	for range 100 {
+		var cs []struct {
+			ID     string `json:"id"`
+			Status struct {
+				Networks []struct {
+					IPv4 string `json:"ipv4Address"`
+				} `json:"networks"`
+			} `json:"status"`
+		}
+		out, _ := exec.Command("container", "list", "--all", "--format", "json").Output()
+		_ = json.Unmarshal(out, &cs)
+		for _, c := range cs {
+			if c.ID == name && len(c.Status.Networks) > 0 {
+				addr, _, _ = strings.Cut(c.Status.Networks[0].IPv4, "/")
+			}
+		}
+		// Do not probe from the host: the test binary is not trusted by
+		// macOS's application firewall. The peer proves itself inside its
+		// own network namespace instead.
+		if addr != "" {
+			probe := exec.Command("container", "exec", name, "python", "-c",
+				"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)")
+			if probe.Run() == nil {
+				return addr
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("peer %s never answered on %s:8080", name, addr)
+	return ""
+}
+
+// curlCode is a shell fragment printing "name=<http code>" on success and
+// "name=blocked" on any curl failure.
+func curlCode(name, url string, extra ...string) string {
+	return fmt.Sprintf(`if curl -sS %s -o /dev/null -w '%%{http_code}' --fail '%s' >/tmp/%s.out 2>/tmp/%s.err; then echo "%s=$(cat /tmp/%s.out)"; else echo "%s=blocked"; fi`,
+		strings.Join(extra, " "), url, name, name, name, name, name)
+}
+
+// curlProbe prints the curl exit code, HTTP code and stderr so a test can
+// tell an nftables reject (curl 7, "No route to host") from vmnet's
+// accept-then-close (curl 52/56, "Empty reply from server").
+func curlProbe(name, url string, extra ...string) string {
+	return fmt.Sprintf(`curl -sS %s -o /tmp/%s.out -w '%%{http_code}' '%s' >/tmp/%s.code 2>/tmp/%s.err; rc=$?; echo "%s_rc=$rc"; echo "%s_code=$(cat /tmp/%s.code)"; echo "%s_err=$(cat /tmp/%s.err)"`,
+		strings.Join(extra, " "), name, url, name, name, name, name, name, name, name)
+}
+
+func TestAppleRestrictedNetwork(t *testing.T) {
+	cfg := "network = \"restricted\"\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+
+	gwPort, closeGW := hostServer(t, "0.0.0.0")
+	defer closeGW()
+	peer := peerServer(t)
+
+	var lanPort int
+	var lanIP string
+	var closeLAN func()
+	for _, p := range hostAddrs(t) {
+		if p.Addr().Is4() && !p.Addr().IsLoopback() && !p.Contains(netip.MustParseAddr("192.168.64.1")) {
+			if port, closeFn, err := tryHostServer(p.Addr().String()); err == nil {
+				lanPort, lanIP, closeLAN = port, p.Addr().String(), closeFn
+				break
+			}
+		}
+	}
+	if closeLAN != nil {
+		defer closeLAN()
+	}
+
+	var ula string
+	for _, p := range hostAddrs(t) {
+		if p.Addr().Is6() && netip.MustParsePrefix("fc00::/7").Contains(p.Addr()) && !p.Addr().IsLinkLocalUnicast() {
+			if port, closeFn, err := tryHostServer("[" + p.Addr().String() + "]"); err == nil {
+				ula = fmt.Sprintf("[%s]:%d", p.Addr().String(), port)
+				defer closeFn()
+				break
+			}
+		}
+	}
+
+	script := curlCode("https", "https://example.com", "-m 15") + "\n" +
+		curlProbe("gw", fmt.Sprintf("http://192.168.64.1:%d/", gwPort), "-m 3") + "\n" +
+		curlCode("peer", fmt.Sprintf("http://%s:8080/", peer), "-m 5")
+	if lanPort != 0 {
+		script += "\n" + curlCode("lan", fmt.Sprintf("http://%s:%d/", lanIP, lanPort), "-m 3")
+	}
+	if ula != "" {
+		script += "\n" + curlCode("ula", "http://"+ula+"/", "-m 3", "-g")
+	}
+	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	if !strings.HasPrefix(got, "https=200\n") || !strings.Contains(got, "peer=blocked\n") {
+		t.Errorf("restricted network:\n%s", got)
+	}
+	// The gateway is rejected by nftables: curl fails fast with EHOSTUNREACH
+	// before vmnet can accept and close the connection. If the reject rule
+	// were missing, this would look like open mode (empty reply, rc 52).
+	if !strings.Contains(got, "gw_rc=7\n") || strings.Contains(got, "Empty reply") {
+		t.Errorf("gateway was not rejected before vmnet accepted it:\n%s", got)
+	}
+	if lanPort != 0 && !strings.Contains(got, "lan=blocked\n") {
+		t.Errorf("LAN address was not blocked:\n%s", got)
+	}
+	if ula != "" && !strings.Contains(got, "ula=blocked\n") {
+		t.Errorf("ULA address was not blocked:\n%s", got)
+	}
+}
+
+func TestAppleAllowlistNetwork(t *testing.T) {
+	cfg := "network = \"allowlist\"\nallow_domains = [\"example.com\"]\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	peer := peerServer(t)
+
+	script := curlCode("allowed", "https://example.com", "-m 15") + "\n" +
+		curlCode("denied", "https://wikipedia.org", "-m 10") + "\n" +
+		curlCode("peer", fmt.Sprintf("http://%s:8080/", peer), "-m 3")
+	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	if want := "allowed=200\ndenied=blocked\npeer=blocked\n"; got != want {
+		t.Errorf("allowlist network:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestAppleOpenNetwork(t *testing.T) {
+	e := newAppleProject(t)
+	peer := peerServer(t)
+	gwPort, closeGW := hostServer(t, "0.0.0.0")
+	defer closeGW()
+	// vmnet accepts the TCP connection to the gateway and closes it before
+	// the Mac's listener sees a request, so a non-DNS port gets an empty
+	// reply rather than a connect failure. This is the contrast that makes
+	// the restricted-mode gateway assertion meaningful.
+	script := curlCode("https", "https://example.com", "-m 15") + "\n" +
+		curlCode("peer", fmt.Sprintf("http://%s:8080/", peer), "-m 5") + "\n" +
+		curlProbe("gw", fmt.Sprintf("http://192.168.64.1:%d/", gwPort), "-m 3")
+	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	if !strings.HasPrefix(got, "https=200\npeer=200\n") {
+		t.Errorf("open network:\n%s", got)
+	}
+	if !strings.Contains(got, "gw_rc=52\n") && !strings.Contains(got, "gw_rc=56\n") {
+		t.Errorf("gateway did not show vmnet's accept-then-close in open mode:\n%s", got)
+	}
+}
+
 func mustHomeDir(t *testing.T) string {
 	t.Helper()
 	root, err := os.MkdirTemp(os.Getenv("HOME"), ".asb-it-")
@@ -409,4 +583,25 @@ func mustHomeDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	return root
+}
+
+func hostAddrs(t *testing.T) []netip.Prefix {
+	t.Helper()
+	as, err := initd.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return as
+}
+
+func tryHostServer(bind string) (int, func(), error) {
+	ln, err := net.Listen("tcp", bind+":0")
+	if err != nil {
+		return 0, nil, err
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "host\n")
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().(*net.TCPAddr).Port, func() { _ = srv.Close() }, nil
 }

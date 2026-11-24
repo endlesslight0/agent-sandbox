@@ -43,6 +43,9 @@ const (
 
 // NetInputs are what _init reads from the container before building rules.
 type NetInputs struct {
+	// Profile selects the DNS forwarder: "" or "pasta" on Linux (169.254/16),
+	// "vmnet" on macOS (the gateway, 192.168.64.1).
+	Profile    string
 	Resolvers  []netip.Addr   // nameservers from /etc/resolv.conf
 	OnLink     []netip.Prefix // prefixes of every interface except lo
 	AllowCIDRs []netip.Prefix // allow_cidrs
@@ -98,6 +101,11 @@ var privateSet = mustPrefixes(
 // pastaDNS is where pasta forwards DNS; only resolvers in it are reachable.
 var pastaDNS = netip.MustParsePrefix("169.254.0.0/16")
 
+// vmnetGateway is the Mac's address on vmnet's default network; it is also
+// the DNS forwarder. Containers reach each other on 192.168.64.0/24, so only
+// port 53 to this address is accepted before the private-range rejects.
+var vmnetGateway = netip.MustParseAddr("192.168.64.1")
+
 // ndpTypes are the ICMPv6 neighbor discovery messages IPv6 needs to work.
 // Dropping ff00::/8 and fe80::/10 would otherwise block them. They cannot
 // carry data to the LAN, and pasta answers them itself.
@@ -115,14 +123,9 @@ func mustPrefixes(ss ...string) []netip.Prefix {
 // lo, NDP, DNS to pasta's resolver, allow_cidrs, then reject the private
 // set, the on-link prefixes and the host's own addresses and prefixes. The chain policy accepts everything else.
 func RestrictedRules(in NetInputs) ([]Rule, error) {
-	var dns []netip.Addr
-	for _, r := range in.Resolvers {
-		if r.Is4() && pastaDNS.Contains(r) && !slices.Contains(dns, r) {
-			dns = append(dns, r)
-		}
-	}
-	if len(dns) == 0 {
-		return nil, fmt.Errorf("no link-local nameserver (pasta's DNS forwarder) in resolv.conf among %v", in.Resolvers)
+	dns, err := dnsForwarders(in)
+	if err != nil {
+		return nil, err
 	}
 
 	rules := []Rule{{OIF: "lo", Verdict: Accept}}
@@ -150,6 +153,35 @@ func RestrictedRules(in NetInputs) ([]Rule, error) {
 		rules = append(rules, Rule{Dst: p, Verdict: Reject})
 	}
 	return rules, nil
+}
+
+// dnsForwarders selects the nameservers whose port 53 is reachable. It fails
+// closed: no forwarder means no rules, and no session.
+func dnsForwarders(in NetInputs) ([]netip.Addr, error) {
+	var dns []netip.Addr
+	switch in.Profile {
+	case "", "pasta":
+		for _, r := range in.Resolvers {
+			if r.Is4() && pastaDNS.Contains(r) && !slices.Contains(dns, r) {
+				dns = append(dns, r)
+			}
+		}
+		if len(dns) == 0 {
+			return nil, fmt.Errorf("no link-local nameserver (pasta's DNS forwarder) in resolv.conf among %v", in.Resolvers)
+		}
+	case "vmnet":
+		for _, r := range in.Resolvers {
+			if r == vmnetGateway && !slices.Contains(dns, r) {
+				dns = append(dns, r)
+			}
+		}
+		if len(dns) == 0 {
+			return nil, fmt.Errorf("no vmnet gateway nameserver (%s) in resolv.conf among %v", vmnetGateway, in.Resolvers)
+		}
+	default:
+		return nil, fmt.Errorf("unknown network profile %q", in.Profile)
+	}
+	return dns, nil
 }
 
 // AllowlistRules builds the allowlist-mode rules (spec 4.4): loopback and

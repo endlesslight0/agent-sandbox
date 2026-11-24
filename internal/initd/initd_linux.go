@@ -221,7 +221,7 @@ func netInputs(o Options) (NetInputs, error) {
 	if err != nil {
 		return NetInputs{}, fmt.Errorf("reading interface addresses: %w", err)
 	}
-	in := NetInputs{Resolvers: ParseResolvConf(rc), OnLink: onLink}
+	in := NetInputs{Profile: o.Profile, Resolvers: ParseResolvConf(rc), OnLink: onLink}
 	for _, c := range o.AllowCIDRs {
 		p, err := config.ParseCIDR(c)
 		if err != nil {

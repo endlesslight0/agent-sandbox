@@ -116,3 +116,77 @@ func TestAllowlistRulesGolden(t *testing.T) {
 	}
 	golden(t, "allowlist", Render(rules))
 }
+
+// vmnet: the resolver is the gateway (the Mac) at 192.168.64.1. Other
+// resolvers podman/macOS may list (the LAN router) are not accepted.
+func TestRestrictedRulesVMNetDNS(t *testing.T) {
+	in := NetInputs{
+		Profile:   "vmnet",
+		Resolvers: addrs("192.168.64.1", "192.168.18.1", "192.168.64.1"),
+		OnLink:    mustPrefixes("192.168.64.0/24", "2001:db8:1:2::/64"),
+	}
+	rules, err := RestrictedRules(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := netip.MustParsePrefix("192.168.64.1/32")
+	var dns []Rule
+	for _, r := range rules {
+		if r.DPort == 53 {
+			dns = append(dns, r)
+		}
+	}
+	if len(dns) != 2 {
+		t.Fatalf("DNS rules = %v, want udp/tcp 53 to the gateway only", dns)
+	}
+	for _, r := range dns {
+		if r.Dst != gateway {
+			t.Errorf("DNS rule destination = %v, want %v", r.Dst, gateway)
+		}
+	}
+	in.Resolvers = addrs("192.168.18.1")
+	if _, err := RestrictedRules(in); err == nil {
+		t.Error("vmnet accepted without the gateway resolver")
+	}
+	in.Profile = "wide"
+	if _, err := RestrictedRules(in); err == nil {
+		t.Error("unknown profile accepted")
+	}
+}
+
+func vmnetInputs() NetInputs {
+	return NetInputs{
+		Profile:   "vmnet",
+		Resolvers: addrs("192.168.64.1"),
+		OnLink: mustPrefixes(
+			"192.168.64.0/24",
+			"192.168.18.0/24",
+			"2001:db8:1:2::/64",
+			"fc00:f853:ccd:e793::/64",
+			"fe80::/64",
+		),
+		AllowCIDRs: mustPrefixes("10.0.0.5/32", "fd00::1/128"),
+		HostAddrs: mustPrefixes(
+			"192.168.18.5/24",
+			"192.168.64.1/24",
+			"2001:db8:1:2::1/64",
+			"fd4d:180f:bd57:13f1::1/64",
+		),
+	}
+}
+
+func TestRestrictedRulesGoldenVMNet(t *testing.T) {
+	rules, err := RestrictedRules(vmnetInputs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "restricted-vmnet", Render(rules))
+}
+
+func TestAllowlistRulesGoldenVMNet(t *testing.T) {
+	rules, err := AllowlistRules(vmnetInputs(), 65533)
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "allowlist-vmnet", Render(rules))
+}

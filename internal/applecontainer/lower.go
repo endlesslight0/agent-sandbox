@@ -240,6 +240,7 @@ func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string
 // the guest-side read-only binds (spec 3.2).
 func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, binds GuestBinds) []string {
 	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
+	cmd = append(cmd, "--net-profile=vmnet")
 	for _, p := range binds.Ro {
 		cmd = append(cmd, "--ro-bind="+p)
 	}

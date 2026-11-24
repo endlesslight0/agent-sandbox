@@ -35,7 +35,10 @@ const (
 
 // Options are the _init flags plus test hooks.
 type Options struct {
-	Network      string
+	Network string
+	// Profile selects DNS handling: "" or "pasta" (Linux), "vmnet" (Apple
+	// container's shared network).
+	Profile      string
 	Idle         time.Duration
 	UID          int      // host uid the sessions run as
 	AllowCIDRs   []string // extra reachable CIDRs (restricted, allowlist)
@@ -60,6 +63,11 @@ func (o Options) Validate() error {
 	case "open", "restricted", "allowlist":
 	default:
 		return fmt.Errorf("unknown network mode %q", o.Network)
+	}
+	switch o.Profile {
+	case "", "pasta", "vmnet":
+	default:
+		return fmt.Errorf("unknown network profile %q", o.Profile)
 	}
 	if o.Idle <= 0 {
 		return errors.New("--idle must be positive")
