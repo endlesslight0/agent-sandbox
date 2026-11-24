@@ -69,6 +69,50 @@ func TestFromEnvErrors(t *testing.T) {
 	}
 }
 
+func TestFromEnvDarwinRuntimeFallback(t *testing.T) {
+	p, err := fromEnv("darwin", envOf(map[string]string{"HOME": "/Users/u", "TMPDIR": "/var/folders/x/T/"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.XDGRuntime != "/var/folders/x/T" {
+		t.Errorf("XDGRuntime = %q", p.XDGRuntime)
+	}
+	if p.RuntimeDir != "/var/folders/x/T/agent-sandbox" {
+		t.Errorf("RuntimeDir = %q", p.RuntimeDir)
+	}
+}
+
+func TestFromEnvDarwinPrefersXDGRuntime(t *testing.T) {
+	p, err := fromEnv("darwin", envOf(map[string]string{
+		"HOME": "/Users/u", "TMPDIR": "/var/folders/x/T/", "XDG_RUNTIME_DIR": "/run/user/501",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.RuntimeDir != "/run/user/501/agent-sandbox" {
+		t.Errorf("RuntimeDir = %q", p.RuntimeDir)
+	}
+}
+
+func TestFromEnvDarwinErrors(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"no TMPDIR":       {"HOME": "/Users/u"},
+		"relative TMPDIR": {"HOME": "/Users/u", "TMPDIR": "T"},
+	} {
+		if _, err := fromEnv("darwin", envOf(env)); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
+
+func TestFromEnvLinuxRequiresXDGRuntime(t *testing.T) {
+	// TMPDIR must not be used on Linux: podman's socket and the flock
+	// runtime dir live in XDG_RUNTIME_DIR.
+	if _, err := fromEnv("linux", envOf(map[string]string{"HOME": "/home/u", "TMPDIR": "/tmp"})); err == nil {
+		t.Error("expected an error without XDG_RUNTIME_DIR")
+	}
+}
+
 func TestFromEnvAgentSandboxOverrides(t *testing.T) {
 	p, err := FromEnv(envOf(map[string]string{
 		"HOME": "/home/u", "XDG_RUNTIME_DIR": "/run/user/1000",

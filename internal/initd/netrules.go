@@ -195,6 +195,21 @@ func normalize(p netip.Prefix) netip.Prefix {
 	return p.Masked()
 }
 
+func prefixMask(bits, n int) []byte {
+	m := make([]byte, n)
+	for i := range m {
+		switch {
+		case bits >= 8:
+			m[i] = 0xff
+			bits -= 8
+		case bits > 0:
+			m[i] = byte(0xff << (8 - bits))
+			bits = 0
+		}
+	}
+	return m
+}
+
 // covered reports whether p lies inside one of set.
 func covered(p netip.Prefix, set []netip.Prefix) bool {
 	for _, q := range set {
