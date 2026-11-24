@@ -41,6 +41,12 @@ type fakeSetupRunner struct{}
 
 func (fakeSetupRunner) Run(context.Context, string, ...string) error { return nil }
 
+type fakeSetupCapture struct{ token string }
+
+func (f fakeSetupCapture) Capture(context.Context, string, ...string) ([]byte, []byte, error) {
+	return []byte("Your OAuth token:\n" + f.token + "\n"), nil, nil
+}
+
 func TestSetupSeedsClaudeHome(t *testing.T) {
 	root := mustHomeDir(t)
 	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
@@ -56,12 +62,18 @@ func TestSetupSeedsClaudeHome(t *testing.T) {
 	}
 	dataDir := t.TempDir()
 	const token = "sk-ant-oat01-fake-setup-token"
-	pr := &fakeSetupPrompter{confirms: []bool{true, true}, secrets: []string{token}}
+	pr := &fakeSetupPrompter{confirms: []bool{true, true, false}, secrets: []string{token}}
 	err := setup.Run(context.Background(), setup.Options{
 		Paths:    paths.Paths{ConfigDir: cfgDir, DataDir: dataDir},
 		Prompter: pr,
 		Runner:   fakeSetupRunner{},
-		LookPath: func(string) (string, error) { return "/bin/claude", nil },
+		Capture:  fakeSetupCapture{token: token},
+		LookPath: func(name string) (string, error) {
+			if name == "claude" {
+				return "/bin/claude", nil
+			}
+			return "", os.ErrNotExist
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -98,5 +110,63 @@ func TestSetupSeedsClaudeHome(t *testing.T) {
 	}
 	if _, ok := claude["projects"]; ok {
 		t.Error("seed contains project trust entries")
+	}
+}
+
+func TestSetupSeedsOpenCodeHome(t *testing.T) {
+	root := mustHomeDir(t)
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	cfgDir := filepath.Join(t.TempDir(), "agent-sandbox")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"),
+		[]byte("network = \"open\"\nallow_case_insensitive_fs = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	const claudeToken = "sk-ant-oat01-fake-claude"
+	const openCodeKey = "oc-fake-open-code-key-012345678901234567890"
+	pr := &fakeSetupPrompter{
+		confirms: []bool{true, true, true},
+		secrets:  []string{openCodeKey},
+	}
+	err := setup.Run(context.Background(), setup.Options{
+		Paths:    paths.Paths{Home: filepath.Join(t.TempDir(), "home"), ConfigDir: cfgDir, DataDir: dataDir},
+		Prompter: pr,
+		Runner:   fakeSetupRunner{},
+		Capture:  fakeSetupCapture{token: claudeToken},
+		LookPath: func(name string) (string, error) {
+			if name == "claude" {
+				return "/bin/claude", nil
+			}
+			return "", os.ErrNotExist
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{claudeToken, openCodeKey} {
+		if strings.Contains(pr.out.String(), secret) {
+			t.Fatal("setup output contains a secret")
+		}
+	}
+
+	cmd := exec.Command(bin, "--", "sh", "-c", "cat ~/.config/opencode/opencode.json")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(),
+		"AGENT_SANDBOX_CONFIG_DIR="+cfgDir,
+		"AGENT_SANDBOX_DATA_DIR="+dataDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandbox session: %v\n%s", err, out)
+	}
+	text := string(out)
+	for _, want := range []string{`"action": "*"`, `"resource": "*"`, `"effect": "allow"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("opencode seed lacks %q: %s", want, text)
+		}
 	}
 }

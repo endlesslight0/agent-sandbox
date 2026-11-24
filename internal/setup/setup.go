@@ -13,6 +13,8 @@ type Options struct {
 	Paths      paths.Paths
 	Prompter   Prompter
 	Runner     Runner
+	Output     OutputRunner
+	Capture    CaptureRunner
 	LookPath   func(string) (string, error)
 	Permissive bool
 }
@@ -26,16 +28,25 @@ func Run(ctx context.Context, o Options) error {
 	if o.Runner == nil {
 		o.Runner = ExecRunner{}
 	}
+	if o.Output == nil {
+		o.Output = ExecOutput{}
+	}
+	if o.Capture == nil {
+		o.Capture = ExecCapture{}
+	}
 	if o.LookPath == nil {
 		o.LookPath = defaultLookPath
 	}
 	o.Prompter.Printf("agent-sandbox setup")
-	permissive, err := o.Prompter.Confirm("Run agents in permissive mode inside the sandbox? [Y/n]", true)
+	permissive, err := o.Prompter.Confirm("Run agents in permissive mode inside the sandbox?", true)
 	if err != nil {
 		return err
 	}
 	o.Permissive = permissive
 	if err := ClaudeStep(ctx, o); err != nil {
+		return err
+	}
+	if err := OpenCodeStep(ctx, o); err != nil {
 		return err
 	}
 	o.Prompter.Printf("")

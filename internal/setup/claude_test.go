@@ -55,6 +55,18 @@ type fakeRunner struct {
 	out   *strings.Builder
 }
 
+type fakeCapture struct {
+	calls  [][]string
+	stdout []byte
+	stderr []byte
+	err    error
+}
+
+func (f *fakeCapture) Capture(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+	f.calls = append(f.calls, append([]string{name}, args...))
+	return f.stdout, f.stderr, f.err
+}
+
 func (f *fakeRunner) Run(_ context.Context, name string, args ...string) error {
 	f.calls = append(f.calls, append([]string{name}, args...))
 	if f.out != nil {
@@ -66,25 +78,22 @@ func (f *fakeRunner) Run(_ context.Context, name string, args ...string) error {
 func testPaths(t *testing.T) paths.Paths {
 	t.Helper()
 	dir := t.TempDir()
-	return paths.Paths{ConfigDir: dir, DataDir: filepath.Join(dir, "data")}
+	return paths.Paths{Home: dir, ConfigDir: filepath.Join(dir, "config"), DataDir: filepath.Join(dir, "data")}
 }
 
 func TestClaudeStepCapturesTokenWithoutEcho(t *testing.T) {
 	p := testPaths(t)
-	pr := &fakePrompter{
-		confirms: []bool{true},
-		secrets:  []string{"sk-ant-oat01-test-token-value"},
-	}
-	runner := &fakeRunner{}
+	pr := &fakePrompter{confirms: []bool{true}}
+	capture := &fakeCapture{stdout: []byte("token:\nsk-ant-oat01-test-token-value\n")}
 	err := ClaudeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: runner, Permissive: true,
+		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture, Permissive: true,
 		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/claude", nil },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runner.calls) != 1 || runner.calls[0][0] != "claude" || runner.calls[0][1] != "setup-token" {
-		t.Errorf("runner calls = %q", runner.calls)
+	if len(capture.calls) != 1 || capture.calls[0][0] != "claude" || capture.calls[0][1] != "setup-token" {
+		t.Errorf("capture calls = %q", capture.calls)
 	}
 	keys, err := secrets.Keys(p.SecretsFile())
 	if err != nil || len(keys) != 1 || keys[0] != "CLAUDE_CODE_OAUTH_TOKEN" {
@@ -111,12 +120,9 @@ func TestClaudeStepExistingKeepReplaceRemove(t *testing.T) {
 				t.Fatal(err)
 			}
 			pr := &fakePrompter{choices: []int{choice}}
-			if choice == 1 {
-				pr.secrets = []string{"sk-ant-oat01-new"}
-			}
-			runner := &fakeRunner{}
+			capture := &fakeCapture{stdout: []byte("sk-ant-oat01-new")}
 			err := ClaudeStep(context.Background(), Options{
-				Paths: p, Prompter: pr, Runner: runner, Permissive: true,
+				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture, Permissive: true,
 				LookPath: func(string) (string, error) { return "/bin/claude", nil },
 			})
 			if err != nil {
@@ -125,12 +131,12 @@ func TestClaudeStepExistingKeepReplaceRemove(t *testing.T) {
 			keys, _ := secrets.Keys(p.SecretsFile())
 			switch choice {
 			case 0:
-				if len(keys) != 1 || len(runner.calls) != 0 {
-					t.Errorf("keep: keys %q calls %q", keys, runner.calls)
+				if len(keys) != 1 || len(capture.calls) != 0 {
+					t.Errorf("keep: keys %q calls %q", keys, capture.calls)
 				}
 			case 1:
-				if len(keys) != 1 || len(runner.calls) != 1 {
-					t.Errorf("replace: keys %q calls %q", keys, runner.calls)
+				if len(keys) != 1 || len(capture.calls) != 1 {
+					t.Errorf("replace: keys %q calls %q", keys, capture.calls)
 				}
 			case 2:
 				if len(keys) != 0 {
@@ -149,7 +155,7 @@ func TestClaudeStepWithoutHostClaudeAndBadPrefix(t *testing.T) {
 	}
 	runner := &fakeRunner{}
 	err := ClaudeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: runner, Permissive: false,
+		Paths: p, Prompter: pr, Runner: runner, Capture: &fakeCapture{}, Permissive: false,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
 	if err != nil {
@@ -178,8 +184,8 @@ func TestClaudeStepRejectsEmptyAndNewline(t *testing.T) {
 			p := testPaths(t)
 			pr := &fakePrompter{confirms: []bool{true}, secrets: []string{token}}
 			if err := ClaudeStep(context.Background(), Options{
-				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Permissive: true,
-				LookPath: func(string) (string, error) { return "/bin/claude", nil },
+				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: &fakeCapture{}, Permissive: true,
+				LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 			}); err == nil {
 				t.Error("accepted")
 			}
@@ -189,13 +195,16 @@ func TestClaudeStepRejectsEmptyAndNewline(t *testing.T) {
 
 func TestRunAsksPermissiveThenClaude(t *testing.T) {
 	p := testPaths(t)
-	pr := &fakePrompter{
-		confirms: []bool{true, true},
-		secrets:  []string{"sk-ant-oat01-run-test"},
-	}
+	pr := &fakePrompter{confirms: []bool{true, true, false}}
+	capture := &fakeCapture{stdout: []byte("sk-ant-oat01-run-test")}
 	if err := Run(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{},
-		LookPath: func(string) (string, error) { return "/bin/claude", nil },
+		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture,
+		LookPath: func(name string) (string, error) {
+			if name == "claude" {
+				return "/bin/claude", nil
+			}
+			return "", os.ErrNotExist
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}

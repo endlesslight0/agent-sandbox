@@ -28,6 +28,8 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 		Paths:    p,
 		Prompter: setup.NewTerminal(os.Stdin, out),
 		Runner:   setup.ExecRunner{In: os.Stdin, Out: out, Err: os.Stderr},
+		Output:   setup.ExecOutput{},
+		Capture:  setup.ExecCapture{},
 	}); err != nil {
 		return 1, err
 	}

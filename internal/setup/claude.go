@@ -15,6 +15,9 @@ const claudeKey = "CLAUDE_CODE_OAUTH_TOKEN"
 // ClaudeStep sets up the Claude subscription token and the home seed. With an
 // existing key it asks keep/replace/remove first. It never echoes a token.
 func ClaudeStep(ctx context.Context, o Options) error {
+	if o.Capture == nil {
+		o.Capture = ExecCapture{}
+	}
 	keys, err := secrets.Keys(o.Paths.SecretsFile())
 	if err != nil {
 		return err
@@ -42,7 +45,7 @@ func ClaudeStep(ctx context.Context, o Options) error {
 			return nil
 		}
 	} else {
-		ok, err := o.Prompter.Confirm("Set up Claude? [Y/n]", true)
+		ok, err := o.Prompter.Confirm("Set up Claude?", true)
 		if err != nil {
 			return err
 		}
@@ -54,11 +57,19 @@ func ClaudeStep(ctx context.Context, o Options) error {
 	o.Prompter.Printf("Claude Pro")
 	o.Prompter.Printf("  This uses your Claude subscription through a long-lived token.")
 	o.Prompter.Printf("  The agent inside every sandbox can read the token (README, Residual risks).")
+	var captured string
 	if look := o.LookPath; look != nil {
 		if _, err := look("claude"); err == nil {
-			if err := o.Runner.Run(ctx, "claude", "setup-token"); err != nil {
+			o.Prompter.Printf("  Opening the browser for claude setup-token...")
+			stdout, stderr, err := o.Capture.Capture(ctx, "claude", "setup-token")
+			if err != nil {
 				o.Prompter.Printf("  claude setup-token did not complete: %v", err)
-				o.Prompter.Printf("  You can paste a token made elsewhere.")
+			}
+			if token, ok := extractToken(stdout, stderr); ok {
+				captured = token
+				o.Prompter.Printf("  ✓ captured the token without displaying it.")
+			} else {
+				o.Prompter.Printf("  claude setup-token did not return a token.")
 			}
 		} else {
 			o.Prompter.Printf("  claude is not installed on the host.")
@@ -66,9 +77,12 @@ func ClaudeStep(ctx context.Context, o Options) error {
 			o.Prompter.Printf("  or paste a token made elsewhere.")
 		}
 	}
-	token, err := o.Prompter.Secret("  Token (hidden): ")
-	if err != nil {
-		return err
+	token := captured
+	if token == "" {
+		token, err = o.Prompter.Secret("  Paste a token made elsewhere (hidden): ")
+		if err != nil {
+			return err
+		}
 	}
 	token = strings.TrimSpace(token)
 	if token == "" {
