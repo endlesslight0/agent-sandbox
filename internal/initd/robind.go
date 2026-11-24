@@ -1,0 +1,70 @@
+package initd
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// CheckReadOnlyMounts verifies that every target is a mount point with the
+// "ro" option in /proc/self/mountinfo. _init applies guest-side read-only
+// binds (Apple container cannot mount single files from the host), and any
+// failure must stop startup before /run/asb/ready exists: a writable
+// .envrc or .git would silently undo the deny-list (spec 3.3, 5.2).
+func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
+	mountedRO := map[string]bool{}
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 {
+			continue
+		}
+		mountPoint := unescapeMountinfo(f[4])
+		opts := strings.Split(f[5], ",")
+		mountedRO[mountPoint] = slices.Contains(opts, "ro")
+	}
+	for _, t := range targets {
+		ro, ok := mountedRO[t]
+		if !ok {
+			return fmt.Errorf("%s is not a mount point; refusing to run with it writable", t)
+		}
+		if !ro {
+			return fmt.Errorf("%s is not read-only; refusing to run with it writable", t)
+		}
+	}
+	return nil
+}
+
+// unescapeMountinfo decodes the octal escapes the kernel uses for space,
+// tab, newline and backslash in mount points.
+func unescapeMountinfo(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
+			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isOctal(b byte) bool { return b >= '0' && b <= '7' }
+
+// SplitRoBindFrom splits a --ro-bind-from value "src:dst" and requires both
+// sides to be absolute. Nothing expands "~", so a typo cannot silently bind
+// a relative path.
+func SplitRoBindFrom(s string) (src, dst string, err error) {
+	src, dst, ok := strings.Cut(s, ":")
+	if !ok {
+		return "", "", fmt.Errorf("--ro-bind-from %q: want SRC:DST", s)
+	}
+	if !filepath.IsAbs(src) || !filepath.IsAbs(dst) {
+		return "", "", fmt.Errorf("--ro-bind-from %q: both paths must be absolute", s)
+	}
+	if src == "" || dst == "" {
+		return "", "", fmt.Errorf("--ro-bind-from %q: empty path", s)
+	}
+	return src, dst, nil
+}

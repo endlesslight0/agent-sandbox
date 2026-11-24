@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 	"time"
 
 	"k8c.io/agent-sandbox/internal/config"
@@ -40,6 +41,11 @@ type Options struct {
 	AllowCIDRs   []string // extra reachable CIDRs (restricted, allowlist)
 	AllowDomains []string // allowlist mode: hosts the proxy allows
 	HostAddrs    []string // the host's own interface addresses, addr/bits
+	// RoBinds and RoBindFrom are guest-side read-only overlays: Apple
+	// container cannot mount single files from the host, so _init binds
+	// them after nftables and before the privilege drop (spec 3.2, 3.3).
+	RoBinds    []string // paths remounted read-only in place
+	RoBindFrom []string // "SRC:DST" staged files bound over DST
 
 	ReadyFile  string        // default ReadyFile
 	ProcDir    string        // default /proc
@@ -69,6 +75,16 @@ func (o Options) Validate() error {
 	for _, a := range o.HostAddrs {
 		if _, err := netip.ParsePrefix(a); err != nil {
 			return fmt.Errorf("--host-addr %q: %w", a, err)
+		}
+	}
+	for _, p := range o.RoBinds {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("--ro-bind %q: path must be absolute", p)
+		}
+	}
+	for _, s := range o.RoBindFrom {
+		if _, _, err := SplitRoBindFrom(s); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -1,0 +1,90 @@
+//go:build integration
+
+package test
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+var bin, nftflushBin string
+
+type result struct {
+	stdout, stderr string
+	code           int
+}
+
+// TestMain builds the binaries the tests drive. On macOS the darwin binary
+// embeds a linux/arm64 guest binary, and nftflush is also built for the
+// guest, where the integration tests run it.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "asb-it-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	bin = filepath.Join(dir, "agent-sandbox")
+	nftflushBin = filepath.Join(dir, "nftflush")
+	build := func(out, pkg string, env ...string) {
+		cmd := exec.Command("go", "build", "-o", out, pkg)
+		cmd.Dir = ".."
+		cmd.Env = append(append(os.Environ(), "CGO_ENABLED=0"), env...)
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "building", pkg+":", err)
+			_ = os.RemoveAll(dir)
+			os.Exit(1)
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		// cmd.Dir is ".." below, so make the output absolute: a relative
+		// path would land outside the repo and leave the darwin build
+		// embedding a stale guest binary from an earlier `make build`.
+		repo, err := filepath.Abs("..")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			_ = os.RemoveAll(dir)
+			os.Exit(1)
+		}
+		guest := filepath.Join(repo, "internal", "selfbin", "embedded", "agent-sandbox-linux-arm64")
+		if err := os.Remove(guest); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintln(os.Stderr, "removing stale guest binary:", err)
+			_ = os.RemoveAll(dir)
+			os.Exit(1)
+		}
+		start := time.Now()
+		build(guest, "./cmd/agent-sandbox", "GOOS=linux", "GOARCH=arm64")
+		fi, err := os.Stat(guest)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "guest binary was not built at", guest+":", err)
+			_ = os.RemoveAll(dir)
+			os.Exit(1)
+		}
+		if fi.ModTime().Add(2 * time.Second).Before(start) {
+			fmt.Fprintln(os.Stderr, "guest binary is older than this build:", fi.ModTime())
+			_ = os.RemoveAll(dir)
+			os.Exit(1)
+		}
+		build(nftflushBin, "./test/tools/nftflush", "GOOS=linux", "GOARCH=arm64")
+		cmd := exec.Command("go", "build", "-tags", "asb_embed", "-o", bin, "./cmd/agent-sandbox")
+		cmd.Dir = ".."
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "building darwin agent-sandbox:", err)
+			_ = os.RemoveAll(dir)
+			os.Exit(1)
+		}
+	} else {
+		build(bin, "./cmd/agent-sandbox")
+		build(nftflushBin, "./test/tools/nftflush")
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}

@@ -99,11 +99,16 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, err
 		}
 	}
-	// 3. Drop privileges for good.
+	// 3. Guest-side read-only overlays. Apple container cannot bind single
+	// files from the host; these run while PID 1 still has CAP_SYS_ADMIN.
+	if err := applyBinds(o.RoBinds, o.RoBindFrom); err != nil {
+		return 0, fmt.Errorf("applying read-only binds: %w", err)
+	}
+	// 4. Drop privileges for good.
 	if err := DropPrivileges(NobodyID, NobodyID); err != nil {
 		return 0, fmt.Errorf("dropping privileges: %w", err)
 	}
-	// 4. Ready, last.
+	// 5. Ready, last.
 	if err := markReady(ready); err != nil {
 		return 0, fmt.Errorf("writing %s: %w", o.ReadyFile, err)
 	}

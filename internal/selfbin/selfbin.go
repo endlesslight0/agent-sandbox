@@ -1,13 +1,16 @@
-// Package selfbin stages the running agent-sandbox binary for mounting into
+// Package selfbin stages the agent-sandbox binary for mounting into
 // sandbox containers.
 //
-// The binary is copied rather than mounted in place: the container can only
-// execute it after an SELinux relabel (:z), and relabeling the original
-// would fail for root-owned installs such as /usr/local/bin. The copy is
+// On Linux the binary is copied rather than mounted in place: the container
+// can only execute it after an SELinux relabel (:z), and relabeling the
+// original would fail for root-owned installs such as /usr/local/bin. On
+// macOS the staged file is the embedded linux/arm64 binary, because the
+// running Mach-O executable cannot run in the guest (D3). The copy is
 // content-addressed, so a running sandbox keeps the binary it started with.
 package selfbin
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -22,31 +25,29 @@ const pruneAge = 24 * time.Hour
 // Stage copies exe to dataDir/bin/<hash[:16]>/agent-sandbox unless that copy
 // exists, and returns the copy's path and the binary's full sha256.
 func Stage(exe, dataDir string) (path, hash string, err error) {
-	hash, err = hashFile(exe)
+	f, err := os.Open(exe)
 	if err != nil {
 		return "", "", err
 	}
-	binDir := filepath.Join(dataDir, "bin")
-	dir := filepath.Join(binDir, hash[:16])
-	path = filepath.Join(dir, "agent-sandbox")
-	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
-		return path, hash, nil
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
 		return "", "", err
 	}
-	if err := copyAtomic(exe, path); err != nil {
-		return "", "", err
-	}
-	prune(binDir, hash[:16])
-	return path, hash, nil
+	hash = hex.EncodeToString(h.Sum(nil))
+	return stage(hash, dataDir, func(dst string) error { return copyAtomic(exe, dst) })
+}
+
+// StageBytes stages data instead of a file. It is the darwin path: the
+// bytes come from go:embed (LinuxBinary), not from os.Executable.
+func StageBytes(data []byte, dataDir string) (path, hash string, err error) {
+	hash = HashBytes(data)
+	return stage(hash, dataDir, func(dst string) error { return writeAtomic(data, dst) })
 }
 
 // Hash returns the sha256 of the binary at exe, as Stage records it.
-func Hash(exe string) (string, error) { return hashFile(exe) }
-
-func hashFile(p string) (string, error) {
-	f, err := os.Open(p)
+func Hash(exe string) (string, error) {
+	f, err := os.Open(exe)
 	if err != nil {
 		return "", err
 	}
@@ -58,6 +59,29 @@ func hashFile(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// HashBytes returns the sha256 of data, as StageBytes records it.
+func HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func stage(hash, dataDir string, write func(dst string) error) (path, outHash string, err error) {
+	binDir := filepath.Join(dataDir, "bin")
+	dir := filepath.Join(binDir, hash[:16])
+	path = filepath.Join(dir, "agent-sandbox")
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		return path, hash, nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", err
+	}
+	if err := write(path); err != nil {
+		return "", "", err
+	}
+	prune(binDir, hash[:16])
+	return path, hash, nil
+}
+
 // copyAtomic writes src to dst through a temp file and rename, so a reader
 // never sees a partial binary.
 func copyAtomic(src, dst string) error {
@@ -66,12 +90,22 @@ func copyAtomic(src, dst string) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	return writeAtomicFrom(dst, in)
+}
+
+// writeAtomic writes data to dst through a temp file and rename.
+func writeAtomic(data []byte, dst string) error {
+	return writeAtomicFrom(dst, bytes.NewReader(data))
+}
+
+// writeAtomicFrom writes r to dst through a temp file and rename.
+func writeAtomicFrom(dst string, r io.Reader) error {
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := io.Copy(tmp, in); err != nil {
+	if _, err := io.Copy(tmp, r); err != nil {
 		_ = tmp.Close()
 		return err
 	}

@@ -211,3 +211,11 @@ func TestPruneWithoutKindShowsHelp(t *testing.T) {
 		t.Errorf("calls %q, output:\n%s", r.calls, out.String())
 	}
 }
+
+func TestSessionRequiresDash(t *testing.T) {
+	var stderr bytes.Buffer
+	code := run([]string{"_session", "echo"}, &stderr, (&recorder{}).cmds())
+	if code == 0 || !strings.Contains(stderr.String(), "follow --") {
+		t.Errorf("code %d, stderr %q", code, stderr.String())
+	}
+}

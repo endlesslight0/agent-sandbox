@@ -1,4 +1,4 @@
-//go:build integration
+//go:build integration && linux
 
 // Integration tests against real rootless podman. Run with `make integration`.
 package test
@@ -18,31 +18,6 @@ import (
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/project"
 )
-
-var bin, nftflushBin string
-
-func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "asb-it-")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	bin = filepath.Join(dir, "agent-sandbox")
-	nftflushBin = filepath.Join(dir, "nftflush")
-	for out, pkg := range map[string]string{bin: "./cmd/agent-sandbox", nftflushBin: "./test/tools/nftflush"} {
-		build := exec.Command("go", "build", "-o", out, pkg)
-		build.Dir = ".."
-		build.Env = append(os.Environ(), "CGO_ENABLED=0")
-		build.Stdout, build.Stderr = os.Stderr, os.Stderr
-		if err := build.Run(); err != nil {
-			fmt.Fprintln(os.Stderr, "building", pkg+":", err)
-			os.Exit(1)
-		}
-	}
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
-}
 
 const openNetwork = "network = \"open\"\n"
 
@@ -114,11 +89,6 @@ func (e *sandboxEnv) environ() []string {
 	return append(os.Environ(),
 		"AGENT_SANDBOX_CONFIG_DIR="+filepath.Join(e.cfgHome, "agent-sandbox"),
 		"AGENT_SANDBOX_DATA_DIR="+e.dataHome)
-}
-
-type result struct {
-	stdout, stderr string
-	code           int
 }
 
 // run runs agent-sandbox in dir. It is safe to call from goroutines.

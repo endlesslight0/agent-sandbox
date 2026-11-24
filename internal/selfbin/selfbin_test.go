@@ -1,6 +1,8 @@
 package selfbin
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -61,5 +63,34 @@ func TestStage(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Error("the previous version, still recent, was pruned")
+	}
+}
+
+// On macOS the staged binary is the embedded linux/arm64 build, not the
+// running Mach-O executable: inject the bytes (spec 3.4, D3).
+func TestStageBytes(t *testing.T) {
+	data := []byte("\x7fELFfake-linux-binary")
+	dir := t.TempDir()
+	path, hash, err := StageBytes(data, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256(data)
+	if hash != hex.EncodeToString(want[:]) {
+		t.Errorf("hash = %q", hash)
+	}
+	if path != filepath.Join(dir, "bin", hash[:16], "agent-sandbox") {
+		t.Errorf("path = %q", path)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != string(data) {
+		t.Fatalf("copy = %q, %v", b, err)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o755 {
+		t.Errorf("mode = %v", fi.Mode())
+	}
+	again, hash2, err := StageBytes(data, dir)
+	if err != nil || again != path || hash2 != hash {
+		t.Errorf("restaging: %q, %q, %v", again, hash2, err)
 	}
 }

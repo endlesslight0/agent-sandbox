@@ -101,7 +101,7 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	root.AddCommand(
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
-		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(),
+		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newSessionCmd(code),
 	)
 	return root
 }
@@ -261,6 +261,29 @@ func newPID1Cmd(code *int) *cobra.Command {
 	cmd.Flags().StringArrayVar(&o.AllowCIDRs, "allow-cidr", nil, "extra reachable CIDR")
 	cmd.Flags().StringArrayVar(&o.AllowDomains, "allow-domain", nil, "allowlist mode: allowed host")
 	cmd.Flags().StringArrayVar(&o.HostAddrs, "host-addr", nil, "host interface address (addr/bits) to block in restricted rules")
+	cmd.Flags().StringArrayVar(&o.RoBinds, "ro-bind", nil, "guest path remounted read-only before the privilege drop")
+	cmd.Flags().StringArrayVar(&o.RoBindFrom, "ro-bind-from", nil, "SRC:DST, bind a staged read-only file over DST before the privilege drop")
+	return cmd
+}
+
+// newSessionCmd is the engine's session shim (spec 3.3). It sets
+// no_new_privs and verifies the uid/capability state, then execs CMD.
+// Hidden: the Apple container engine starts every session through it.
+func newSessionCmd(code *int) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:    "_session -- CMD ARGS...",
+		Hidden: true,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.ArgsLenAtDash() != 0 {
+				return errors.New("the command must follow --")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			*code = initd.SessionMain(args, cmd.ErrOrStderr())
+			return nil
+		},
+	}
 	return cmd
 }
 

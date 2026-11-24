@@ -35,9 +35,12 @@ type Sandbox struct {
 	Volumes      []mounts.Volume
 	VolumeLabels map[string]string
 	VolumeImage  string // image for the one-shot volume init container
-	UID, GID     int
-	SeedDir      string // home seed; ignored if missing
-	TmpDir       string // where the seed copy is staged
+	// VolumeInit builds the one-shot volume init argv; nil means
+	// VolumeInitArgs (podman). Apple container passes its own.
+	VolumeInit func(volume string, uid, gid int, image, seedDir string) []string
+	UID, GID   int
+	SeedDir    string // home seed; ignored if missing
+	TmpDir     string // where the seed copy is staged
 
 	ReadyTimeout time.Duration // default 10s
 	ReadyPoll    time.Duration // default 100ms
@@ -288,7 +291,11 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 		defer cleanup()
 		seed = dir
 	}
-	return s.Engine.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(v.Name, s.UID, s.GID, s.VolumeImage, seed)})
+	init := s.VolumeInit
+	if init == nil {
+		init = VolumeInitArgs
+	}
+	return s.Engine.Run(ctx, engine.RunSpec{Args: init(v.Name, s.UID, s.GID, s.VolumeImage, seed)})
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

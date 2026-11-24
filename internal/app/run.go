@@ -7,10 +7,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 
 	"golang.org/x/term"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
@@ -130,7 +132,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	binPath, binHash, err := selfbin.Stage(exe, p.DataDir)
+	binPath, binHash, err := selfbin.StageForHost(exe, p.DataDir)
 	if err != nil {
 		return 1, fmt.Errorf("staging the agent-sandbox binary: %w", err)
 	}
@@ -150,18 +152,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if hasSecrets {
 		envFile = p.SecretsFile()
 	}
-	runIn := sandbox.RunInput{
-		Container: container,
-		Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
-		Hostname:  project.Hostname(proj.Root),
-		Resources: cfg.Resources,
-		Mounts:    plan.Mounts,
-		EnvFile:   envFile,
-		Image:     im.tag,
-		Command:   sandbox.InitCommand(cfg, os.Getuid(), hostAddrs),
-	}
-	runArgv := sandbox.RunArgs(runIn)
-
+	uid, gid := os.Getuid(), os.Getgid()
 	command := o.Cmd
 	if len(command) == 0 {
 		command = cfg.Command
@@ -169,15 +160,67 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if len(command) == 0 {
 		command = []string{"bash", "-l"}
 	}
-	execArgv := sandbox.ExecArgs(sandbox.ExecInput{
+	execIn := sandbox.ExecInput{
 		Container: container,
-		UID:       os.Getuid(),
-		GID:       os.Getgid(),
+		UID:       uid,
+		GID:       gid,
 		Workdir:   workdir(e.cwd, proj.Root, tree),
 		TTY:       term.IsTerminal(int(os.Stdin.Fd())),
 		Env:       sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
 		Cmd:       command,
-	})
+	}
+
+	var runArgv, execArgv []string
+	var cfgHash string
+	volumeInit := sandbox.VolumeInitArgs
+	if runtime.GOOS == "darwin" {
+		in := applecontainer.Input{
+			Container: container,
+			Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
+			Resources: cfg.Resources,
+			Plan:      plan,
+			EnvFile:   envFile,
+			Image:     im.tag,
+			DataDir:   p.DataDir,
+			Stat:      statPath,
+			// Lower is called once to learn the guest binds that the PID 1
+			// command must carry, then again with the real command.
+			Command: []string{"_init"},
+		}
+		_, binds, err := applecontainer.Lower(in)
+		if err != nil {
+			return 1, err
+		}
+		in.Command = applecontainer.InitCommand(cfg, uid, hostAddrs, binds)
+		lowered, _, err := applecontainer.Lower(in)
+		if err != nil {
+			return 1, err
+		}
+		if err := applecontainer.PrepareStaged(p.DataDir, container, lowered.Staged); err != nil {
+			return 1, fmt.Errorf("staging read-only file mounts: %w", err)
+		}
+		runArgv, cfgHash = lowered.Args, applecontainer.ConfigHash(in)
+		// Apple container starts exec processes without a passwd entry for
+		// the host uid, so HOME would be "/" (verified). The home volume is
+		// mounted at the host user's home: say so explicitly.
+		execIn.Env = append(execIn.Env, "HOME="+p.Home)
+		execArgv = applecontainer.ExecArgs(execIn)
+		volumeInit = applecontainer.VolumeInitArgs
+	} else {
+		runIn := sandbox.RunInput{
+			Container: container,
+			Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
+			Hostname:  project.Hostname(proj.Root),
+			Resources: cfg.Resources,
+			Mounts:    plan.Mounts,
+			EnvFile:   envFile,
+			Image:     im.tag,
+			Command:   sandbox.InitCommand(cfg, uid, hostAddrs),
+		}
+		runArgv = sandbox.RunArgs(runIn)
+		cfgHash = sandbox.ConfigHash(runIn)
+		execArgv = sandbox.ExecArgs(execIn)
+	}
 
 	sb := &sandbox.Sandbox{
 		Engine:       e.pm,
@@ -191,15 +234,16 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		Volumes:      plan.Volumes,
 		VolumeLabels: labels.Volume(proj),
 		VolumeImage:  im.base,
-		UID:          os.Getuid(),
-		GID:          os.Getgid(),
+		UID:          uid,
+		GID:          gid,
 		SeedDir:      p.HomeSeedDir(),
 		TmpDir:       p.RuntimeDir,
 		ImageID:      im.imageID,
 		BinaryHash:   binHash,
 		GitMode:      cfg.Git,
 		GitOverride:  o.Git != "",
-		ConfigHash:   sandbox.ConfigHash(runIn),
+		ConfigHash:   cfgHash,
+		VolumeInit:   volumeInit,
 		Replace:      o.Replace,
 	}
 	if err := sb.Ensure(ctx); err != nil {
@@ -217,6 +261,15 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		Deny:       deny,
 	}, plan, statePath)
 	return code, nil
+}
+
+// statPath reports whether path is a directory, for the Apple lowering.
+func statPath(path string) (bool, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	return fi.IsDir(), nil
 }
 
 // denyList is the built-in deny-list plus core.hooksPath targets and git

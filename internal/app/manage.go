@@ -53,7 +53,7 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	}
 	binHash := ""
 	if exe, err := executable(); err == nil {
-		binHash, _ = selfbin.Hash(exe)
+		binHash, _ = selfbin.HashForHost(exe)
 	}
 	slices.SortFunc(cs, func(a, b engine.Container) int {
 		return strings.Compare(a.Labels[labels.Project]+a.Labels[labels.Name],
