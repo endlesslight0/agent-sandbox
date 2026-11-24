@@ -232,3 +232,12 @@ func TestDoctorExitCode(t *testing.T) {
 		t.Errorf("doctor exit = %d, want 0", code)
 	}
 }
+
+func TestSetupExitCode(t *testing.T) {
+	cmds := (&recorder{}).cmds()
+	cmds.setup = func(context.Context, io.Writer) (int, error) { return 2, nil }
+	var stderr bytes.Buffer
+	if code := run([]string{"setup"}, &stderr, cmds); code != 2 {
+		t.Errorf("setup exit = %d, want 2", code)
+	}
+}

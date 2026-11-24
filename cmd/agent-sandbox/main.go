@@ -32,6 +32,7 @@ type commands struct {
 	scaffold     func(ctx context.Context, o app.InitOptions, out io.Writer) error
 	prune        func(ctx context.Context, o app.PruneOptions, out io.Writer) error
 	doctor       func(ctx context.Context, out io.Writer) (int, error)
+	setup        func(ctx context.Context, out io.Writer) (int, error)
 }
 
 func main() {
@@ -46,6 +47,7 @@ func main() {
 		scaffold:     app.Init,
 		prune:        app.Prune,
 		doctor:       app.Doctor,
+		setup:        app.Setup,
 	}))
 }
 
@@ -103,7 +105,7 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	root.AddCommand(
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
-		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newSessionCmd(code), newDoctorCmd(cmds, code),
+		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newSessionCmd(code), newDoctorCmd(cmds, code), newSetupCmd(cmds, code),
 	)
 	return root
 }
@@ -115,6 +117,19 @@ func newDoctorCmd(cmds commands, code *int) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			n, err := cmds.doctor(cmd.Context(), cmd.OutOrStdout())
+			*code = n
+			return err
+		},
+	}
+}
+
+func newSetupCmd(cmds commands, code *int) *cobra.Command {
+	return &cobra.Command{
+		Use:   "setup",
+		Short: "Guided first-time macOS setup (runtime, agent keys, home seed)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			n, err := cmds.setup(cmd.Context(), cmd.OutOrStdout())
 			*code = n
 			return err
 		},

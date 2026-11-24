@@ -1,0 +1,102 @@
+//go:build integration && darwin
+
+package test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/setup"
+)
+
+type fakeSetupPrompter struct {
+	out      strings.Builder
+	confirms []bool
+	secrets  []string
+}
+
+func (f *fakeSetupPrompter) Printf(format string, args ...any) {
+	fmt.Fprintf(&f.out, format+"\n", args...)
+}
+func (f *fakeSetupPrompter) Confirm(string, bool) (bool, error) {
+	v := f.confirms[0]
+	f.confirms = f.confirms[1:]
+	return v, nil
+}
+func (f *fakeSetupPrompter) Choose(string, []string) (int, error) { return 0, nil }
+func (f *fakeSetupPrompter) Secret(string) (string, error) {
+	v := f.secrets[0]
+	f.secrets = f.secrets[1:]
+	return v, nil
+}
+
+type fakeSetupRunner struct{}
+
+func (fakeSetupRunner) Run(context.Context, string, ...string) error { return nil }
+
+func TestSetupSeedsClaudeHome(t *testing.T) {
+	root := mustHomeDir(t)
+	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	cfgDir := filepath.Join(t.TempDir(), "agent-sandbox")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"),
+		[]byte("network = \"open\"\nallow_case_insensitive_fs = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	const token = "sk-ant-oat01-fake-setup-token"
+	pr := &fakeSetupPrompter{confirms: []bool{true, true}, secrets: []string{token}}
+	err := setup.Run(context.Background(), setup.Options{
+		Paths:    paths.Paths{ConfigDir: cfgDir, DataDir: dataDir},
+		Prompter: pr,
+		Runner:   fakeSetupRunner{},
+		LookPath: func(string) (string, error) { return "/bin/claude", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(pr.out.String(), token) {
+		t.Fatal("setup output contains the token")
+	}
+
+	cmd := exec.Command(bin, "--", "sh", "-c", "cat ~/.claude/settings.json; stat -c %u ~/.claude/settings.json")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(),
+		"AGENT_SANDBOX_CONFIG_DIR="+cfgDir,
+		"AGENT_SANDBOX_DATA_DIR="+dataDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandbox session: %v\n%s", err, out)
+	}
+	text := string(out)
+	if !strings.Contains(text, `"defaultMode": "bypassPermissions"`) {
+		t.Errorf("seeded settings missing bypass: %s", text)
+	}
+	if !strings.Contains(text, "\n"+fmt.Sprint(os.Getuid())) {
+		t.Errorf("seeded settings not owned by the session uid %d: %s", os.Getuid(), text)
+	}
+
+	// The seed is JSON and carries no project trust entries.
+	b, err := os.ReadFile(filepath.Join(cfgDir, "home", ".claude.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claude map[string]any
+	if err := json.Unmarshal(b, &claude); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := claude["projects"]; ok {
+		t.Error("seed contains project trust entries")
+	}
+}
