@@ -17,7 +17,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -604,4 +606,195 @@ func tryHostServer(bind string) (int, func(), error) {
 	})}
 	go func() { _ = srv.Serve(ln) }()
 	return ln.Addr().(*net.TCPAddr).Port, func() { _ = srv.Close() }, nil
+}
+
+type appleContainerInfo struct {
+	ID            string `json:"id"`
+	Configuration struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"configuration"`
+	Status struct {
+		State string `json:"state"`
+	} `json:"status"`
+}
+
+func (e *appleEnv) containers() []appleContainerInfo {
+	e.t.Helper()
+	var cs []appleContainerInfo
+	out, err := exec.Command("container", "list", "--all", "--format", "json").Output()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := json.Unmarshal(out, &cs); err != nil {
+		e.t.Fatal(err)
+	}
+	var mine []appleContainerInfo
+	for _, c := range cs {
+		if c.Configuration.Labels["agent-sandbox.project-id"] == e.id {
+			mine = append(mine, c)
+		}
+	}
+	return mine
+}
+
+func (e *appleEnv) volumes() []string {
+	e.t.Helper()
+	var vs []struct {
+		Configuration struct {
+			Name   string            `json:"name"`
+			Labels map[string]string `json:"labels"`
+		} `json:"configuration"`
+	}
+	out, err := exec.Command("container", "volume", "list", "--format", "json").Output()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := json.Unmarshal(out, &vs); err != nil {
+		e.t.Fatal(err)
+	}
+	var names []string
+	for _, v := range vs {
+		if v.Configuration.Labels["agent-sandbox.project-id"] == e.id {
+			names = append(names, v.Configuration.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (e *appleEnv) projectImages() []string {
+	e.t.Helper()
+	var is []struct {
+		Configuration struct {
+			Name string `json:"name"`
+		} `json:"configuration"`
+	}
+	out, err := exec.Command("container", "image", "list", "--format", "json").Output()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := json.Unmarshal(out, &is); err != nil {
+		e.t.Fatal(err)
+	}
+	var names []string
+	prefix := "localhost/asb-" + e.id + ":"
+	for _, im := range is {
+		if strings.HasPrefix(im.Configuration.Name, prefix) {
+			names = append(names, im.Configuration.Name)
+		}
+	}
+	return names
+}
+
+func TestAppleIdleTimeoutStopsContainer(t *testing.T) {
+	cfg := "network = \"open\"\nidle_timeout = \"6s\"\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	e.mustRun(e.root, "", "--", "true")
+	deadline := time.Now().Add(40 * time.Second)
+	for {
+		cs := e.containers()
+		if len(cs) == 1 && cs[0].Status.State == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sandbox still %+v after the idle timeout", cs)
+		}
+		time.Sleep(time.Second)
+	}
+	// The next run removes the stopped container and starts fresh, silently.
+	r := e.run(e.root, "", "--", "true")
+	if r.code != 0 || r.stderr != "" {
+		t.Errorf("restart after idle: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+func TestAppleParallelInvocationsShareOneContainer(t *testing.T) {
+	e := newAppleProject(t)
+	var wg sync.WaitGroup
+	results := make([]result, 5)
+	for i := range results {
+		wg.Go(func() { results[i] = e.run(e.root, "", "--", "true") })
+	}
+	wg.Wait()
+	for i, r := range results {
+		if r.code != 0 {
+			t.Errorf("invocation %d: exit %d: %s", i, r.code, r.stderr)
+		}
+	}
+	if cs := e.containers(); len(cs) != 1 {
+		t.Errorf("containers = %d, want 1", len(cs))
+	}
+}
+
+func TestAppleSessionCountAndStop(t *testing.T) {
+	e := newAppleProject(t)
+	e.mustRun(e.root, "", "--", "sh", "-c", "sleep 60 >/dev/null 2>&1 &")
+	// status asks the guest's _sessions, which counts the background sleep.
+	deadline := time.Now().Add(10 * time.Second)
+	sessions := ""
+	for {
+		out := e.mustRun(e.root, "", "status")
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) > 1 {
+			f := strings.Fields(lines[1])
+			if len(f) > 4 {
+				sessions = f[4]
+			}
+		}
+		if sessions == "1" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if sessions != "1" {
+		t.Errorf("status sessions = %q, want 1", sessions)
+	}
+	if r := e.run(e.root, "", "stop", "-n", "default"); r.code != 0 {
+		t.Errorf("stop: exit %d, stderr %s", r.code, r.stderr)
+	}
+	if cs := e.containers(); len(cs) == 1 && cs[0].Status.State == "running" {
+		t.Error("stop left the sandbox running")
+	}
+}
+
+func TestApplePruneProject(t *testing.T) {
+	e := newAppleProject(t)
+	e.mustRun(e.root, "", "init")
+	e.mustRun(e.root, "", "--", "true")
+	if got := e.projectImages(); len(got) != 1 {
+		t.Fatalf("project images = %q, want 1", got)
+	}
+
+	// A decoy volume named like the project's own, without labels, stays.
+	decoy := "asb-" + e.id + "-decoy"
+	if out, err := exec.Command("container", "volume", "create", decoy).CombinedOutput(); err != nil {
+		t.Fatalf("volume create: %v\n%s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("container", "volume", "delete", decoy).Run() })
+
+	// Without --force a running sandbox keeps itself and its volumes.
+	e.mustRun(e.root, "", "prune", "all", "-y")
+	if cs := e.containers(); len(cs) != 1 || cs[0].Status.State != "running" {
+		t.Errorf("containers after prune without --force = %+v", cs)
+	}
+	if vs := e.volumes(); len(vs) == 0 {
+		t.Error("prune removed the volumes of a running sandbox")
+	}
+
+	e.mustRun(e.root, "", "prune", "all", "-y", "--force")
+	if cs := e.containers(); len(cs) != 0 {
+		t.Errorf("containers after prune --force = %+v", cs)
+	}
+	if vs := e.volumes(); len(vs) != 0 {
+		t.Errorf("volumes after prune --force = %q", vs)
+	}
+	if is := e.projectImages(); len(is) != 0 {
+		t.Errorf("project images after prune --force = %q", is)
+	}
+	if _, err := os.Stat(filepath.Join(e.dataHome, "trust", e.id)); !os.IsNotExist(err) {
+		t.Errorf("trust record survived prune: %v", err)
+	}
+	if exec.Command("container", "volume", "inspect", decoy).Run() != nil {
+		t.Error("prune removed an unlabelled volume")
+	}
 }

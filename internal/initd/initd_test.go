@@ -110,8 +110,14 @@ func TestSessionsMain(t *testing.T) {
 		"67": "67 (defunct) Z 23 67 23",
 	})
 	var out strings.Builder
-	if code := SessionsMain(proc, &out); code != 0 || strings.TrimSpace(out.String()) != "1" {
-		t.Errorf("SessionsMain = %d, %q", code, out.String())
+	// The test's own pid is not in the fake dir; exclude pid 23, the
+	// _sessions stand-in, and only the bash session remains.
+	if code := sessionsMain(proc, 23, &out); code != 0 || strings.TrimSpace(out.String()) != "0" {
+		t.Errorf("sessionsMain(self=23) = %d, %q", code, out.String())
+	}
+	out.Reset()
+	if code := sessionsMain(proc, 99999, &out); code != 0 || strings.TrimSpace(out.String()) != "1" {
+		t.Errorf("sessionsMain without self = %d, %q", code, out.String())
 	}
 	out.Reset()
 	if code := SessionsMain(filepath.Join(proc, "missing"), &out); code == 0 {

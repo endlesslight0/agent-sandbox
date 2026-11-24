@@ -37,7 +37,14 @@ func CountSessions(procDir string, exclude func(pid int) bool) (int, error) {
 // subcommand, which the Apple container engine runs inside the guest (the
 // CLI has no top). It never runs on the host: procDir has no /proc there.
 func SessionsMain(procDir string, out io.Writer) int {
-	n, err := CountSessions(procDir, nil)
+	return sessionsMain(procDir, os.Getpid(), out)
+}
+
+// sessionsMain excludes the _sessions process itself: container exec puts
+// it in the guest's PID namespace, where it would otherwise be counted as a
+// session (verified: a lone background sleep showed 2).
+func sessionsMain(procDir string, self int, out io.Writer) int {
+	n, err := CountSessions(procDir, func(pid int) bool { return pid == self })
 	if err != nil {
 		fmt.Fprintln(out, err)
 		return 1

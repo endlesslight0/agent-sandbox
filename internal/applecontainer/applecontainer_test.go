@@ -14,6 +14,7 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/prune"
 )
 
 func client(f *applecontainertest.Fake) applecontainer.Client {
@@ -351,5 +352,29 @@ func TestVolumesAndMounts(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{"volume", "create", "--label", "a=1", "--label", "b=2", "v3"}, f.CallsWith("volume", "create")[0]); diff != "" {
 		t.Errorf("volume create argv (-want +got):\n%s", diff)
+	}
+}
+
+// A prune plan built from the real listing: Apple's labels and IDs are what
+// prune's container removal names.
+func TestPrunePlanFromAppleListing(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Out: fixture(t)}
+	}}
+	cs, err := client(f).ListContainers(context.Background(), map[string]string{"agent-sandbox": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := prune.Make(prune.Inventory{Containers: cs}, prune.Options{
+		Kinds:     prune.Kinds{Containers: true},
+		Scope:     prune.ScopeProject,
+		ProjectID: "proj-12345678",
+		Force:     true,
+	})
+	if len(plan.Remove) != 1 || plan.Remove[0].Ref != "asb-fixture-1" || plan.Remove[0].Kind != prune.Container {
+		t.Errorf("plan = %+v", plan)
+	}
+	if len(plan.Keep) != 0 {
+		t.Errorf("keep = %+v", plan.Keep)
 	}
 }
