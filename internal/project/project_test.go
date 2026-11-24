@@ -121,25 +121,38 @@ func TestMapWorkdir(t *testing.T) {
 }
 
 func TestCheckRoot(t *testing.T) {
-	protected := []string{"/home/u/.config/agent-sandbox", "/home/u/.ssh"}
-	ok := []string{"/home/u/src/proj", "/tmp/proj", "/home/u/.config/nvim"}
+	// Paths are built under a real temporary directory instead of /home/u so
+	// the test also runs on macOS, where /home is a firmlink and fspath.Real
+	// resolves it to /System/Volumes/Data/home.
+	base := tempReal(t)
+	home := filepath.Join(base, "home")
+	cfg := filepath.Join(home, ".config", "agent-sandbox")
+	ssh := filepath.Join(home, ".ssh")
+	mkdir(t, cfg)
+	mkdir(t, ssh)
+	mkdir(t, filepath.Join(home, ".config", "nvim"))
+	protected := []string{cfg, ssh}
+	ok := []string{
+		filepath.Join(home, "src", "proj"),
+		filepath.Join(base, "elsewhere", "proj"),
+	}
 	for _, root := range ok {
-		if err := CheckRoot(root, "/home/u", protected); err != nil {
+		if err := CheckRoot(root, home, protected); err != nil {
 			t.Errorf("CheckRoot(%q) = %v", root, err)
 		}
 	}
 	bad := []string{
-		"/home/u",                            // $HOME
-		"/home",                              // above $HOME
-		"/",                                  // above everything
-		"/home/u/.config",                    // contains agent-sandbox config
-		"/home/u/.config/agent-sandbox/base", // inside it
-		"/home/u/.ssh/repo",                  // inside ~/.ssh
-		"/home/u/src/a:b",                    // podman -v syntax
-		"/home/u/src/a,b",                    // podman -v syntax
+		home,                           // $HOME
+		base,                           // above $HOME
+		"/",                            // above everything
+		filepath.Join(home, ".config"), // contains agent-sandbox config
+		filepath.Join(cfg, "base"),     // inside it
+		filepath.Join(ssh, "repo"),     // inside ~/.ssh
+		filepath.Join(home, "src/a:b"), // podman -v syntax
+		filepath.Join(home, "src/a,b"), // podman -v syntax
 	}
 	for _, root := range bad {
-		if err := CheckRoot(root, "/home/u", protected); err == nil {
+		if err := CheckRoot(root, home, protected); err == nil {
 			t.Errorf("CheckRoot(%q) accepted", root)
 		}
 	}
