@@ -219,3 +219,16 @@ func TestSessionRequiresDash(t *testing.T) {
 		t.Errorf("code %d, stderr %q", code, stderr.String())
 	}
 }
+
+func TestDoctorExitCode(t *testing.T) {
+	cmds := (&recorder{}).cmds()
+	cmds.doctor = func(context.Context, io.Writer) (int, error) { return 2, nil }
+	var stderr bytes.Buffer
+	if code := run([]string{"doctor"}, &stderr, cmds); code != 2 {
+		t.Errorf("doctor exit = %d, want 2", code)
+	}
+	cmds.doctor = func(context.Context, io.Writer) (int, error) { return 0, nil }
+	if code := run([]string{"doctor"}, &stderr, cmds); code != 0 {
+		t.Errorf("doctor exit = %d, want 0", code)
+	}
+}

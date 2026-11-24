@@ -1,0 +1,7 @@
+✓  macOS              26.7.3 arm64
+✗  container service  not running
+                      fix: container system start
+!  secrets.env        CLAUDE_CODE_OAUTH_TOKEN: set; OPENCODE_API_KEY: not set
+                      fix: agent-sandbox setup
+
+1 problem(s), 1 warning(s): fix the listed items and run `agent-sandbox setup`.
