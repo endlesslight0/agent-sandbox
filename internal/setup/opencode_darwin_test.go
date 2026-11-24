@@ -86,7 +86,7 @@ func TestOpenCodeRealStores(t *testing.T) {
 			}
 			pr := &fakePrompter{confirms: tt.confirms, secrets: []string{tt.secret}}
 			_, err := OpenCodeStep(context.Background(), Options{
-				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: ExecOutput{},
+				Paths: p, Prompter: pr, Output: ExecOutput{},
 				LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 			})
 			if err != nil {
@@ -108,5 +108,36 @@ func TestOpenCodeRealStores(t *testing.T) {
 				t.Error("output contains a key")
 			}
 		})
+	}
+}
+
+func TestOpenCodeSymlinkedDataDirFallsBackToPaste(t *testing.T) {
+	p := testPaths(t)
+	base := filepath.Join(p.Home, ".local", "share")
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(p.Home, "real-opencode")
+	writeAuth(t, filepath.Join(real, "auth.json"), v1RealKey)
+	if err := os.Symlink(real, filepath.Join(base, "opencode")); err != nil {
+		t.Fatal(err)
+	}
+	pr := &fakePrompter{confirms: []bool{true}, secrets: []string{v1RealKey}}
+	_, err := OpenCodeStep(context.Background(), Options{
+		Paths: p, Prompter: pr, Output: ExecOutput{},
+		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := pr.out.String() + strings.Join(pr.prompts, "\n")
+	if !strings.Contains(all, "Couldn't read a key") {
+		t.Errorf("symlinked data dir not refused: %s", all)
+	}
+	if !strings.Contains(string(mustRead(t, p.SecretsFile())), v1RealKey) {
+		t.Error("paste fallback did not save the key")
+	}
+	if fi, err := os.Lstat(filepath.Join(base, "opencode")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("setup replaced or followed the symlink")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"k8c.io/agent-sandbox/internal/secrets"
 )
@@ -22,13 +23,7 @@ func ClaudeStep(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	existing := false
-	for _, k := range keys {
-		if k == claudeKey {
-			existing = true
-		}
-	}
-	if existing {
+	if hasKey(keys, claudeKey) {
 		o.Prompter.Printf("%s: set", claudeKey)
 		choice, err := o.Prompter.Choose("Keep, replace or remove it?", []string{"Keep", "Replace", "Remove"})
 		if err != nil {
@@ -66,7 +61,9 @@ func ClaudeStep(ctx context.Context, o Options) error {
 	if look := o.LookPath; look != nil {
 		if _, err := look("claude"); err == nil {
 			o.Prompter.Printf("  Opening the browser for claude setup-token...")
-			stdout, stderr, err := o.Capture.Capture(ctx, "claude", "setup-token")
+			captureCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			stdout, stderr, err := o.Capture.Capture(captureCtx, "claude", "setup-token")
+			cancel()
 			if err != nil {
 				o.Prompter.Printf("  claude setup-token did not complete: %v", err)
 			}

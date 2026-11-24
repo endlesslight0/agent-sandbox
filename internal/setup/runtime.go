@@ -36,6 +36,25 @@ func RuntimeStep(ctx context.Context, o Options) error {
 			return fmt.Errorf("starting Apple container: %w", err)
 		}
 		o.Prompter.Printf("  ✓ Apple container is running")
+		if o.RecheckRuntime != nil {
+			failures, stopped, err := o.RecheckRuntime(ctx)
+			if err != nil {
+				return err
+			}
+			if stopped {
+				return errors.New("the Apple container service is still not running")
+			}
+			if len(failures) > 0 {
+				for _, c := range failures {
+					fix := c.Fix
+					if fix == "" {
+						fix = "fix this and run `agent-sandbox setup` again"
+					}
+					o.Prompter.Printf("  ✗ %s: %s", c.Name, fix)
+				}
+				return fmt.Errorf("%d setup check(s) failed after starting Apple container", len(failures))
+			}
+		}
 	}
 	return nil
 }

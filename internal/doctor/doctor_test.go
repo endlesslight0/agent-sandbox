@@ -19,7 +19,7 @@ func okProbes() Probes {
 		HostClaude:      "/opt/homebrew/bin/claude",
 		HostOpenCode:    "/opt/homebrew/bin/opencode",
 		BaseImage:       true,
-		Project:         Project{Root: "/Users/u/src/p", IsProject: true, CaseSensitive: true},
+		Project:         Project{IsProject: true, CaseSensitive: true},
 		Seed:            Seed{ClaudeOnboarding: true, ClaudePermissive: true, OpenCodePermissive: true},
 	}
 }
@@ -68,7 +68,7 @@ func TestRunProblems(t *testing.T) {
 		"no guest binary":   {func(p *Probes) { p.GuestBinary = false }, "guest binary", Fail, "make build", "no embedded"},
 		"bad global config": {func(p *Probes) { p.GlobalConfigErr = errors.New("bad key") }, "global config", Fail, "config", "bad key"},
 		"no secrets":        {func(p *Probes) { p.Secrets = Secrets{} }, "secrets.env", Warn, "agent-sandbox setup", "not found"},
-		"bad secrets mode":  {func(p *Probes) { p.Secrets.Mode = 0o644 }, "secrets.env", Warn, "chmod 600", "0644"},
+		"bad secrets mode":  {func(p *Probes) { p.Secrets.Present = true; p.Secrets.Mode = 0o644 }, "secrets.env", Warn, "chmod 600", "0644"},
 		"no credentials":    {func(p *Probes) { p.Secrets.Keys = []string{"OTHER"} }, "agent credentials", Warn, "agent-sandbox setup", "none"},
 		"no host claude":    {func(p *Probes) { p.HostClaude = "" }, "host agents", Warn, "claude-code", "claude"},
 		"no base image":     {func(p *Probes) { p.BaseImage = false }, "base image", Warn, "agent-sandbox build", "not built"},
@@ -111,18 +111,6 @@ func TestRender(t *testing.T) {
 		{Name: "secrets.env", Status: Warn, Detail: "CLAUDE_CODE_OAUTH_TOKEN: set; OPENCODE_API_KEY: not set", Fix: "agent-sandbox setup"},
 	}
 	golden(t, "doctor", Render(checks))
-}
-
-func TestSupported(t *testing.T) {
-	if err := Supported("linux"); err == nil || !errors.Is(err, ErrUnsupported) {
-		t.Errorf("Supported(linux) = %v", err)
-	}
-	if err := Supported("darwin"); err != nil {
-		t.Errorf("Supported(darwin) = %v", err)
-	}
-	if err := Supported("windows"); err == nil {
-		t.Error("Supported(windows) accepted")
-	}
 }
 
 var _ fs.FileMode = 0o600

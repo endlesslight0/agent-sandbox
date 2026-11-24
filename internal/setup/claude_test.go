@@ -49,30 +49,18 @@ func (f *fakePrompter) Secret(q string) (string, error) {
 	return v, nil
 }
 
-type fakeRunner struct {
-	calls [][]string
-	err   error
-	out   *strings.Builder
-}
-
 type fakeCapture struct {
-	calls  [][]string
-	stdout []byte
-	stderr []byte
-	err    error
+	calls    [][]string
+	stdout   []byte
+	stderr   []byte
+	err      error
+	deadline bool
 }
 
-func (f *fakeCapture) Capture(_ context.Context, name string, args ...string) ([]byte, []byte, error) {
+func (f *fakeCapture) Capture(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	f.calls = append(f.calls, append([]string{name}, args...))
+	_, f.deadline = ctx.Deadline()
 	return f.stdout, f.stderr, f.err
-}
-
-func (f *fakeRunner) Run(_ context.Context, name string, args ...string) error {
-	f.calls = append(f.calls, append([]string{name}, args...))
-	if f.out != nil {
-		fmt.Fprint(f.out, "vendor output")
-	}
-	return f.err
 }
 
 func testPaths(t *testing.T) paths.Paths {
@@ -86,7 +74,7 @@ func TestClaudeStepCapturesTokenWithoutEcho(t *testing.T) {
 	pr := &fakePrompter{confirms: []bool{true}}
 	capture := &fakeCapture{stdout: []byte("token:\nsk-ant-oat01-test-token-value\n")}
 	err := ClaudeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture, Permissive: true,
+		Paths: p, Prompter: pr, Capture: capture, Permissive: true,
 		LookPath: func(string) (string, error) { return "/opt/homebrew/bin/claude", nil },
 	})
 	if err != nil {
@@ -94,6 +82,9 @@ func TestClaudeStepCapturesTokenWithoutEcho(t *testing.T) {
 	}
 	if len(capture.calls) != 1 || capture.calls[0][0] != "claude" || capture.calls[0][1] != "setup-token" {
 		t.Errorf("capture calls = %q", capture.calls)
+	}
+	if !capture.deadline {
+		t.Error("setup-token capture has no timeout")
 	}
 	keys, err := secrets.Keys(p.SecretsFile())
 	if err != nil || len(keys) != 1 || keys[0] != "CLAUDE_CODE_OAUTH_TOKEN" {
@@ -122,7 +113,7 @@ func TestClaudeStepExistingKeepReplaceRemove(t *testing.T) {
 			pr := &fakePrompter{choices: []int{choice}}
 			capture := &fakeCapture{stdout: []byte("sk-ant-oat01-new")}
 			err := ClaudeStep(context.Background(), Options{
-				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture, Permissive: true,
+				Paths: p, Prompter: pr, Capture: capture, Permissive: true,
 				LookPath: func(string) (string, error) { return "/bin/claude", nil },
 			})
 			if err != nil {
@@ -153,16 +144,12 @@ func TestClaudeStepWithoutHostClaudeAndBadPrefix(t *testing.T) {
 		confirms: []bool{true},
 		secrets:  []string{"not-a-claude-token"},
 	}
-	runner := &fakeRunner{}
 	err := ClaudeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: runner, Capture: &fakeCapture{}, Permissive: false,
+		Paths: p, Prompter: pr, Capture: &fakeCapture{}, Permissive: false,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(runner.calls) != 0 {
-		t.Errorf("runner called without host claude: %q", runner.calls)
 	}
 	out := pr.out.String()
 	if !strings.Contains(out, "brew install claude-code") {
@@ -184,7 +171,7 @@ func TestClaudeStepRejectsEmptyAndNewline(t *testing.T) {
 			p := testPaths(t)
 			pr := &fakePrompter{confirms: []bool{true}, secrets: []string{token}}
 			if err := ClaudeStep(context.Background(), Options{
-				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: &fakeCapture{}, Permissive: true,
+				Paths: p, Prompter: pr, Capture: &fakeCapture{}, Permissive: true,
 				LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 			}); err == nil {
 				t.Error("accepted")
@@ -198,7 +185,7 @@ func TestRunAsksPermissiveThenClaude(t *testing.T) {
 	pr := &fakePrompter{confirms: []bool{true, true, false, false, false}, choices: []int{2}}
 	capture := &fakeCapture{stdout: []byte("sk-ant-oat01-run-test")}
 	if err := Run(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture,
+		Paths: p, Prompter: pr, Capture: capture,
 		BuildBase: func(context.Context) (string, error) { return "img", nil },
 		LookPath: func(name string) (string, error) {
 			if name == "claude" {

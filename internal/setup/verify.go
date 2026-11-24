@@ -2,7 +2,9 @@ package setup
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -32,18 +34,33 @@ var verifyCommands = map[string][]string{
 	"opencode": {"opencode", "run", "Reply with OK"},
 }
 
+// KeyUnavailableError means the store did not have a readable key. It names
+// the key and the store, never a value.
+type KeyUnavailableError struct {
+	Name  string
+	Store string
+	Err   error
+}
+
+func (e *KeyUnavailableError) Error() string {
+	return fmt.Sprintf("cannot read %s from %s: %v", e.Name, e.Store, e.Err)
+}
+
+func (e *KeyUnavailableError) Unwrap() error { return e.Err }
+
 // ContainerVerifier runs the verification command in a throwaway container
-// from the base image: no project mount, the secrets env file, the default
-// container network and a 60 s timeout. A failed or timed-out run is cleaned
-// up by name.
+// from the base image: no project mount, a per-run env file with only that
+// agent's key, the default container network and a 60 s timeout. A failed or
+// timed-out run is cleaned up by name; the env file is removed either way.
 type ContainerVerifier struct {
 	SecretsFile string
+	RuntimeDir  string
 	Runner      CombinedRunner
 }
 
 // NewContainerVerifier builds the real verifier.
-func NewContainerVerifier(secretsFile string, r CombinedRunner) *ContainerVerifier {
-	return &ContainerVerifier{SecretsFile: secretsFile, Runner: r}
+func NewContainerVerifier(secretsFile, runtimeDir string, r CombinedRunner) *ContainerVerifier {
+	return &ContainerVerifier{SecretsFile: secretsFile, RuntimeDir: runtimeDir, Runner: r}
 }
 
 func (v *ContainerVerifier) Verify(ctx context.Context, agent, image string) ([]byte, error) {
@@ -54,12 +71,47 @@ func (v *ContainerVerifier) Verify(ctx context.Context, agent, image string) ([]
 	if v.Runner == nil {
 		return nil, fmt.Errorf("verification needs a command runner")
 	}
+	keyName := claudeKey
+	if agent == "opencode" {
+		keyName = openCodeKey
+	}
+	value, err := secrets.Get(v.SecretsFile, keyName)
+	if err != nil {
+		return nil, &KeyUnavailableError{Name: keyName, Store: v.SecretsFile, Err: err}
+	}
+	if strings.ContainsAny(value, " \t\r\n") || value == "" {
+		return nil, &KeyUnavailableError{Name: keyName, Store: v.SecretsFile, Err: errors.New("value is empty or contains whitespace")}
+	}
+	if v.RuntimeDir == "" {
+		return nil, errors.New("verification needs a runtime directory")
+	}
+	if err := os.MkdirAll(v.RuntimeDir, 0o700); err != nil {
+		return nil, err
+	}
+	envFile, err := os.CreateTemp(v.RuntimeDir, "verify-*.env")
+	if err != nil {
+		return nil, err
+	}
+	envName := envFile.Name()
+	defer func() { _ = os.Remove(envName) }()
+	if err := envFile.Chmod(0o600); err != nil {
+		_ = envFile.Close()
+		return nil, err
+	}
+	if _, err := envFile.WriteString(keyName + "=" + value + "\n"); err != nil {
+		_ = envFile.Close()
+		return nil, err
+	}
+	if err := envFile.Close(); err != nil {
+		return nil, err
+	}
+
 	name := fmt.Sprintf("agent-sandbox-verify-%s-%d", agent, time.Now().UnixNano())
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	args := []string{
 		"run", "--rm", "--name", name,
-		"--env-file", v.SecretsFile,
+		"--env-file", envName,
 		"--network", "default",
 		image,
 	}
@@ -100,7 +152,7 @@ func classifyVerifyOutput(agent string, out []byte, err error) (VerifyOutcome, s
 	return VerifyError, "verification failed"
 }
 
-// VerifyStep is setup step 7: one tiny request per configured agent, after an
+// VerifyStep is setup step 8 (spec 13.2): one tiny request per configured agent, after an
 // explicit yes. The imported flag makes the prompt mention the imported key
 // and defaults verification to Yes.
 func VerifyStep(ctx context.Context, o Options, imported bool) error {
@@ -109,14 +161,14 @@ func VerifyStep(ctx context.Context, o Options, imported bool) error {
 		return err
 	}
 	var agents []string
-	if hasKey(keys, claudeKey) || hasKey(keys, "ANTHROPIC_API_KEY") {
+	if hasKey(keys, claudeKey) {
 		agents = append(agents, "claude")
 	}
 	if hasKey(keys, openCodeKey) {
 		agents = append(agents, "opencode")
 	}
 	if len(agents) == 0 {
-		o.Prompter.Printf("No agent keys are set; nothing to verify.")
+		o.Prompter.Printf("No keys managed by setup are set; nothing to verify.")
 		return nil
 	}
 	if o.BaseImage == "" {
@@ -141,7 +193,7 @@ func VerifyStep(ctx context.Context, o Options, imported bool) error {
 		return nil
 	}
 	for _, agent := range agents {
-		if err := verifyOne(ctx, o, agent); err != nil {
+		if err := verifyOne(ctx, o, agent, imported); err != nil {
 			return err
 		}
 	}
@@ -157,7 +209,7 @@ func hasKey(keys []string, want string) bool {
 	return false
 }
 
-func verifyOne(ctx context.Context, o Options, agent string) error {
+func verifyOne(ctx context.Context, o Options, agent string, imported bool) error {
 	label := "Claude"
 	key := claudeKey
 	if agent == "opencode" {
@@ -166,6 +218,11 @@ func verifyOne(ctx context.Context, o Options, agent string) error {
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		out, err := o.Verifier.Verify(ctx, agent, o.BaseImage)
+		var ke *KeyUnavailableError
+		if errors.As(err, &ke) {
+			o.Prompter.Printf("  ! Couldn't read %s from %s; run `agent-sandbox setup` to set it.", ke.Name, ke.Store)
+			return nil
+		}
 		outcome, detail := classifyVerifyOutput(agent, out, err)
 		switch outcome {
 		case VerifyOK:
@@ -183,6 +240,8 @@ func verifyOne(ctx context.Context, o Options, agent string) error {
 			o.Prompter.Printf("  ✗ %s rejected this key (%s).", label, detail)
 			if agent == "claude" {
 				o.Prompter.Printf("    Create a new token with `claude setup-token`, then paste it.")
+			} else if imported {
+				o.Prompter.Printf("    The key from your OpenCode login was rejected; log in to OpenCode again or paste a new key.")
 			} else {
 				o.Prompter.Printf("    Create a new key in the OpenCode console (%s), then paste it.", openCodeConsole)
 			}

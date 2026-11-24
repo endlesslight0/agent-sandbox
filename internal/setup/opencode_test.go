@@ -77,7 +77,7 @@ func TestOpenCodeImportV2(t *testing.T) {
 	}}
 	pr := &fakePrompter{confirms: []bool{true, true}}
 	_, err := OpenCodeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
+		Paths: p, Prompter: pr, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
 	if err != nil {
@@ -135,7 +135,7 @@ func TestOpenCodeNoImportNeverReadsKey(t *testing.T) {
 	out := &fakeOutput{handler: func(args []string) ([]byte, error) { return sqliteMetadata() }}
 	pr := &fakePrompter{confirms: []bool{true, false}, secrets: []string{testOpenCodeKey}}
 	_, err := OpenCodeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
+		Paths: p, Prompter: pr, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
 	if err != nil {
@@ -166,7 +166,7 @@ func TestOpenCodeV1Import(t *testing.T) {
 	pr := &fakePrompter{confirms: []bool{true, true}}
 	out := &fakeOutput{handler: func([]string) ([]byte, error) { return nil, os.ErrNotExist }}
 	_, err := OpenCodeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
+		Paths: p, Prompter: pr, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
 	if err != nil {
@@ -194,7 +194,7 @@ func TestOpenCodeUnknownFormatFallsBackToPaste(t *testing.T) {
 	}}
 	pr := &fakePrompter{confirms: []bool{true}, secrets: []string{testOpenCodeKey}}
 	_, err := OpenCodeStep(context.Background(), Options{
-		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
+		Paths: p, Prompter: pr, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
 	if err != nil {
@@ -218,7 +218,7 @@ func TestOpenCodeExistingKeepReplaceRemove(t *testing.T) {
 			pr := &fakePrompter{choices: []int{choice}, confirms: []bool{true, true}, secrets: []string{testOpenCodeKey}}
 			out := &fakeOutput{handler: func([]string) ([]byte, error) { return nil, os.ErrNotExist }}
 			_, err := OpenCodeStep(context.Background(), Options{
-				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
+				Paths: p, Prompter: pr, Output: out,
 				LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 			})
 			if err != nil {

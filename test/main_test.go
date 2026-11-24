@@ -3,13 +3,17 @@
 package test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"k8c.io/agent-sandbox/internal/labels"
 )
 
 var bin, nftflushBin string
@@ -85,6 +89,65 @@ func TestMain(m *testing.M) {
 		build(nftflushBin, "./test/tools/nftflush")
 	}
 	code := m.Run()
+	if leftovers := testLeftovers(); len(leftovers) > 0 {
+		fmt.Fprintln(os.Stderr, "integration test leftovers (cleanup did not run):")
+		for _, l := range leftovers {
+			fmt.Fprintln(os.Stderr, "  "+l)
+		}
+		code = 1
+	}
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+// testLeftovers reports containers, volumes and images whose project id is
+// one of the integration tests' asb-it-* ids. It runs after m.Run, when all
+// test cleanups have finished.
+func testLeftovers() []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	var leftovers []string
+	var cs []struct {
+		ID            string `json:"id"`
+		Configuration struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"configuration"`
+	}
+	if out, err := exec.Command("container", "list", "--all", "--format", "json").Output(); err == nil {
+		_ = json.Unmarshal(out, &cs)
+		for _, c := range cs {
+			if strings.HasPrefix(c.Configuration.Labels[labels.ProjectID], "asb-it-") {
+				leftovers = append(leftovers, "container "+c.ID)
+			}
+		}
+	}
+	var vs []struct {
+		Configuration struct {
+			Name   string            `json:"name"`
+			Labels map[string]string `json:"labels"`
+		} `json:"configuration"`
+	}
+	if out, err := exec.Command("container", "volume", "list", "--format", "json").Output(); err == nil {
+		_ = json.Unmarshal(out, &vs)
+		for _, v := range vs {
+			if strings.HasPrefix(v.Configuration.Labels[labels.ProjectID], "asb-it-") {
+				leftovers = append(leftovers, "volume "+v.Configuration.Name)
+			}
+		}
+	}
+	var is []struct {
+		Configuration struct {
+			Name string `json:"name"`
+		} `json:"configuration"`
+	}
+	if out, err := exec.Command("container", "image", "list", "--format", "json").Output(); err == nil {
+		_ = json.Unmarshal(out, &is)
+		for _, im := range is {
+			if strings.HasPrefix(im.Configuration.Name, "localhost/asb-asb-it-") {
+				leftovers = append(leftovers, "image "+im.Configuration.Name)
+			}
+		}
+	}
+	return leftovers
 }

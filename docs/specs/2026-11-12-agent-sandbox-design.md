@@ -960,3 +960,161 @@ goldens.
 For this macOS change the Linux integration suite was not re-run on a podman host. Linux behaviour is covered by the
 byte-identical goldens, the Linux unit tests (run in a `golang:1.27` container on Linux/arm64), and `GOOS=linux`
 compile/vet; run `make integration` on a Linux host to repeat the escape tests there.
+
+## 13. First-time setup (macOS)
+
+`agent-sandbox doctor` and `agent-sandbox setup` are macOS-only. On Linux they print
+`not supported on Linux yet` and exit 2. They share the runtime probes, so the checks and the flow cannot disagree.
+
+### 13.1 `doctor`
+
+Read-only: no network calls, no writes, secrets by name only. Checks, in order:
+
+- macOS 26+ on arm64;
+- `container` on PATH, version 1.7.0+;
+- the `container` service, kernel and embedded guest binary;
+- the global config parses and validates;
+- `secrets.env` exists, is regular and mode 0600, and at least one agent credential is present
+  (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `OPENCODE_API_KEY`); a wrong mode warns with
+  `chmod 600 <the actual path>`, including under `AGENT_SANDBOX_CONFIG_DIR`;
+- host `claude` / `opencode` on PATH (informational);
+- the base image is built;
+- the current directory is a git project, and whether it is on a case-sensitive volume;
+- the home seed has the Claude onboarding keys and, unless permission defaults were declined, the agents' permissive
+  defaults.
+
+The output is a `✓`/`!`/`✗` table with a one-line fix. Warnings exit 0; any failure exits 1. The runtime probes are
+injected (`internal/doctor.Probes`), so the checks are unit-testable without a Mac.
+
+### 13.2 `setup` flow
+
+Without a TTY both stdin and stdout, `setup` refuses: a secret is never read from a pipe. Steps:
+
+1. **Runtime.** Doctor's blocking failures print their fixes and stop. If only the `container` service is stopped,
+   setup offers to start it (warning that the first start may download a ~200 MB kernel), runs
+   `container system start` with inherited stdio, and re-probes. A missing kernel is not blocking while the service
+   is stopped: the first start offers to install it, and setup re-runs the checks afterwards.
+2. **Permissive mode.** `Run agents in permissive mode inside the sandbox?` (default yes) selects which keys the home
+   seed gets. It never adds flags or aliases; the seed does the work.
+3. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
+   stdout/stderr, extracts the token and writes it without displaying it; a hidden paste is the fallback when the host
+   tool is missing or returns no token. A prefix check (`sk-ant-oat01-`) only warns.
+4. **OpenCode Go.** The version-aware import in 13.3, or a hidden paste. Unknown formats never guess.
+5. **Default agent and network.** Choose `claude`, `opencode` or `none` (bash), then offer `network = "allowlist"`.
+   The config editor in 13.5 writes a plain `command`; no permission flags.
+6. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
+   minutes), and the returned tag is used for verification.
+7. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
+   the home seed reaches only new home volumes and prints `cd <project> && agent-sandbox prune volumes` for each.
+   It never prunes.
+8. **Verify keys.** 13.4, then the summary: every path and key name written, how to undo it, a note that Claude
+   project trust is not seeded (the first interactive `claude` asks once), and `cd <project> && agent-sandbox`.
+
+Re-runs are idempotent: an existing key shows `set` (name only) and asks keep / replace / remove; existing config
+values are shown before a replacement.
+
+### 13.3 Secrets and the OpenCode import
+
+`internal/secrets` is the only writer of `secrets.env`: atomic temp file + rename, mode 0600, other lines and
+comments kept. Setup never passes a value in argv, never logs one and never prints one; error messages name keys only.
+
+`claude setup-token` normally prints the token, so setup captures stdout/stderr instead of inheriting them, extracts
+the first `sk-ant-oat01-[A-Za-z0-9._-]+`, and passes it straight to `secrets.Set`. Only a success line is printed.
+The capture is bounded at five minutes; the hidden paste remains for a host without `claude`, a timeout, or a failed
+capture.
+
+The OpenCode import (`internal/setup/opencode.go`) is version-aware because a v1 `auth.json` can survive an upgrade
+with an older key:
+
+1. Locate with `opencode debug paths` (10 s) and parse `data`/`db`, or use `~/.local/share/opencode/`. Refuse paths
+   containing `?`/`#`, symlinks, non-regular files and files not owned by the user.
+2. Read metadata only: `/usr/bin/sqlite3` by absolute path, `-readonly -json "file:<db>?mode=ro"`, and the constant
+   query for `integration_id = 'opencode-go' AND active = 1` (newest `time_updated`), returning `time_updated`,
+   `json_extract(value,'$.type')` and `length(json_extract(value,'$.key'))`. v2 expects `type = "key"`; v1
+   `auth.json` expects `type = "api"`. Anything else is an unknown format.
+3. `chooseSource` prefers v2. If both exist, it notes that an older v1 key was ignored; it never reads both keys to
+   compare them.
+4. The import prompt defaults to No and explains that the key is copied to `secrets.env`, where every sandbox can
+   read it; a dedicated console key is safer.
+5. Only after yes, run the constant key query (or read the v1 key) and pass the value to `secrets.Set`. On any
+   failure, print the reason without the value and fall back to the hidden paste.
+
+Tests assert no key in argv or output, no key query on No, the absolute/read-only sqlite3 invocation, and the v2/v1
+choice. A darwin test creates a real temp database and `auth.json` (skipped if `/usr/bin/sqlite3` is missing).
+
+`setup` reads another tool's credential store only here. It is read-only, metadata comes first, the key only after an
+explicit yes, and only the one `opencode-go` credential is taken.
+
+### 13.4 Key verification
+
+After an explicit `Verify your keys now?` (default yes; the prompt mentions an imported key), setup runs one request
+per configured agent, sequentially:
+
+```
+container run --rm --name agent-sandbox-verify-<agent>-<nsec>   --env-file <secrets.env> --network default <base image>   claude -p "Reply with OK"        # or: opencode run "Reply with OK"
+```
+
+Setup verifies the credentials it manages: `CLAUDE_CODE_OAUTH_TOKEN` and `OPENCODE_API_KEY`. Doctor still reports
+`ANTHROPIC_API_KEY` as a credential, but setup does not verify or remove it.
+
+It is a one-off: no project mount, no home volume, no `_init`, no project sandbox path. The 60 s timeout kills the
+CLI; a failed or timed-out run is removed by name. The allowlist proxy is part of `_init` and needs a sandbox plan,
+so this fixed-command container uses the runtime's default network; it mounts no project content, and the command is
+not user-controlled. Do not reuse this path for anything else.
+
+Outcomes:
+
+- success: `✓`;
+- auth error (`401`, `unauthorized`, `invalid api key`, `reconnect OpenCode Console`, ...): say the key was rejected
+  (expired or revoked) and point at `claude setup-token` or the OpenCode console; for a key imported from the host
+  login, say so and suggest logging in to OpenCode again or pasting a new key; offer paste again / keep / remove, at
+  most three attempts;
+- OpenCode key valid but not entitled to Go: say exactly that and keep it;
+- network or other error: print a short reason, keep the key and suggest `agent-sandbox doctor`;
+- no base image: skip with `agent-sandbox build` and run setup again.
+
+`opencode models` is never used as verification: it succeeds with an expired key. Raw agent output is never printed
+(it may contain a key); only the fixed classification is.
+
+### 13.5 Config edits, volumes, summary
+
+The global config editor creates a missing file from a short header, appends a missing top-level key before the first
+table, replaces only the one line after showing the old and new values, keeps an inline comment, and removes a key
+when `none` is chosen. A multiline value or several lines for the key is ambiguous: it refuses and prints the line to
+edit by hand. Unrelated lines are never reformatted. The candidate text is written to a temp file and passed through
+`config.Load` first; only then is it renamed over the original.
+
+Existing project volumes are found by the `agent-sandbox` label and grouped by `agent-sandbox.project`. The warning
+is informational; pruning stays a separate, explicit command.
+
+The summary lists only what this run wrote (paths and key names), an undo for each, and the next command. It never
+contains a value.
+
+### 13.6 Home seed and permissive mode
+
+`SeedClaude` merges `hasCompletedOnboarding`, `hasSeenAutoDefaultNotice`, `hasSeenAutoDefaultNudge` and
+`hasResetAutoModeOptInForDefaultOffer` into `.claude.json`, and `theme: "auto"` plus, when permissive, `permissions.defaultMode: "bypassPermissions"` and
+`skipDangerousModePermissionPrompt: true` into `.claude/settings.json`. When declined, it writes
+`defaultMode: "default"` and `skipDangerousModePermissionPrompt: false`, so a later decline revokes an earlier
+permissive seed. `SeedOpenCode` writes the v2 `permissions` array (`action`/`resource`/`effect`) with an allow-all
+rule and explicit `.env` reads, or an empty array when declined. The merge keeps existing keys and arrays are
+replaced; writes are atomic and mode 0600. No project trust entries are written: Claude's trust is
+per absolute project path, the first interactive `claude` asks once, and `claude -p` never asks. The seed holds no
+secrets.
+
+### 13.7 Testing and spike results
+
+Unit tests inject a fake Prompter, command runner, output runner and engine/verifier, and cover every verification
+outcome, the config goldens (create, append, replace, ambiguous), the volume warning and the summary. Darwin
+integration tests run `setup` with fake tokens against an isolated `AGENT_SANDBOX_CONFIG_DIR`, then start a sandbox
+and assert the seeded Claude/OpenCode files. The real interactive runs used the isolated `~/.asb-setup-demo` config.
+
+Spikes on 2026-11-24 (macOS 26, Apple container 1.7.1, OpenCode v2.3.2, Claude Code 2.1.323):
+
+- allowlist works for both agents (`claude -p` and `opencode run` returned `OK`); no built-in domain was missing;
+- OpenCode with only `OPENCODE_API_KEY` starts without prompts, its background service runs as the session user, the
+  model IDs are `opencode-go/<model>`, and the v2 `permissions` array auto-approves a tool call without `--auto`;
+- the host's v2 key (2026-10-18) is newer than the v1 `auth.json` key (2026-09-22); importing v2 and ignoring v1 is
+  correct;
+- `claude setup-token` prints the token once; capturing it without displaying it works, and `claude -p` never asks
+  for project trust.

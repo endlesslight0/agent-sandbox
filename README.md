@@ -9,12 +9,32 @@ secrets (`~/.ssh`, cloud credentials, other repos), no way to plant files the ho
 LAN by default, and optionally no exfiltration. The design and its reasoning are in
 [docs/specs/2026-11-12-agent-sandbox-design.md](docs/specs/2026-11-12-agent-sandbox-design.md).
 
+## Quick start on macOS
+
+```sh
+brew install container
+git clone https://github.com/kubermatic-labs/agent-sandbox.git && cd agent-sandbox
+make install                                       # embeds the Linux guest binary; installs to $(go env GOPATH)/bin
+agent-sandbox setup
+cd ~/src/myproject && agent-sandbox
+```
+
+`setup` guides the first run: it checks and (if you agree) starts Apple `container`, captures a Claude subscription
+token without displaying it, imports an OpenCode Go key if you say yes (or takes a hidden paste), writes a default
+agent and `network = "allowlist"`, builds the base image, and verifies the keys with one tiny request each. It never
+prints a secret and never edits your shell rc files. Re-run it any time; it shows the current state and asks
+keep/replace.
+
+`agent-sandbox doctor` is the read-only companion: it checks the runtime, global config, `secrets.env`, base image,
+home seed and the current project, and prints a one-line fix for each problem. It makes no network calls and writes
+nothing; warnings exit 0, failures exit 1.
+
 ## Requirements
 
 - Linux with rootless podman 5.0 or newer (developed on Fedora with podman 6, SELinux enforcing)
 - the `nf_tables` kernel module (`sudo modprobe nf_tables` if `_init` cannot apply its rules)
 - or macOS 26 or newer on Apple silicon, with Apple `container` 1.7.0 or newer (`brew install container`) and its
-  service running (`container system start`; agent-sandbox never starts it for you)
+  service running (`container system start`; `setup` offers to start it, other commands never do)
 - Go 1.27 to build
 
 ## Install
@@ -74,7 +94,8 @@ chmod 600 ~/.config/agent-sandbox/secrets.env
 ## macOS (Apple container)
 
 Requirements: macOS 26 or newer, Apple silicon (Intel Macs are not supported), Apple `container` 1.7.0 or newer.
-Install it with `brew install container`, then start its service once:
+Install it with `brew install container`, then run `agent-sandbox setup`: it offers to start the service, guides the
+agent keys, and can build the base image. To start the service by hand instead:
 
 ```sh
 container system start
@@ -147,7 +168,13 @@ variables:
 CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...    # from `claude setup-token`, or:
 ANTHROPIC_API_KEY=sk-ant-api03-...
 OPENAI_API_KEY=sk-...
+OPENCODE_API_KEY=...
 ```
+
+On macOS, `agent-sandbox setup` writes this file for you: it runs `claude setup-token` and captures the token without
+displaying it (a hidden paste is the fallback), imports the OpenCode Go key from your OpenCode login only after an
+explicit yes (metadata is read first; unknown formats fall back to a hidden paste), and never puts a value in argv,
+logs or error messages.
 
 - The file is optional. If it exists it must be a regular file with mode exactly `0600`; otherwise agent-sandbox
   refuses to start and prints the `chmod` to run.
@@ -193,6 +220,8 @@ enforces an older policy.
 | `agent-sandbox worktree list` | worktree-mode worktrees: branch, commits ahead, dirty, running |
 | `agent-sandbox worktree rm NAME [--force] [--delete-branch]` | remove a worktree (the branch stays by default) |
 | `agent-sandbox prune KIND... [--orphaned \| --all-projects] [--base] [--force] [--dry-run] [-y]` | remove this project's `containers`, `volumes`, `images`, `state` or `all`; see [Cleaning up](#cleaning-up) |
+| `agent-sandbox doctor` | macOS: read-only checks of the runtime, config, secrets, base image, home seed and current project; prints a fix for each problem (warnings exit 0, failures exit 1, Linux exits 2) |
+| `agent-sandbox setup` | macOS: guided first-time setup (runtime, Claude/OpenCode keys, home seed, default agent, network, base image, key verification); safe to re-run |
 
 Inside the sandbox the project is at the same path as on the host, the working directory follows yours, and `$HOME`
 is the project's own home volume.
@@ -233,7 +262,11 @@ dotfiles or `$PATH` directories. On macOS it also refuses `~/Library`, `~/.confi
 itself (Keychains, cookies, Apple container's volume images).
 
 `~/.config/agent-sandbox/home/`, if it exists, is copied into each new home volume (agent settings, a
-`.claude.json` with onboarding done, a `.gitconfig`). `~/.config/agent-sandbox/base/<distro>/Containerfile`
+`.claude.json` with onboarding done, a `.gitconfig`). `agent-sandbox setup` writes the Claude onboarding/theme keys
+and, unless you decline permissive mode, `permissions.defaultMode = "bypassPermissions"` in `.claude/settings.json`
+and OpenCode's permissive `permissions` rules in `.config/opencode/opencode.json`; a later run that declines
+permissive mode resets those values. It seeds no project trust: the first interactive `claude` in a project asks
+once, and `claude -p` never asks. `~/.config/agent-sandbox/base/<distro>/Containerfile`
 (`fedora`, `debian`, `ubuntu` or `alpine`) replaces that built-in base image.
 
 ### Project image

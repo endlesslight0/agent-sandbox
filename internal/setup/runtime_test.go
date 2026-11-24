@@ -74,6 +74,25 @@ func TestRuntimeStepDeclinedOrFailedStart(t *testing.T) {
 	})
 }
 
+func TestRuntimeStepRechecksAfterStarting(t *testing.T) {
+	pr := &fakePrompter{confirms: []bool{true}}
+	rechecked := 0
+	err := RuntimeStep(context.Background(), Options{
+		Prompter: pr, ServiceStopped: true,
+		StartService: func(context.Context) error { return nil },
+		RecheckRuntime: func(context.Context) ([]doctor.Check, bool, error) {
+			rechecked++
+			return []doctor.Check{{Name: "kernel", Status: doctor.Fail, Fix: "container system start"}}, false, nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "after starting") {
+		t.Errorf("err = %v", err)
+	}
+	if rechecked != 1 {
+		t.Errorf("rechecks = %d", rechecked)
+	}
+}
+
 func TestRuntimeStepReady(t *testing.T) {
 	pr := &fakePrompter{}
 	if err := RuntimeStep(context.Background(), Options{Prompter: pr}); err != nil {

@@ -37,7 +37,7 @@ func ExistingProjectVolumes(ctx context.Context, l VolumeLister) ([]string, erro
 	return roots, nil
 }
 
-// VolumesStep is setup step 6: warn that the new home seed reaches only new
+// VolumesStep is setup step 7 (spec 13.2): warn that the new home seed reaches only new
 // volumes, and print the prune command. It never prunes anything itself.
 func VolumesStep(ctx context.Context, o Options) error {
 	roots, err := ExistingProjectVolumes(ctx, o.Volumes)

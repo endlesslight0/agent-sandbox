@@ -1,5 +1,6 @@
-// Package secrets is the only writer of agent-sandbox's secrets.env. It
-// never returns or logs values; names are enough for the CLI and doctor.
+// Package secrets is the only writer of agent-sandbox's secrets.env
+// (spec 13.3). It never returns or logs values; names are enough for the CLI
+// and doctor.
 package secrets
 
 import (
@@ -33,6 +34,36 @@ func Keys(path string) ([]string, error) {
 		}
 	}
 	return keys, nil
+}
+
+// Get returns the value of key in path. It refuses a symlink or a file that
+// is not regular. The value is returned to the caller only; it must never be
+// printed or logged.
+func Get(path, key string) (string, error) {
+	if err := checkKey(key); err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s is a symlink", path)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if ok && k == key {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("%s is not set in %s", key, path)
 }
 
 // Set adds or replaces key=value. Other lines and comments are kept, an

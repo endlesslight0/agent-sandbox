@@ -12,6 +12,12 @@ import (
 	"text/tabwriter"
 )
 
+// Names of the checks with behaviour beyond the table.
+const (
+	checkService = "container service"
+	checkKernel  = "kernel"
+)
+
 // Status is a check result.
 type Status string
 
@@ -23,14 +29,6 @@ const (
 
 // ErrUnsupported means this build has no doctor for the host OS (Linux).
 var ErrUnsupported = errors.New("agent-sandbox doctor is not supported on Linux yet")
-
-// Supported refuses non-macOS hosts.
-func Supported(goos string) error {
-	if goos != "darwin" {
-		return ErrUnsupported
-	}
-	return nil
-}
 
 // Check is one doctor row.
 type Check struct {
@@ -54,6 +52,7 @@ type Tool struct {
 // Secrets is the state of ~/.config/agent-sandbox/secrets.env. Only key
 // names are carried; never values.
 type Secrets struct {
+	Path    string
 	Present bool
 	Mode    fs.FileMode
 	Keys    []string
@@ -62,7 +61,6 @@ type Secrets struct {
 
 // Project is the current directory and its filesystem.
 type Project struct {
-	Root, RootErr        string
 	IsProject            bool
 	CaseSensitive        bool
 	CaseErr              error
@@ -74,7 +72,6 @@ type Seed struct {
 	ClaudeOnboarding   bool
 	ClaudePermissive   bool
 	OpenCodePermissive bool
-	Err                error
 }
 
 // Probes are the observed inputs. They are injected so the checks are
@@ -127,14 +124,14 @@ func Run(_ context.Context, p Probes) []Check {
 	}
 
 	if p.ServiceRunning {
-		add("container service", OK, "running", "")
+		add(checkService, OK, "running", "")
 	} else {
-		add("container service", Fail, "not running", "container system start")
+		add(checkService, Fail, "not running", "container system start")
 	}
 	if p.KernelInstalled {
-		add("kernel", OK, "installed", "")
+		add(checkKernel, OK, "installed", "")
 	} else {
-		add("kernel", Fail, "not installed", "container system start (it offers the kernel download)")
+		add(checkKernel, Fail, "not installed", "container system start (it offers the kernel download)")
 	}
 
 	switch {
@@ -153,12 +150,16 @@ func Run(_ context.Context, p Probes) []Check {
 	}
 
 	switch {
+	case p.Secrets.Present && p.Secrets.Mode.Perm() != 0o600:
+		fix := "chmod 600 " + secretsPathPlaceholder
+		if p.Secrets.Path != "" {
+			fix = "chmod 600 " + p.Secrets.Path
+		}
+		add("secrets.env", Warn, fmt.Sprintf("mode %04o", p.Secrets.Mode.Perm()), fix)
 	case p.Secrets.Err != nil:
 		add("secrets.env", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
 	case !p.Secrets.Present:
 		add("secrets.env", Warn, "not found", "agent-sandbox setup")
-	case p.Secrets.Mode.Perm() != 0o600:
-		add("secrets.env", Warn, fmt.Sprintf("mode %04o", p.Secrets.Mode.Perm()), "chmod 600 "+secretsPathPlaceholder)
 	default:
 		add("secrets.env", OK, keyList(p.Secrets.Keys), "")
 	}
@@ -207,12 +208,10 @@ func Run(_ context.Context, p Probes) []Check {
 	}
 
 	switch {
-	case p.Seed.Err != nil:
-		add("home seed", Warn, p.Seed.Err.Error(), "agent-sandbox setup")
 	case !p.Seed.ClaudeOnboarding:
 		add("home seed", Warn, "Claude onboarding keys not seeded", "agent-sandbox setup")
 	case !p.Seed.ClaudePermissive || !p.Seed.OpenCodePermissive:
-		add("home seed", Warn, "permissive defaults not seeded (or declined)", "agent-sandbox setup")
+		add("home seed", Warn, "permissive defaults are not seeded", "run `agent-sandbox setup` to enable them; ignore if you declined")
 	default:
 		add("home seed", OK, "onboarding and permissive defaults", "")
 	}
@@ -311,8 +310,13 @@ func Blocking(checks []Check) (failures []Check, serviceStopped bool) {
 		if c.Status != Fail {
 			continue
 		}
-		if c.Name == "container service" {
+		if c.Name == checkService {
 			serviceStopped = true
+			continue
+		}
+		// A fresh Mac has no kernel until the service starts, and starting
+		// it offers the kernel download. Do not block on the kernel yet.
+		if c.Name == checkKernel && serviceStopped {
 			continue
 		}
 		failures = append(failures, c)

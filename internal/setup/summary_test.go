@@ -15,6 +15,7 @@ func TestSummaryRendersWritesUndoAndNext(t *testing.T) {
 		"undo: remove that line",
 		"global config: /cfg/config.toml",
 		"undo: edit those lines back",
+		"Claude project trust is not seeded",
 		"Next: cd <project> && agent-sandbox",
 	} {
 		if !strings.Contains(out, want) {

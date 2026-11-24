@@ -74,53 +74,102 @@ func (c Client) hostVersion() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// HostInfo is the runtime's host state for doctor and setup. It never starts
+// the service.
+type HostInfo struct {
+	OS, Arch, OSVersion string
+	OSVersionErr        error
+	Path, Version       string
+	VersionErr          error
+	ServiceRunning      bool
+	AppRoot             string
+}
+
+// Host probes the CLI version, service status and app root through the
+// wrapper. It makes no changes.
+func (c Client) Host(ctx context.Context) HostInfo {
+	info := HostInfo{OS: c.hostOS(), Arch: c.hostArch()}
+	info.OSVersion, info.OSVersionErr = c.hostVersion()
+	info.Path, _ = exec.LookPath("container")
+	if out, err := c.R.Output(ctx, "system", "version", "--format", "json"); err != nil {
+		info.VersionErr = err
+	} else {
+		var versions []struct {
+			AppName string `json:"appName"`
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(out, &versions); err != nil {
+			info.VersionErr = fmt.Errorf("parsing container system version: %w", err)
+		} else {
+			for _, v := range versions {
+				if v.AppName == "container" {
+					info.Version = v.Version
+				}
+			}
+			if info.Version == "" {
+				info.VersionErr = errors.New("container system version did not report the container CLI version")
+			}
+		}
+	}
+	var status struct {
+		Status string `json:"status"`
+		Paths  struct {
+			AppRoot string `json:"appRoot"`
+		} `json:"paths"`
+		Host struct {
+			Architecture    string `json:"architecture"`
+			OperatingSystem string `json:"operatingSystem"`
+		} `json:"host"`
+	}
+	if out, err := c.R.Output(ctx, "system", "status", "--format", "json"); err == nil {
+		if json.Unmarshal(out, &status) == nil {
+			info.ServiceRunning = status.Status == "running"
+			info.AppRoot = status.Paths.AppRoot
+			if status.Host.Architecture != "" {
+				info.Arch = status.Host.Architecture
+			}
+			if status.Host.OperatingSystem != "" && info.OSVersion == "" {
+				info.OSVersion = status.Host.OperatingSystem
+			}
+		}
+	}
+	return info
+}
+
 // Check implements engine.Engine: macOS >= 26, Apple silicon, container CLI
 // >= 1.7.0 and a running service. It never starts the service implicitly.
 func (c Client) Check(ctx context.Context) error {
-	if os, arch := c.hostOS(), c.hostArch(); os != "darwin" || arch != "arm64" {
-		return fmt.Errorf("this build runs on %s/%s; Apple container requires macOS on Apple silicon", os, arch)
+	info := c.Host(ctx)
+	if info.OS != "darwin" || info.Arch != "arm64" {
+		return fmt.Errorf("this build runs on %s/%s; Apple container requires macOS on Apple silicon", info.OS, info.Arch)
 	}
-	hv, err := c.hostVersion()
+	if info.OSVersionErr != nil {
+		return info.OSVersionErr
+	}
+	if n, ok := majorVersion(info.OSVersion); !ok || n < 26 {
+		return fmt.Errorf("macOS %s is too old; Apple container requires macOS 26 or newer", info.OSVersion)
+	}
+	if info.VersionErr != nil {
+		return fmt.Errorf("container is missing or not working: %w", info.VersionErr)
+	}
+	if !atLeast(info.Version, MinVersion) {
+		return fmt.Errorf("container %s is too old; agent-sandbox needs %s or newer", info.Version, MinVersion)
+	}
+	if !info.ServiceRunning {
+		return errors.New("the container service is not running; start it with 'container system start'")
+	}
+	return nil
+}
+
+// Start runs `container system start` through the wrapper, attached to stdio.
+// It is the one runtime action setup may take after an explicit yes.
+func (c Client) Start(ctx context.Context, stdio engine.Stdio) error {
+	code, err := c.R.Stream(ctx, stdio, "system", "start")
 	if err != nil {
 		return err
 	}
-	if n, ok := majorVersion(hv); !ok || n < 26 {
-		return fmt.Errorf("macOS %s is too old; Apple container requires macOS 26 or newer", hv)
-	}
-	out, err := c.R.Output(ctx, "system", "version", "--format", "json")
-	if err != nil {
-		return fmt.Errorf("container is missing or not working: %w", err)
-	}
-	var versions []struct {
-		AppName string `json:"appName"`
-		Version string `json:"version"`
-	}
-	if err := json.Unmarshal(out, &versions); err != nil {
-		return fmt.Errorf("parsing container system version: %w", err)
-	}
-	ver := ""
-	for _, v := range versions {
-		if v.AppName == "container" {
-			ver = v.Version
-		}
-	}
-	if ver == "" {
-		return errors.New("container system version did not report the container CLI version")
-	}
-	if !atLeast(ver, MinVersion) {
-		return fmt.Errorf("container %s is too old; agent-sandbox needs %s or newer", ver, MinVersion)
-	}
-	out, err = c.R.Output(ctx, "system", "status", "--format", "json")
-	var status struct {
-		Status string `json:"status"`
-	}
-	if err == nil {
-		if uerr := json.Unmarshal(out, &status); uerr != nil {
-			return fmt.Errorf("parsing container system status: %w", uerr)
-		}
-	}
-	if err != nil || status.Status != "running" {
-		return errors.New("the container service is not running; start it with 'container system start'")
+	if code != 0 {
+		return fmt.Errorf("container system start exited %d", code)
 	}
 	return nil
 }

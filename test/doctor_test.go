@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"k8c.io/agent-sandbox/internal/secrets"
 )
 
 func TestDoctorRealRuntime(t *testing.T) {
@@ -27,8 +29,11 @@ func TestDoctorRealRuntime(t *testing.T) {
 	}
 	const claudeDummy = "dummy-claude-value-never-print"
 	const openCodeDummy = "dummy-opencode-value-never-print"
-	secrets := "CLAUDE_CODE_OAUTH_TOKEN=" + claudeDummy + "\nOPENCODE_API_KEY=" + openCodeDummy + "\n"
-	if err := os.WriteFile(filepath.Join(cfgDir, "secrets.env"), []byte(secrets), 0o600); err != nil {
+	secretsFile := filepath.Join(cfgDir, "secrets.env")
+	if err := secrets.Set(secretsFile, "CLAUDE_CODE_OAUTH_TOKEN", claudeDummy); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set(secretsFile, "OPENCODE_API_KEY", openCodeDummy); err != nil {
 		t.Fatal(err)
 	}
 

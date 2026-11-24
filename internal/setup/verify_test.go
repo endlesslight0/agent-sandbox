@@ -102,6 +102,9 @@ func TestVerifyStepAuthPasteAgain(t *testing.T) {
 	if !strings.Contains(out, "rejected this key") {
 		t.Errorf("no rejection message: %s", out)
 	}
+	if !strings.Contains(out, "key from your OpenCode login was rejected") {
+		t.Errorf("imported key not named in the rejection: %s", out)
+	}
 }
 
 func TestVerifyStepAuthKeepAndRemove(t *testing.T) {
@@ -236,6 +239,51 @@ func TestVerifyStepMentionsImportAndCanDecline(t *testing.T) {
 	}
 }
 
+func TestRunUsesTheTagItJustBuilt(t *testing.T) {
+	p := testPaths(t)
+	keyFile(t, p, "OPENCODE_API_KEY", verifySecret)
+	v := &fakeVerifier{results: map[string][]fakeResult{"opencode": {{out: []byte("OK")}}}}
+	pr := &fakePrompter{
+		confirms: []bool{false, false, false, true, true},
+		choices:  []int{0, 2}, // keep OpenCode; default agent none
+	}
+	built := 0
+	err := Run(context.Background(), Options{
+		Paths: p, Prompter: pr, BaseImage: "", Verifier: v,
+		BuildBase: func(context.Context) (string, error) { built++; return "localhost/agent-sandbox-base:new", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if built != 1 {
+		t.Fatalf("build calls = %d", built)
+	}
+	if len(v.images) != 1 || v.images[0] != "localhost/agent-sandbox-base:new" {
+		t.Errorf("verification images = %q", v.images)
+	}
+}
+
+func TestVerifyStepKeyUnavailable(t *testing.T) {
+	p := testPaths(t)
+	keyFile(t, p, "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-old")
+	v := &fakeVerifier{results: map[string][]fakeResult{"claude": {
+		{err: &KeyUnavailableError{Name: "CLAUDE_CODE_OAUTH_TOKEN", Store: "/store", Err: errors.New("missing")}},
+	}}}
+	pr := &fakePrompter{confirms: []bool{true}}
+	if err := VerifyStep(context.Background(), Options{
+		Paths: p, Prompter: pr, BaseImage: "img", Verifier: v,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	out := pr.out.String()
+	if !strings.Contains(out, "Couldn't read CLAUDE_CODE_OAUTH_TOKEN") || !strings.Contains(out, "agent-sandbox setup") {
+		t.Errorf("output = %s", out)
+	}
+	if len(pr.choices) != 0 {
+		t.Error("asked to replace an unreadable key")
+	}
+}
+
 func TestVerifyStepBothAgents(t *testing.T) {
 	p := testPaths(t)
 	keyFile(t, p, "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-ok")
@@ -256,15 +304,33 @@ func TestVerifyStepBothAgents(t *testing.T) {
 }
 
 type fakeCombined struct {
-	calls     [][]string
-	deadlines []bool
-	results   []fakeResult
+	calls       [][]string
+	deadlines   []bool
+	envFiles    []string
+	envContents []string
+	envModes    []os.FileMode
+	results     []fakeResult
 }
 
 func (f *fakeCombined) CombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, append([]string{name}, args...))
 	_, ok := ctx.Deadline()
 	f.deadlines = append(f.deadlines, ok)
+	for i, a := range args {
+		if a != "--env-file" || i+1 >= len(args) {
+			continue
+		}
+		path := args[i+1]
+		b, readErr := os.ReadFile(path)
+		fi, statErr := os.Stat(path)
+		f.envFiles = append(f.envFiles, path)
+		if readErr == nil {
+			f.envContents = append(f.envContents, string(b))
+		}
+		if statErr == nil {
+			f.envModes = append(f.envModes, fi.Mode().Perm())
+		}
+	}
 	q := f.results
 	if len(q) == 0 {
 		return nil, nil
@@ -275,17 +341,21 @@ func (f *fakeCombined) CombinedOutput(ctx context.Context, name string, args ...
 
 func TestContainerVerifierArgs(t *testing.T) {
 	sf := filepath.Join(t.TempDir(), "secrets.env")
+	if err := secrets.Set(sf, "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-verify-arg"); err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := t.TempDir()
 	c := &fakeCombined{results: []fakeResult{{out: []byte("OK")}}}
-	v := NewContainerVerifier(sf, c)
+	v := NewContainerVerifier(sf, runtimeDir, c)
 	out, err := v.Verify(context.Background(), "claude", "localhost/agent-sandbox-base:abc")
 	if err != nil || string(out) != "OK" {
 		t.Fatalf("out = %q err = %v", out, err)
 	}
-	if len(c.calls) != 1 {
-		t.Fatalf("calls = %q", c.calls)
+	if len(c.calls) != 1 || len(c.envFiles) != 1 {
+		t.Fatalf("calls = %q env files = %q", c.calls, c.envFiles)
 	}
 	args := c.calls[0]
-	want := []string{"container", "run", "--rm", "--env-file", sf, "--network", "default",
+	want := []string{"container", "run", "--rm", "--network", "default",
 		"localhost/agent-sandbox-base:abc", "claude", "-p", "Reply with OK"}
 	if args[0] != "container" || args[1] != "run" {
 		t.Errorf("argv = %q", args)
@@ -294,6 +364,24 @@ func TestContainerVerifierArgs(t *testing.T) {
 		if !containsString(args, w) {
 			t.Errorf("argv lacks %q: %q", w, args)
 		}
+	}
+	if !containsString(args, "--env-file") {
+		t.Errorf("argv lacks --env-file: %q", args)
+	}
+	if !strings.HasPrefix(c.envFiles[0], runtimeDir) {
+		t.Errorf("env file %q is not in the runtime dir %q", c.envFiles[0], runtimeDir)
+	}
+	if strings.Contains(strings.Join(args, "\x00"), sf) {
+		t.Error("the shared secrets file is in argv")
+	}
+	if c.envContents[0] != "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-verify-arg\n" {
+		t.Errorf("env content = %q", c.envContents[0])
+	}
+	if c.envModes[0] != 0o600 {
+		t.Errorf("env mode = %04o", c.envModes[0])
+	}
+	if _, err := os.Stat(c.envFiles[0]); !os.IsNotExist(err) {
+		t.Errorf("env file was not deleted: %v", err)
 	}
 	for i, a := range args {
 		if a == "-v" || a == "--volume" || a == "--name" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "agent-sandbox-verify-claude-") {
@@ -305,13 +393,66 @@ func TestContainerVerifierArgs(t *testing.T) {
 	}
 }
 
+func TestContainerVerifierLeastPrivilege(t *testing.T) {
+	sf := filepath.Join(t.TempDir(), "secrets.env")
+	if err := secrets.Set(sf, "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-verify-least"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set(sf, "OPENCODE_API_KEY", verifySecret); err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := t.TempDir()
+	c := &fakeCombined{results: []fakeResult{{out: []byte("OK")}, {out: []byte("OK")}}}
+	v := NewContainerVerifier(sf, runtimeDir, c)
+	if _, err := v.Verify(context.Background(), "claude", "img"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Verify(context.Background(), "opencode", "img"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.envContents) != 2 {
+		t.Fatalf("env contents = %q", c.envContents)
+	}
+	if !strings.Contains(c.envContents[0], "CLAUDE_CODE_OAUTH_TOKEN=") || strings.Contains(c.envContents[0], "OPENCODE_API_KEY") {
+		t.Errorf("claude env = %q", c.envContents[0])
+	}
+	if !strings.Contains(c.envContents[1], "OPENCODE_API_KEY=") || strings.Contains(c.envContents[1], "CLAUDE_CODE_OAUTH_TOKEN") {
+		t.Errorf("opencode env = %q", c.envContents[1])
+	}
+	for _, f := range c.envFiles {
+		if _, err := os.Stat(f); !os.IsNotExist(err) {
+			t.Errorf("env file %q was not deleted", f)
+		}
+	}
+}
+
+func TestContainerVerifierMissingKey(t *testing.T) {
+	sf := filepath.Join(t.TempDir(), "secrets.env")
+	if err := secrets.Set(sf, "OPENCODE_API_KEY", verifySecret); err != nil {
+		t.Fatal(err)
+	}
+	c := &fakeCombined{}
+	_, err := NewContainerVerifier(sf, t.TempDir(), c).Verify(context.Background(), "claude", "img")
+	var ke *KeyUnavailableError
+	if !errors.As(err, &ke) || ke.Name != "CLAUDE_CODE_OAUTH_TOKEN" {
+		t.Fatalf("err = %v", err)
+	}
+	if len(c.calls) != 0 {
+		t.Errorf("ran without the key: %q", c.calls)
+	}
+}
+
 func TestContainerVerifierCleanupOnError(t *testing.T) {
 	sf := filepath.Join(t.TempDir(), "secrets.env")
+	if err := secrets.Set(sf, "OPENCODE_API_KEY", verifySecret); err != nil {
+		t.Fatal(err)
+	}
+	runtimeDir := t.TempDir()
 	c := &fakeCombined{results: []fakeResult{
 		{out: []byte("timeout"), err: context.DeadlineExceeded},
 		{out: nil},
 	}}
-	v := NewContainerVerifier(sf, c)
+	v := NewContainerVerifier(sf, runtimeDir, c)
 	if _, err := v.Verify(context.Background(), "opencode", "img"); err == nil {
 		t.Fatal("timeout reported success")
 	}
@@ -333,7 +474,7 @@ func TestContainerVerifierCleanupOnError(t *testing.T) {
 
 func TestContainerVerifierUnknownAgent(t *testing.T) {
 	c := &fakeCombined{}
-	if _, err := NewContainerVerifier("sf", c).Verify(context.Background(), "nope", "img"); err == nil {
+	if _, err := NewContainerVerifier("sf", t.TempDir(), c).Verify(context.Background(), "nope", "img"); err == nil {
 		t.Fatal("accepted an unknown agent")
 	}
 	if len(c.calls) != 0 {
@@ -377,4 +518,34 @@ func containsString(s []string, v string) bool {
 		}
 	}
 	return false
+}
+
+func TestVerifyStepGenericErrorBothAgents(t *testing.T) {
+	for _, agent := range []string{"claude", "opencode"} {
+		t.Run(agent, func(t *testing.T) {
+			p := testPaths(t)
+			key, value := "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-old"
+			if agent == "opencode" {
+				key, value = "OPENCODE_API_KEY", verifySecret
+			}
+			keyFile(t, p, key, value)
+			v := &fakeVerifier{results: map[string][]fakeResult{agent: {
+				{out: []byte("unexpected exit"), err: errors.New("exit 1")},
+			}}}
+			pr := &fakePrompter{confirms: []bool{true}}
+			if err := VerifyStep(context.Background(), Options{
+				Paths: p, Prompter: pr, BaseImage: "img", Verifier: v,
+			}, false); err != nil {
+				t.Fatal(err)
+			}
+			out := pr.out.String()
+			if !strings.Contains(out, "Couldn't verify") || !strings.Contains(out, "doctor") {
+				t.Errorf("output = %s", out)
+			}
+			keys, _ := secrets.Keys(p.SecretsFile())
+			if len(keys) != 1 {
+				t.Errorf("key was not kept: %q", keys)
+			}
+		})
+	}
 }

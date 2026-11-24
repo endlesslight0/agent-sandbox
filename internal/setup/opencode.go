@@ -57,13 +57,7 @@ func OpenCodeStep(ctx context.Context, o Options) (imported bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	existing := false
-	for _, k := range keys {
-		if k == openCodeKey {
-			existing = true
-		}
-	}
-	if existing {
+	if hasKey(keys, openCodeKey) {
 		o.Prompter.Printf("%s: set", openCodeKey)
 		choice, err := o.Prompter.Choose("Keep, replace or remove it?", []string{"Keep", "Replace", "Remove"})
 		if err != nil {
@@ -210,6 +204,11 @@ func openCodePaths(ctx context.Context, o Options) (openCodeStorePaths, error) {
 		db = filepath.Join(data, "opencode.db")
 	}
 	paths := openCodeStorePaths{data: data, db: db, auth: filepath.Join(data, "auth.json")}
+	for _, dir := range []string{paths.data, filepath.Dir(paths.db)} {
+		if err := checkOpenCodeDir(dir); err != nil {
+			return openCodeStorePaths{}, err
+		}
+	}
 	for _, p := range []string{paths.data, paths.db, paths.auth} {
 		if strings.ContainsAny(p, "?#") {
 			return openCodeStorePaths{}, fmt.Errorf("path %q contains '?' or '#'", p)
@@ -343,6 +342,28 @@ func readOpenCodeKey(ctx context.Context, o Options, m *openCodeMeta) (string, e
 	return e.Key, nil
 }
 
+// checkOpenCodeDir refuses a symlinked (or foreign-owned) store directory,
+// so a leaf check cannot be bypassed through a symlinked parent.
+func checkOpenCodeDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink", dir)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s is not owned by you", dir)
+	}
+	return nil
+}
+
 func checkOpenCodeFile(fi os.FileInfo, path string) error {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s is a symlink", path)
@@ -367,6 +388,10 @@ func SeedOpenCode(dir string, permissive bool) error {
 			map[string]any{"action": "read", "resource": "*.env", "effect": "allow"},
 			map[string]any{"action": "read", "resource": "*.env.*", "effect": "allow"},
 		}
+	} else {
+		// Replace an earlier allow-all seed, including on a re-run that
+		// declines permissive mode.
+		cfg["permissions"] = []any{}
 	}
 	return MergeJSONFile(filepath.Join(dir, ".config", "opencode", "opencode.json"), cfg)
 }

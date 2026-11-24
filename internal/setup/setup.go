@@ -1,3 +1,5 @@
+// Package setup implements the guided first-time macOS setup (spec 13.2)
+// and the key, config, build, volume, verification and summary steps.
 package setup
 
 import (
@@ -13,7 +15,6 @@ import (
 type Options struct {
 	Paths    paths.Paths
 	Prompter Prompter
-	Runner   Runner
 	Output   OutputRunner
 	Capture  CaptureRunner
 	LookPath func(string) (string, error)
@@ -23,6 +24,9 @@ type Options struct {
 	RuntimeFailures []doctor.Check
 	ServiceStopped  bool
 	StartService    func(context.Context) error
+	// RecheckRuntime re-runs doctor's checks after the service starts; the
+	// kernel is often installed by that first start.
+	RecheckRuntime func(context.Context) ([]doctor.Check, bool, error)
 
 	Volumes   VolumeLister
 	Verifier  AgentVerifier
@@ -39,9 +43,6 @@ type Options struct {
 func Run(ctx context.Context, o Options) error {
 	if o.Prompter == nil {
 		return fmt.Errorf("setup needs a terminal")
-	}
-	if o.Runner == nil {
-		o.Runner = ExecRunner{}
 	}
 	if o.Output == nil {
 		o.Output = ExecOutput{}
@@ -74,9 +75,11 @@ func Run(ctx context.Context, o Options) error {
 	if err := AgentStep(ctx, o); err != nil {
 		return err
 	}
-	if err := BuildStep(ctx, o); err != nil {
+	tag, err := BuildStep(ctx, o)
+	if err != nil {
 		return err
 	}
+	o.BaseImage = tag
 	if err := VolumesStep(ctx, o); err != nil {
 		return err
 	}

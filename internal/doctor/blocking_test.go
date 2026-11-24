@@ -7,6 +7,7 @@ func TestBlocking(t *testing.T) {
 		{Name: "macOS", Status: OK},
 		{Name: "container", Status: Fail, Fix: "brew install container"},
 		{Name: "container service", Status: Fail},
+		{Name: "kernel", Status: Fail},
 		{Name: "base image", Status: Warn},
 		{Name: "secrets.env", Status: Warn},
 	}

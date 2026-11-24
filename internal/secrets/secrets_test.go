@@ -138,3 +138,66 @@ func TestSetValueNotInError(t *testing.T) {
 		t.Fatal("error contains the secret value")
 	}
 }
+
+func TestSetFailureLeavesTheFileUntouched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write in a read-only directory")
+	}
+	dir := filepath.Join(t.TempDir(), "cfg")
+	path := filepath.Join(dir, "secrets.env")
+	if err := Set(path, "A", "one"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o700) }()
+	if err := Set(path, "A", "two"); err == nil {
+		t.Fatal("write to a read-only directory succeeded")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("failed write changed the file: %q", after)
+	}
+}
+
+func TestGet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.env")
+	if err := Set(path, "A", "one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set(path, "B", "two"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Get(path, "A"); err != nil || got != "one" {
+		t.Errorf("Get A = %q, %v", got, err)
+	}
+	if _, err := Get(path, "MISSING"); err == nil || !strings.Contains(err.Error(), "MISSING") {
+		t.Errorf("missing Get = %v", err)
+	}
+	if _, err := Get(filepath.Join(t.TempDir(), "nope"), "A"); err == nil {
+		t.Error("Get on a missing file succeeded")
+	}
+}
+
+func TestGetRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.env")
+	if err := Set(real, "A", "one"); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "secrets.env")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Get(link, "A"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("Get symlink = %v", err)
+	}
+}

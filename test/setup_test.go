@@ -45,10 +45,6 @@ func (f *fakeSetupPrompter) Secret(string) (string, error) {
 	return v, nil
 }
 
-type fakeSetupRunner struct{}
-
-func (fakeSetupRunner) Run(context.Context, string, ...string) error { return nil }
-
 type fakeSetupCapture struct{ token string }
 
 func (f fakeSetupCapture) Capture(context.Context, string, ...string) ([]byte, []byte, error) {
@@ -57,6 +53,7 @@ func (f fakeSetupCapture) Capture(context.Context, string, ...string) ([]byte, [
 
 func TestSetupSeedsClaudeHome(t *testing.T) {
 	root := mustHomeDir(t)
+	t.Cleanup(func() { cleanupProject(t, root) })
 	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
@@ -74,7 +71,6 @@ func TestSetupSeedsClaudeHome(t *testing.T) {
 	err := setup.Run(context.Background(), setup.Options{
 		Paths:     paths.Paths{ConfigDir: cfgDir, DataDir: dataDir},
 		Prompter:  pr,
-		Runner:    fakeSetupRunner{},
 		Capture:   fakeSetupCapture{token: token},
 		BuildBase: func(context.Context) (string, error) { return "img", nil },
 		LookPath: func(name string) (string, error) {
@@ -124,6 +120,7 @@ func TestSetupSeedsClaudeHome(t *testing.T) {
 
 func TestSetupSeedsOpenCodeHome(t *testing.T) {
 	root := mustHomeDir(t)
+	t.Cleanup(func() { cleanupProject(t, root) })
 	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
@@ -146,7 +143,6 @@ func TestSetupSeedsOpenCodeHome(t *testing.T) {
 	err := setup.Run(context.Background(), setup.Options{
 		Paths:     paths.Paths{Home: filepath.Join(t.TempDir(), "home"), ConfigDir: cfgDir, DataDir: dataDir},
 		Prompter:  pr,
-		Runner:    fakeSetupRunner{},
 		Capture:   fakeSetupCapture{token: claudeToken},
 		BuildBase: func(context.Context) (string, error) { return "img", nil },
 		LookPath: func(name string) (string, error) {

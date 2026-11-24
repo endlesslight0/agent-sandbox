@@ -688,8 +688,23 @@ func mustHomeDir(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if root, err = filepath.EvalSymlinks(root); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	return root
+}
+
+// cleanupProject removes the containers, volumes and project images of a
+// test project. Existing tests use appleEnv.cleanup; setup tests only have a
+// directory, so they call this with the same project-id lookup.
+func cleanupProject(t *testing.T, root string) {
+	t.Helper()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	e := &appleEnv{t: t, id: project.ComputeID(root)}
+	e.cleanup()
 }
 
 func hostAddrs(t *testing.T) []netip.Prefix {

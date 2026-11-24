@@ -34,6 +34,8 @@ func (s *Summary) Render() string {
 			b.WriteString("    undo: " + it.Undo + "\n")
 		}
 	}
+	b.WriteString("Note: Claude project trust is not seeded; the first interactive `claude` in a project asks once,\n")
+	b.WriteString("      and `claude -p` never asks.\n")
 	b.WriteString("Next: cd <project> && agent-sandbox\n")
 	return b.String()
 }
