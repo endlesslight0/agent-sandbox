@@ -62,6 +62,13 @@ func (c *Check) Summary() string {
 
 // Prompt shows the diff and summary on out and asks for approval on in.
 func Prompt(c *Check, root string, in io.Reader, out io.Writer) (bool, error) {
+	return PromptContext(c, root, "", in, out)
+}
+
+// PromptContext is Prompt with extra context appended to the security
+// summary: global settings that cannot appear in the project config, such as
+// allow_case_insensitive_fs (spec 3.4).
+func PromptContext(c *Check, root, context string, in io.Reader, out io.Writer) (bool, error) {
 	diff, err := c.Diff()
 	if err != nil {
 		return false, err
@@ -70,8 +77,8 @@ func Prompt(c *Check, root string, in io.Reader, out io.Writer) (bool, error) {
 	if _, err := os.Stat(c.store.SnapshotDir()); errors.Is(err, fs.ErrNotExist) {
 		what = "has not been approved yet"
 	}
-	fmt.Fprintf(out, "agent-sandbox: %s %s:\n\n%s\nSecurity-relevant settings:\n%s\n",
-		filepath.Join(root, DirName), what, diff, c.Summary())
+	fmt.Fprintf(out, "agent-sandbox: %s %s:\n\n%s\nSecurity-relevant settings:\n%s%s\n",
+		filepath.Join(root, DirName), what, diff, c.Summary(), context)
 	fmt.Fprint(out, "Trust this sandbox config? [y/N] ")
 	line, err := bufio.NewReader(in).ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {

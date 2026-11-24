@@ -108,7 +108,11 @@ func TestSessionsMain(t *testing.T) {
 		"1":  "1 (agent-sandbox) S 0 1 1",
 		"23": "23 (bash) S 0 23 23",
 		"67": "67 (defunct) Z 23 67 23",
+		"89": "89 (agent-sandbox) S 1 89 89",
 	})
+	if err := os.WriteFile(filepath.Join(proc, "89", "status"), []byte("Uid:\t65533\t65533\t65533\t65533\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var out strings.Builder
 	// The test's own pid is not in the fake dir; exclude pid 23, the
 	// _sessions stand-in, and only the bash session remains.

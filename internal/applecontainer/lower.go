@@ -50,6 +50,7 @@ type Staged struct {
 type RunArgs struct {
 	Args   []string
 	Staged []Staged
+	Hash   string // policy hash, also the agent-sandbox.config label
 }
 
 // GuestBinds are applied by _init after nftables and before the privilege
@@ -68,13 +69,22 @@ type GuestBinds struct {
 // read-only overlays happen inside the guest. A read-only file outside the
 // project is staged into a directory mounted at /run/asb-files/<n>.
 func Lower(in Input) (RunArgs, GuestBinds, error) {
+	hash, err := ConfigHash(in)
+	if err != nil {
+		return RunArgs{}, GuestBinds{}, err
+	}
 	l := maps.Clone(in.Labels)
 	if l == nil {
 		l = map[string]string{}
 	}
-	l[labels.Config] = ConfigHash(in)
+	l[labels.Config] = hash
 	in.Labels = l
-	return lower(in)
+	out, binds, err := lower(in)
+	if err != nil {
+		return RunArgs{}, GuestBinds{}, err
+	}
+	out.Hash = hash
+	return out, binds, nil
 }
 
 func lower(in Input) (RunArgs, GuestBinds, error) {
@@ -133,6 +143,9 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 				target := "/run/asb-files/" + strconv.Itoa(staged)
 				if err := checkMountPath(dir, target); err != nil {
 					return RunArgs{}, GuestBinds{}, err
+				}
+				if strings.ContainsAny(target, ":") || strings.ContainsAny(m.Dst, ":") {
+					return RunArgs{}, GuestBinds{}, fmt.Errorf("--ro-bind-from cannot express %s:%s", target, m.Dst)
 				}
 				args = append(args, "--mount", "type=bind,source="+dir+",target="+target+",readonly")
 				// _init runs inside the guest, where the staged directory is
@@ -195,12 +208,12 @@ func checkMountPath(src, dst string) error {
 // run argv without labels, image and host addresses (which change too often
 // to be policy; spec 2.4, 4.4). A running sandbox with another hash was
 // started under another policy and must not be reused.
-func ConfigHash(in Input) string {
+func ConfigHash(in Input) (string, error) {
 	in.Labels = nil
 	in.Image = ""
 	lowered, _, err := lower(in)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	h := sha256.New()
 	for _, a := range lowered.Args {
@@ -210,7 +223,7 @@ func ConfigHash(in Input) string {
 		h.Write([]byte(a))
 		h.Write([]byte{0})
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ExecArgs returns the `container exec` argv for a session (spec 3.3). Every
@@ -247,7 +260,7 @@ func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string
 		"--network", "none",
 		"-v", volume + ":/v",
 	}
-	cmd := "touch /v/" + sandbox.VolumeMarker + " && chown -R " + strconv.Itoa(uid) + ":" + strconv.Itoa(gid) + " /v"
+	cmd := "touch /v/" + engine.VolumeMarker + " && chown -R " + strconv.Itoa(uid) + ":" + strconv.Itoa(gid) + " /v"
 	if seedDir != "" {
 		args = append(args, "--mount", "type=bind,source="+seedDir+",target=/seed,readonly")
 		cmd = "cp -R --preserve=mode,timestamps /seed/. /v/ && " + cmd

@@ -110,3 +110,14 @@ func TestDetectCaches(t *testing.T) {
 		t.Errorf("detectCaches(dir package.json) = %q", got)
 	}
 }
+
+func TestCaseDirs(t *testing.T) {
+	cfg := config.Config{Mounts: []config.Mount{
+		{Src: "/ro", Dst: "/ro", RO: true},
+		{Src: "/rw", Dst: "/rw"},
+	}}
+	got := caseDirs(cfg, []string{"/project"})
+	if want := []string{"/project", "/rw"}; !slices.Equal(got, want) {
+		t.Errorf("caseDirs = %q, want %q", got, want)
+	}
+}

@@ -226,27 +226,3 @@ func SessionEnvArgs(env []string) []string {
 	}
 	return args
 }
-
-// VolumeMarker is written into every volume by its init container.
-const VolumeMarker = ".agent-sandbox-volume"
-
-// VolumeInitArgs returns the one-shot podman run that gives a new volume to
-// the session user (spec 3.5): under keep-id a fresh volume belongs to
-// container root, and :U chowns it to --user. With a seedDir, its contents
-// are copied in.
-//
-// The init always leaves VolumeMarker behind. Podman chowns a volume that is
-// still empty to the user of the next container that mounts it, which is
-// the main container's --user 0:0, undoing :U (verified on podman 6.1).
-func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string {
-	args := []string{
-		"run", "--rm", "--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
-		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
-		"-v", volume + ":/v:U",
-	}
-	if seedDir == "" {
-		return append(args, image, "touch", "/v/"+VolumeMarker)
-	}
-	return append(args, "-v", seedDir+":/seed:ro,Z", image,
-		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/"+VolumeMarker)
-}

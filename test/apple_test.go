@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"k8c.io/agent-sandbox/internal/initd"
+	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -93,7 +94,7 @@ func (e *appleEnv) cleanup() {
 	out, _ := exec.Command("container", "list", "--all", "--format", "json").Output()
 	_ = json.Unmarshal(out, &cs)
 	for _, c := range cs {
-		if c.Configuration.Labels["agent-sandbox.project-id"] == e.id {
+		if c.Configuration.Labels[labels.ProjectID] == e.id {
 			_ = exec.Command("container", "delete", "--force", c.ID).Run()
 		}
 	}
@@ -106,7 +107,7 @@ func (e *appleEnv) cleanup() {
 	out, _ = exec.Command("container", "volume", "list", "--format", "json").Output()
 	_ = json.Unmarshal(out, &vs)
 	for _, v := range vs {
-		if v.Configuration.Labels["agent-sandbox.project-id"] == e.id {
+		if v.Configuration.Labels[labels.ProjectID] == e.id {
 			_ = exec.Command("container", "volume", "delete", v.Configuration.Name).Run()
 		}
 	}
@@ -638,7 +639,7 @@ func (e *appleEnv) containers() []appleContainerInfo {
 	}
 	var mine []appleContainerInfo
 	for _, c := range cs {
-		if c.Configuration.Labels["agent-sandbox.project-id"] == e.id {
+		if c.Configuration.Labels[labels.ProjectID] == e.id {
 			mine = append(mine, c)
 		}
 	}
@@ -662,7 +663,7 @@ func (e *appleEnv) volumes() []string {
 	}
 	var names []string
 	for _, v := range vs {
-		if v.Configuration.Labels["agent-sandbox.project-id"] == e.id {
+		if v.Configuration.Labels[labels.ProjectID] == e.id {
 			names = append(names, v.Configuration.Name)
 		}
 	}

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -136,5 +137,21 @@ func TestLoadResolvesMountsAndNamesFile(t *testing.T) {
 	_, err = Load(g, p, env)
 	if err == nil || !strings.Contains(err.Error(), "project.toml: mounts[0]") {
 		t.Errorf("want error naming project.toml and mounts[0], got %v", err)
+	}
+}
+
+func TestMountSourceDarwinPaths(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-specific refused sources")
+	}
+	env := mountEnv(t)
+	lib := filepath.Join(env.Home, "Library", "Keychains")
+	if err := os.MkdirAll(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{lib, "/Volumes", os.TempDir()} {
+		if _, err := resolveMount(Mount{Src: src, Dst: "/x", RO: true}, env); err == nil {
+			t.Errorf("mount source %s accepted", src)
+		}
 	}
 }

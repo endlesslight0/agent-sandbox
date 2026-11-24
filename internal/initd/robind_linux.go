@@ -70,13 +70,23 @@ func ensureEmptyFile(path string) error {
 		if fi.IsDir() {
 			return fmt.Errorf("read-only file bind target %s is a directory", path)
 		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("read-only file bind target %s is a symlink", path)
+		}
 		return nil
 	}
 	if !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	// The session user controls the home volume and could plant a symlink
+	// where this mount's parent goes. Creating a file through it would write
+	// somewhere else (possibly the project bind), so refuse.
+	if real, err := filepath.EvalSymlinks(dir); err != nil || real != dir {
+		return fmt.Errorf("read-only file bind target %s is under a symlink (%s)", path, real)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {

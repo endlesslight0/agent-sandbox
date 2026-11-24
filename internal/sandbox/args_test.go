@@ -94,32 +94,6 @@ func TestRunArgsNoEnvFile(t *testing.T) {
 	}
 }
 
-func TestVolumeInitArgs(t *testing.T) {
-	got := VolumeInitArgs("vol", 1000, 1001, "img", "")
-	want := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
-		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("no seed (-want +got):\n%s", diff)
-	}
-	got = VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1")
-	want = append(want[:len(want)-3], "-v", "/run/seed-1:/seed:ro,Z", "img",
-		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/.agent-sandbox-volume")
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("seed (-want +got):\n%s", diff)
-	}
-}
-
-func TestInitCommand(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Network = "restricted"
-	cfg.AllowCIDRs = []string{"10.0.0.1", "192.168.1.0/24"}
-	want := []string{"/usr/local/bin/agent-sandbox", "_init", "--network=restricted", "--idle=10m0s", "--uid=1000",
-		"--allow-cidr=10.0.0.1", "--allow-cidr=192.168.1.0/24"}
-	if diff := cmp.Diff(want, InitCommand(cfg, 1000, nil)); diff != "" {
-		t.Errorf("(-want +got):\n%s", diff)
-	}
-}
-
 func TestRunArgsGoldenWorktree(t *testing.T) {
 	p := project.Project{Root: "/home/u/src/proj", HasGit: true, ID: "proj-1a2b3c4d"}
 	cfg := config.Defaults()
@@ -272,5 +246,16 @@ func TestGitConfigAdd(t *testing.T) {
 	}
 	if len(GitConfigAdd(nil, "a", "b")) != 3 {
 		t.Error("empty env not handled")
+	}
+}
+
+func TestInitCommand(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Network = "restricted"
+	cfg.AllowCIDRs = []string{"10.0.0.1", "192.168.1.0/24"}
+	want := []string{"/usr/local/bin/agent-sandbox", "_init", "--network=restricted", "--idle=10m0s", "--uid=1000",
+		"--allow-cidr=10.0.0.1", "--allow-cidr=192.168.1.0/24"}
+	if diff := cmp.Diff(want, InitCommand(cfg, 1000, nil)); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
 	}
 }

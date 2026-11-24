@@ -213,7 +213,6 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	var runArgv, execArgv []string
 	var cfgHash string
 	var guestOverlaid []string
-	volumeInit := sandbox.VolumeInitArgs
 	if runtime.GOOS == "darwin" {
 		in := applecontainer.Input{
 			Container: container,
@@ -240,7 +239,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		if err := applecontainer.PrepareStaged(p.DataDir, container, lowered.Staged); err != nil {
 			return 1, fmt.Errorf("staging read-only file mounts: %w", err)
 		}
-		runArgv, cfgHash = lowered.Args, applecontainer.ConfigHash(in)
+		runArgv, cfgHash = lowered.Args, lowered.Hash
 		guestOverlaid = slices.Clone(binds.Ro)
 		for _, rf := range binds.RoFrom {
 			if _, dst, ok := strings.Cut(rf, ":"); ok {
@@ -258,7 +257,6 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			execIn.Env = sandbox.GitConfigAdd(execIn.Env, "safe.directory", "*")
 		}
 		execArgv = applecontainer.ExecArgs(execIn)
-		volumeInit = applecontainer.VolumeInitArgs
 	} else {
 		runIn := sandbox.RunInput{
 			Container: container,
@@ -297,7 +295,6 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		GitMode:      cfg.Git,
 		GitOverride:  o.Git != "",
 		ConfigHash:   cfgHash,
-		VolumeInit:   volumeInit,
 		Replace:      o.Replace,
 	}
 	if err := sb.Ensure(ctx); err != nil {
@@ -342,12 +339,7 @@ func statPath(path string) (bool, error) {
 // config mount, and reports whether any of them is on a case-insensitive
 // volume (the opt-in was then given, otherwise the gate refused).
 func (e *env) caseCheck(cfg config.Config, dirs []string) (bool, error) {
-	all := slices.Clone(dirs)
-	for _, m := range cfg.Mounts {
-		if !m.RO {
-			all = append(all, m.Src)
-		}
-	}
+	all := caseDirs(cfg, dirs)
 	if err := fspath.CheckCaseSensitive(all, cfg.AllowCaseInsensitiveFS, fspath.CaseSensitive); err != nil {
 		return false, err
 	}
@@ -361,6 +353,20 @@ func (e *env) caseCheck(cfg config.Config, dirs []string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// caseDirs returns the paths whose case-insensitivity matters: the project,
+// worktree and main .git, plus read-write mounts. Read-only mounts are
+// staged copies (files) or host-enforced directory binds (PLAN.md 3.5), so
+// the case bypass does not apply to them.
+func caseDirs(cfg config.Config, dirs []string) []string {
+	all := slices.Clone(dirs)
+	for _, m := range cfg.Mounts {
+		if !m.RO {
+			all = append(all, m.Src)
+		}
+	}
+	return all
 }
 
 // denyList is the built-in deny-list plus core.hooksPath targets and git

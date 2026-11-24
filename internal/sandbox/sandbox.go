@@ -13,7 +13,6 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
-	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 )
@@ -36,12 +35,9 @@ type Sandbox struct {
 	Volumes      []mounts.Volume
 	VolumeLabels map[string]string
 	VolumeImage  string // image for the one-shot volume init container
-	// VolumeInit builds the one-shot volume init argv; nil means
-	// VolumeInitArgs (podman). Apple container passes its own.
-	VolumeInit func(volume string, uid, gid int, image, seedDir string) []string
-	UID, GID   int
-	SeedDir    string // home seed; ignored if missing
-	TmpDir     string // where the seed copy is staged
+	UID, GID     int
+	SeedDir      string // home seed; ignored if missing
+	TmpDir       string // where the seed copy is staged
 
 	ReadyTimeout time.Duration // default 10s
 	ReadyPoll    time.Duration // default 100ms
@@ -137,18 +133,18 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 				return fmt.Errorf("sandbox %s is running in git mode %q, not %q; use another -n NAME for --git %s", s.Container, mode, s.GitMode, s.GitMode)
 			}
 			if !s.Replace {
-				return fmt.Errorf("the running sandbox uses git mode %q but the config now says %q; 'podman stop %s' first, or use --replace", mode, s.GitMode, s.Container)
+				return fmt.Errorf("the running sandbox uses git mode %q but the config now says %q; run 'agent-sandbox stop -n %s' first, or use --replace", mode, s.GitMode, c.Labels[labels.Name])
 			}
 			reason = "it uses another git mode"
 		case s.ConfigHash != "" && c.Labels[labels.Config] != s.ConfigHash:
 			if !s.Replace {
-				return fmt.Errorf("the running sandbox was started with a different configuration (network, mounts, readonly, resources, ...) and would not enforce the current one; 'podman stop %s' first, or use --replace", s.Container)
+				return fmt.Errorf("the running sandbox was started with a different configuration (network, mounts, readonly, resources, ...) and would not enforce the current one; run 'agent-sandbox stop -n %s' first, or use --replace", c.Labels[labels.Name])
 			}
 			reason = "it was started with a different configuration"
 		case s.stale(c):
 			if !s.Replace {
 				// Used anyway: an older image or binary enforces the same policy.
-				fmt.Fprintf(s.Log, "agent-sandbox: the sandbox runs an older image or agent-sandbox binary; 'podman stop %s' or --replace to pick up the new one\n", s.Container)
+				fmt.Fprintf(s.Log, "agent-sandbox: the sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n %s' or --replace to pick up the new one\n", c.Labels[labels.Name])
 				return nil
 			}
 			reason = "it runs an older image or agent-sandbox binary"
@@ -202,9 +198,7 @@ func (s *Sandbox) waitReady(ctx context.Context) error {
 	for {
 		// Non-empty, not just present: _init creates it empty at the start of
 		// setup and writes it after the privilege drop.
-		code, err := s.Engine.Exec(ctx, engine.Stdio{}, engine.ExecSpec{
-			Args: []string{"exec", s.Container, "test", "-s", initd.ReadyFile},
-		})
+		code, err := s.Engine.Exec(ctx, engine.Stdio{}, engine.ExecSpec{Args: s.Engine.ReadyArgs(s.Container)})
 		if err != nil {
 			return err
 		}
@@ -307,11 +301,7 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 		defer cleanup()
 		seed = dir
 	}
-	init := s.VolumeInit
-	if init == nil {
-		init = VolumeInitArgs
-	}
-	return s.Engine.Run(ctx, engine.RunSpec{Args: init(v.Name, s.UID, s.GID, s.VolumeImage, seed)})
+	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed)
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

@@ -293,3 +293,18 @@ func TestPruneCommands(t *testing.T) {
 		t.Errorf("calls (-want +got):\n%s", diff)
 	}
 }
+
+func TestVolumeInitArgs(t *testing.T) {
+	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "")
+	want := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
+		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("no seed (-want +got):\n%s", diff)
+	}
+	got = podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1")
+	want = append(want[:len(want)-3], "-v", "/run/seed-1:/seed:ro,Z", "img",
+		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/.agent-sandbox-volume")
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("seed (-want +got):\n%s", diff)
+	}
+}

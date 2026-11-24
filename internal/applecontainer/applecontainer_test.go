@@ -14,13 +14,13 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/prune"
 )
 
 func client(f *applecontainertest.Fake) applecontainer.Client {
 	return applecontainer.Client{
 		R:           f,
-		BinaryPath:  "/opt/agent-sandbox/bin/agent-sandbox",
 		HostOS:      "darwin",
 		HostArch:    "arm64",
 		HostVersion: "26.7.3",
@@ -91,7 +91,7 @@ func TestListContainersFiltersLabels(t *testing.T) {
 	}}
 	ctx := context.Background()
 
-	cs, err := client(f).ListContainers(ctx, map[string]string{"agent-sandbox": "1", "agent-sandbox.project-id": "proj-12345678"})
+	cs, err := client(f).ListContainers(ctx, map[string]string{labels.Managed: labels.ManagedValue, labels.ProjectID: "proj-12345678"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,9 +216,9 @@ func TestRunExecStopRemove(t *testing.T) {
 		{"run", "-d", "--name", "c1", "img"},
 		{"exec", "c1", "sh"},
 		{"stop", "--time", "10", "c1"},
-		{"delete", "c1"},
-		{"delete", "gone"},
-		{"delete", "c1"},
+		{"delete", "--force", "c1"},
+		{"delete", "--force", "gone"},
+		{"delete", "--force", "c1"},
 	}
 	if diff := cmp.Diff(wantCalls, f.Calls()); diff != "" {
 		t.Errorf("calls (-want +got):\n%s", diff)
@@ -307,7 +307,7 @@ func TestImages(t *testing.T) {
 	if len(is) != 3 {
 		t.Fatalf("ListImages = %d entries", len(is))
 	}
-	if is[0].ID != "aaa" || is[0].RepoTags[0] != "localhost/asb-p-1:one" || is[0].Labels["agent-sandbox.kind"] != "project" {
+	if is[0].ID != "aaa" || is[0].RepoTags[0] != "localhost/asb-p-1:one" || is[0].Labels[labels.Kind] != "project" {
 		t.Errorf("image[0] = %+v", is[0])
 	}
 	if is[0].Containers != 1 || is[1].Containers != 1 || is[2].Containers != 0 {
@@ -336,7 +336,7 @@ func TestVolumesAndMounts(t *testing.T) {
 	c := client(f)
 	ctx := context.Background()
 
-	vs, err := c.ListVolumes(ctx, map[string]string{"agent-sandbox": "1"})
+	vs, err := c.ListVolumes(ctx, map[string]string{labels.Managed: labels.ManagedValue})
 	if err != nil || len(vs) != 1 || vs[0].Name != "asb-p-1-home" {
 		t.Errorf("ListVolumes = %+v, %v", vs, err)
 	}
@@ -361,7 +361,7 @@ func TestPrunePlanFromAppleListing(t *testing.T) {
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		return applecontainertest.Result{Out: fixture(t)}
 	}}
-	cs, err := client(f).ListContainers(context.Background(), map[string]string{"agent-sandbox": "1"})
+	cs, err := client(f).ListContainers(context.Background(), map[string]string{labels.Managed: labels.ManagedValue})
 	if err != nil {
 		t.Fatal(err)
 	}

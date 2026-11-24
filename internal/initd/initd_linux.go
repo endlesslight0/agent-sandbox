@@ -32,7 +32,7 @@ func (o *Options) defaults() {
 }
 
 // Main runs PID 1 and returns its exit code. Messages go to log, which ends
-// up in podman logs.
+// up in the engine's logs.
 func Main(o Options, log io.Writer) int {
 	o.defaults()
 	if os.Getpid() != 1 {

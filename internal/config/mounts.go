@@ -3,7 +3,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -70,6 +72,14 @@ func checkSrc(real string, rw bool, env Env) error {
 	if real == "/" || real == home {
 		return errors.New("mounting / or $HOME is not allowed")
 	}
+	if runtime.GOOS == "darwin" {
+		if real == "/Volumes" {
+			return errors.New("/Volumes is protected; mount a volume's directory instead")
+		}
+		if real == fspath.Real(os.TempDir()) {
+			return errors.New("$TMPDIR is protected")
+		}
+	}
 	denied := append(slices.Clone(deniedSystemDirs),
 		env.XDGRuntime,
 		filepath.Join(env.Home, ".ssh"),
@@ -80,6 +90,11 @@ func checkSrc(real string, rw bool, env Env) error {
 		filepath.Join(env.DataHome, "containers"),
 		env.DataDir,
 	)
+	if runtime.GOOS == "darwin" {
+		// Keychains, cookies and Apple container's volume images (under
+		// Library/Application Support/com.apple.container).
+		denied = append(denied, filepath.Join(env.Home, "Library"))
+	}
 	for _, d := range denied {
 		if !filepath.IsAbs(d) {
 			continue

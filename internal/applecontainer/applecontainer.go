@@ -1,7 +1,7 @@
 // Package applecontainer is a thin wrapper around Apple's `container` CLI
 // (macOS 26+, Apple silicon, one lightweight VM per container). It
 // implements engine.Engine; the argv builders and mount lowering live in
-// run.go so they stay pure and golden-testable.
+// lower.go so they stay pure and golden-testable.
 package applecontainer
 
 import (
@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 )
 
@@ -34,9 +35,6 @@ const MinVersion = "1.7.0"
 type Client struct {
 	R engine.Runner
 
-	// BinaryPath overrides BinaryPath (tests, and the lowering that mounts
-	// the staged binary).
-	BinaryPath string
 	// HostOS, HostArch and HostVersion default to runtime.GOOS/GOARCH and
 	// `sw_vers -productVersion`; tests set them.
 	HostOS      string
@@ -48,13 +46,6 @@ var _ engine.Engine = Client{}
 
 // Name implements engine.Engine.
 func (c Client) Name() string { return "container" }
-
-func (c Client) binPath() string {
-	if c.BinaryPath != "" {
-		return c.BinaryPath
-	}
-	return BinaryPath
-}
 
 func (c Client) hostOS() string {
 	if c.HostOS != "" {
@@ -374,6 +365,11 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 	return nil
 }
 
+// InitVolume implements engine.Engine.
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string) error {
+	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir)})
+}
+
 // VolumeExists implements engine.Engine.
 func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {
 	_, err := c.R.Output(ctx, "volume", "inspect", name)
@@ -438,6 +434,11 @@ func (c Client) Exec(ctx context.Context, stdio engine.Stdio, spec engine.ExecSp
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
+// ReadyArgs implements engine.Engine.
+func (c Client) ReadyArgs(container string) []string {
+	return []string{"exec", container, "test", "-s", initd.ReadyFile}
+}
+
 // Stop implements engine.Engine. A missing container is not an error.
 func (c Client) Stop(ctx context.Context, nameOrID string, timeout int) error {
 	_, err := c.R.Output(ctx, "stop", "--time", strconv.Itoa(timeout), nameOrID)
@@ -446,7 +447,7 @@ func (c Client) Stop(ctx context.Context, nameOrID string, timeout int) error {
 
 // Remove implements engine.Engine. A missing container is not an error.
 func (c Client) Remove(ctx context.Context, nameOrID string) error {
-	_, err := c.R.Output(ctx, "delete", nameOrID)
+	_, err := c.R.Output(ctx, "delete", "--force", nameOrID)
 	return ignoreNotFound(err)
 }
 
@@ -490,7 +491,7 @@ func (c Client) MountDestinations(ctx context.Context, nameOrID string) ([]strin
 // SessionCount implements engine.Engine by running the sandbox binary's
 // _sessions subcommand, which counts /proc entries inside the guest.
 func (c Client) SessionCount(ctx context.Context, nameOrID string) (int, error) {
-	out, err := c.R.Output(ctx, "exec", nameOrID, c.binPath(), "_sessions")
+	out, err := c.R.Output(ctx, "exec", nameOrID, BinaryPath, "_sessions")
 	if err != nil {
 		return 0, err
 	}

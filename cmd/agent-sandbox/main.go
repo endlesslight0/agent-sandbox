@@ -68,7 +68,7 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	var strict, gc, replace bool
 	root := &cobra.Command{
 		Use:           "agent-sandbox [-n NAME [--git MODE]] [--strict] [--gc] [--replace] [-- CMD ARGS...]",
-		Short:         "Run AI coding agents in a per-project rootless podman sandbox",
+		Short:         "Run AI coding agents in a per-project sandbox (rootless podman on Linux, Apple container on macOS)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		// Unknown positional arguments are an error, so they are never

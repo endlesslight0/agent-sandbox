@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/initd"
 )
 
 // The engine seam's shared types; aliases keep the podman package's
@@ -101,6 +102,33 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 	}
 	_, err := c.R.Output(ctx, append(args, name)...)
 	return err
+}
+
+// InitVolume implements engine.Engine with the podman one-shot volume init.
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string) error {
+	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir)})
+}
+
+// VolumeInitArgs returns the one-shot podman run that gives a new volume to
+// the session user (spec 3.5): under keep-id a fresh volume belongs to
+// container root, and :U chowns it to --user. With a seedDir, its contents
+// are copied in.
+//
+// The init always leaves engine.VolumeMarker behind. Podman chowns a volume
+// that is still empty to the user of the next container that mounts it,
+// which is the main container's --user 0:0, undoing :U (verified on podman
+// 6.1).
+func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string {
+	args := []string{
+		"run", "--rm", "--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
+		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
+		"-v", volume + ":/v:U",
+	}
+	if seedDir == "" {
+		return append(args, image, "touch", "/v/"+engine.VolumeMarker)
+	}
+	return append(append(args, "-v", seedDir+":/seed:ro,Z"), image,
+		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/"+engine.VolumeMarker)
 }
 
 // VolumeRemove force-removes a named volume. Force also removes every
@@ -317,4 +345,9 @@ func (c Client) Run(ctx context.Context, spec engine.RunSpec) error {
 // sandbox.ExecArgs.
 func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (int, error) {
 	return c.R.Stream(ctx, stdio, spec.Args...)
+}
+
+// ReadyArgs implements engine.Engine.
+func (c Client) ReadyArgs(container string) []string {
+	return []string{"exec", container, "test", "-s", initd.ReadyFile}
 }

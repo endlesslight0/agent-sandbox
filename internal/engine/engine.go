@@ -13,6 +13,9 @@ import (
 	"strings"
 )
 
+// VolumeMarker is written into every named volume by its init container.
+const VolumeMarker = ".agent-sandbox-volume"
+
 // Stdio connects a streamed command to the terminal or buffers.
 type Stdio struct {
 	In  io.Reader
@@ -111,6 +114,9 @@ type Engine interface {
 	Build(ctx context.Context, stdio Stdio, spec BuildSpec) error
 
 	VolumeExists(ctx context.Context, name string) (bool, error)
+	// InitVolume creates a fresh volume's marker and gives the volume to the
+	// session user. seedDir, if not "", is copied in first.
+	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string) error
 	VolumeCreate(ctx context.Context, name string, labels map[string]string) error
 	VolumeRemove(ctx context.Context, name string) error
 	VolumeRemoveUnused(ctx context.Context, name string) error
@@ -119,6 +125,8 @@ type Engine interface {
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
 	Run(ctx context.Context, spec RunSpec) error
 	Exec(ctx context.Context, stdio Stdio, spec ExecSpec) (int, error)
+	// ReadyArgs returns the argv that probes the non-empty ready file.
+	ReadyArgs(container string) []string
 	Stop(ctx context.Context, nameOrID string, timeout int) error
 	Remove(ctx context.Context, nameOrID string) error
 	Logs(ctx context.Context, nameOrID string, w io.Writer) error

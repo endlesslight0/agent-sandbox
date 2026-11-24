@@ -103,7 +103,11 @@ func (e *env) checkTrust() (trust.State, error) {
 	if !interactive() {
 		return 0, errUntrusted
 	}
-	ok, err := trust.Prompt(c, e.proj.Root, os.Stdin, os.Stderr)
+	context := ""
+	if g, err := e.loadConfig(trust.Implicit); err == nil && g.AllowCaseInsensitiveFS {
+		context = "  allow_case_insensitive_fs = true (global): protected files on a case-insensitive volume are hashed before the session and changes are reported afterwards, not prevented.\n"
+	}
+	ok, err := trust.PromptContext(c, e.proj.Root, context, os.Stdin, os.Stderr)
 	if err != nil {
 		return 0, err
 	}

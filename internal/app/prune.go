@@ -254,7 +254,7 @@ func printPlan(w io.Writer, p prune.Plan, dryRun bool) error {
 	}
 	if len(p.Unknown) > 0 {
 		fmt.Fprintf(w, "Kept everything of %d project(s) whose directory was never recorded (agent-sandbox before prune): %s.\n"+
-			"Remove it with --all-projects, or delete their volumes with podman volume rm.\n",
+			"Remove it with --all-projects, or remove their volumes with 'agent-sandbox prune volumes --all-projects'.\n",
 			len(p.Unknown), strings.Join(p.Unknown, ", "))
 	}
 	return nil
