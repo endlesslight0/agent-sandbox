@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/engine"
+
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 )
@@ -155,6 +157,67 @@ func TestMountDestinations(t *testing.T) {
 	}
 }
 
+func TestBuildArgs(t *testing.T) {
+	f := &podmantest.Fake{}
+	c := podman.Client{R: f}
+	ctx := context.Background()
+	spec := engine.BuildSpec{
+		Tag:        "localhost/agent-sandbox-base:abc",
+		ContextDir: "/ctx",
+		File:       "/ctx/Containerfile",
+		Labels:     map[string]string{"agent-sandbox": "1", "agent-sandbox.kind": "base"},
+		BuildArgs:  []string{"BASE_IMAGE=localhost/agent-sandbox-base:def"},
+	}
+	if err := c.Build(ctx, engine.Stdio{}, spec); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"build", "--tag", "localhost/agent-sandbox-base:abc", "--file", "/ctx/Containerfile",
+		"--build-arg", "BASE_IMAGE=localhost/agent-sandbox-base:def",
+		"--label", "agent-sandbox=1", "--label", "agent-sandbox.kind=base",
+		"/ctx",
+	}
+	if diff := cmp.Diff(want, f.CallsWith("build")[0]); diff != "" {
+		t.Errorf("build argv (-want +got):\n%s", diff)
+	}
+	if err := c.Build(ctx, engine.Stdio{}, engine.BuildSpec{Tag: "t", ContextDir: "/c", File: "/c/Containerfile", Pull: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := f.CallsWith("build")[1]
+	if got[len(got)-3] != "--pull=always" || got[len(got)-2] != "--no-cache" {
+		t.Errorf("pull argv = %q", got)
+	}
+}
+
+func TestSessionCount(t *testing.T) {
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		return podmantest.Result{Out: "PID         USER\n1           nobody\n7           65533\n12          kron\n13          1000\n"}
+	}}
+	n, err := (podman.Client{R: f}).SessionCount(context.Background(), "c")
+	if err != nil || n != 2 {
+		t.Errorf("SessionCount = %d, %v; want 2", n, err)
+	}
+}
+
+func TestEngineNameAndCheck(t *testing.T) {
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		return podmantest.Result{Out: "6.1.3\n"}
+	}}
+	c := podman.Client{R: f}
+	if c.Name() != "podman" {
+		t.Errorf("Name = %q", c.Name())
+	}
+	if err := c.Check(context.Background()); err != nil {
+		t.Errorf("Check: %v", err)
+	}
+	f.Handler = func(args []string) podmantest.Result {
+		return podmantest.Result{Out: "4.9.0\n"}
+	}
+	if err := c.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Errorf("old Check = %v", err)
+	}
+}
+
 func TestManagementCommands(t *testing.T) {
 	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
 		switch args[0] {
@@ -195,8 +258,10 @@ func TestManagementCommands(t *testing.T) {
 func TestPruneCommands(t *testing.T) {
 	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
 		if args[0] == "images" {
-			return podmantest.Result{Out: `[{"Id":"abc","RepoTags":["localhost/asb-p-1:x"],"Labels":{"k":"v"},"Containers":2,"Size":5},
-				{"Id":"def","RepoTags":null,"Dangling":true}]`}
+			// podman images --format json has no RepoTags; the tags are in
+			// Names (null for a dangling image), as in podman 5 and 6.
+			return podmantest.Result{Out: `[{"Id":"abc","Names":["localhost/asb-p-1:x"],"Labels":{"k":"v"},"Containers":2,"Size":5},
+				{"Id":"def","Names":null,"Dangling":true}]`}
 		}
 		return podmantest.Result{}
 	}}

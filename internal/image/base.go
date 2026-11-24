@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/treehash"
 )
 
@@ -98,23 +98,10 @@ func BaseTag(contextDir string) (string, error) {
 	return BaseRepo + ":" + h[:16], nil
 }
 
-// BuildArgs returns the podman build argv.
-func BuildArgs(tag, contextDir string, opts BuildOptions) []string {
-	args := []string{"build", "--tag", tag, "--file", filepath.Join(contextDir, "Containerfile")}
-	args = append(args, labels.Args(labels.BaseImage())...)
-	switch {
-	case opts.Pull:
-		args = append(args, "--pull=always", "--no-cache")
-	case opts.NoCache:
-		args = append(args, "--no-cache")
-	}
-	return append(args, contextDir)
-}
-
 // EnsureBase returns the tag of the base image base (config key base),
 // building the image if it is missing or force is set. Builds run under a lock in workDir, so parallel
 // invocations build once. Build output goes to out.
-func EnsureBase(ctx context.Context, c podman.Client, base, overrideRoot, workDir string, opts BuildOptions, force bool, out io.Writer) (string, error) {
+func EnsureBase(ctx context.Context, c engine.Engine, base, overrideRoot, workDir string, opts BuildOptions, force bool, out io.Writer) (string, error) {
 	dir, cleanup, err := BaseContext(base, overrideRoot, workDir)
 	if err != nil {
 		return "", fmt.Errorf("base image context: %w", err)
@@ -141,12 +128,16 @@ func EnsureBase(ctx context.Context, c podman.Client, base, overrideRoot, workDi
 		}
 	}
 	fmt.Fprintf(out, "agent-sandbox: building %s (%s)\n", tag, base)
-	code, err := c.R.Stream(ctx, podman.Stdio{Out: out, Err: out}, BuildArgs(tag, dir, opts)...)
+	err = c.Build(ctx, engine.Stdio{Out: out, Err: out}, engine.BuildSpec{
+		Tag:        tag,
+		ContextDir: dir,
+		File:       filepath.Join(dir, "Containerfile"),
+		Labels:     labels.BaseImage(),
+		NoCache:    opts.NoCache,
+		Pull:       opts.Pull,
+	})
 	if err != nil {
-		return "", err
-	}
-	if code != 0 {
-		return "", fmt.Errorf("base image build failed (podman exit %d)", code)
+		return "", fmt.Errorf("base image build failed: %w", err)
 	}
 	return tag, nil
 }

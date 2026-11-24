@@ -12,6 +12,7 @@ import (
 	"golang.org/x/term"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/hostgit"
@@ -19,7 +20,6 @@ import (
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
@@ -180,8 +180,8 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	})
 
 	sb := &sandbox.Sandbox{
-		Podman:       e.pm,
-		Stdio:        podman.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr},
+		Engine:       e.pm,
+		Stdio:        engine.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr},
 		Log:          os.Stderr,
 		Container:    container,
 		Lookup:       labels.Lookup(proj.ID, o.Name),

@@ -5,12 +5,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
-	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 )
@@ -65,17 +65,31 @@ func TestProjectTag(t *testing.T) {
 	}
 }
 
-func TestProjectBuildArgs(t *testing.T) {
-	in := ProjectInput{ProjectID: "p-1", ProjectRoot: "/src/p", ContextDir: "/s", BaseTag: "localhost/agent-sandbox-base:abc"}
-	want := []string{
-		"build", "--tag", "t", "--file", "/s/Containerfile", "--build-arg", "BASE_IMAGE=localhost/agent-sandbox-base:abc",
+func TestEnsureProjectBuildSpec(t *testing.T) {
+	ctxDir := projectContext(t, "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n")
+	in := ProjectInput{ProjectID: "p-1", ProjectRoot: "/src/p", ContextDir: ctxDir, BaseTag: "localhost/agent-sandbox-base:abc", BaseImageID: "b1", WorkDir: t.TempDir()}
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		if args[0] == "image" {
+			return podmantest.Result{Code: 1}
+		}
+		return podmantest.Result{}
+	}}
+	if _, err := EnsureProject(context.Background(), podman.Client{R: f}, in, BuildOptions{Pull: true}, false, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
 	}
-	want = append(append(want, labels.Args(labels.ProjectImage("/src/p", "p-1"))...), "/s")
-	if diff := cmp.Diff(want, ProjectBuildArgs("t", in, BuildOptions{})); diff != "" {
-		t.Errorf("(-want +got):\n%s", diff)
+	build := f.CallsWith("build")[0]
+	for _, want := range []string{
+		"--build-arg", "BASE_IMAGE=localhost/agent-sandbox-base:abc",
+		"--label", "agent-sandbox.project-id=p-1",
+		"--no-cache",
+	} {
+		if !slices.Contains(build, want) {
+			t.Errorf("build argv lacks %q: %q", want, build)
+		}
 	}
-	if got := ProjectBuildArgs("t", in, BuildOptions{Pull: true}); got[len(got)-2] != "--no-cache" {
-		t.Errorf("pull: %q", got)
+	// The local base image must not be pulled from a registry.
+	if slices.Contains(build, "--pull=always") {
+		t.Errorf("project build pulls the local base image: %q", build)
 	}
 }
 
@@ -88,7 +102,7 @@ func TestEnsureProjectBuildsAndPrunes(t *testing.T) {
 		case "image":
 			return podmantest.Result{Code: 1}
 		case "images":
-			return podmantest.Result{Out: tag + "\nlocalhost/asb-p-1:old1\nlocalhost/asb-p-1:old2\n"}
+			return podmantest.Result{Out: `[{"Id":"i1","RepoTags":["` + tag + `","localhost/asb-p-1:old1"]},{"Id":"i2","RepoTags":["localhost/asb-p-1:old2"]}]`}
 		case "rmi":
 			if args[1] == "localhost/asb-p-1:old2" {
 				return podmantest.Result{Code: 2, Out: "image is in use by a container"}

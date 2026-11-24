@@ -109,7 +109,7 @@ func newSandbox(t *testing.T, w *world) (*Sandbox, *podmantest.Fake, *bytes.Buff
 	f := &podmantest.Fake{Handler: w.handle}
 	log := &bytes.Buffer{}
 	return &Sandbox{
-		Podman:       podman.Client{R: f},
+		Engine:       podman.Client{R: f},
 		Log:          log,
 		Container:    "asb-x-default",
 		Lookup:       labels.Lookup("x", "default"),

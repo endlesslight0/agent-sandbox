@@ -16,7 +16,6 @@ import (
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/prune"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -50,7 +49,7 @@ func Prune(ctx context.Context, o PruneOptions, out io.Writer) error {
 		// Other projects' resources: this may run outside any project.
 		var p paths.Paths
 		p, err = paths.FromEnv(os.Getenv)
-		e = &env{paths: p, pm: podman.Client{R: podman.CLI{}}}
+		e = &env{paths: p, pm: newEngine()}
 	}
 	if err != nil {
 		return err

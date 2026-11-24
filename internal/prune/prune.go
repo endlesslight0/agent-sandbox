@@ -14,9 +14,9 @@ import (
 	"slices"
 	"strings"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 )
 
@@ -62,9 +62,9 @@ type Dir struct {
 
 // Inventory is what exists.
 type Inventory struct {
-	Containers []podman.Container // every container matching labels.Owned
-	Volumes    []podman.Volume    // every volume matching labels.Owned
-	Images     []podman.Image     // every local image
+	Containers []engine.Container // every container matching labels.Owned
+	Volumes    []engine.Volume    // every volume matching labels.Owned
+	Images     []engine.Image     // every local image
 	Dirs       []Dir
 }
 
@@ -137,7 +137,7 @@ func Make(inv Inventory, o Options) Plan {
 	// images count as in use until every container using them is removed.
 	remaining := map[string]int{} // project ID -> containers that stay
 	removedFrom := map[string]int{}
-	for _, c := range sortedBy(inv.Containers, func(c podman.Container) string { return containerName(c) }) {
+	for _, c := range sortedBy(inv.Containers, func(c engine.Container) string { return containerName(c) }) {
 		id := c.Labels[labels.ProjectID]
 		if !selected(id) {
 			continue
@@ -159,7 +159,7 @@ func Make(inv Inventory, o Options) Plan {
 	}
 
 	if o.Volumes {
-		for _, v := range sortedBy(inv.Volumes, func(v podman.Volume) string { return v.Name }) {
+		for _, v := range sortedBy(inv.Volumes, func(v engine.Volume) string { return v.Name }) {
 			id := v.Labels[labels.ProjectID]
 			if !selected(id) {
 				continue
@@ -285,7 +285,7 @@ func stopped(state string) bool {
 	return false
 }
 
-func containerName(c podman.Container) string {
+func containerName(c engine.Container) string {
 	if len(c.Names) > 0 {
 		return c.Names[0]
 	}

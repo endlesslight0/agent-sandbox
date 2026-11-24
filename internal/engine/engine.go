@@ -1,0 +1,130 @@
+// Package engine is the container runtime agent-sandbox drives (spec 8).
+//
+// It is a seam, not an abstraction over every runtime feature: the argv
+// builders stay in the backend (podman, applecontainer) where their golden
+// tests are, and Engine carries the typed operations that the wrapper needs
+// to find, start, exec in and remove sandboxes.
+package engine
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Stdio connects a streamed command to the terminal or buffers.
+type Stdio struct {
+	In  io.Reader
+	Out io.Writer
+	Err io.Writer
+}
+
+// ExitError is an engine command that exited non-zero.
+type ExitError struct {
+	Command string // "podman" or "container"
+	Args    []string
+	Code    int
+	Stderr  string
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("%s %s: exit %d: %s", e.Command, strings.Join(e.Args, " "), e.Code, strings.TrimSpace(e.Stderr))
+}
+
+// Runner executes engine commands. It exists so tests can record argv
+// without a runtime, and so both backends share one CLI runner.
+type Runner interface {
+	// Output runs the command and returns its stdout. A non-zero exit is an *ExitError.
+	Output(ctx context.Context, args ...string) ([]byte, error)
+	// Stream runs the command attached to stdio and returns its exit code. The
+	// error is non-nil only if the command could not be run at all.
+	Stream(ctx context.Context, stdio Stdio, args ...string) (int, error)
+}
+
+// Container is one sandbox container as the wrapper sees it.
+type Container struct {
+	ID        string            `json:"Id"`
+	Names     []string          `json:"Names"`
+	State     string            `json:"State"`
+	ExitCode  int               `json:"ExitCode"` // 0 when the engine does not report it
+	Labels    map[string]string `json:"Labels"`
+	StartedAt int64             `json:"StartedAt"` // unix seconds
+}
+
+// Volume is one named volume.
+type Volume struct {
+	Name   string            `json:"Name"`
+	Labels map[string]string `json:"Labels"`
+}
+
+// Image is one local image.
+type Image struct {
+	ID         string            `json:"Id"`
+	RepoTags   []string          `json:"RepoTags"`
+	Labels     map[string]string `json:"Labels"`
+	Containers int               `json:"Containers"` // containers using it, any state
+	Dangling   bool              `json:"Dangling"`
+}
+
+// BuildSpec is one image build. File defaults to ContextDir/Containerfile;
+// Pull refreshes the distribution image and implies NoCache. Memory is only
+// used by engines with a separate builder VM (Apple container), where the
+// empty string means the builder's default.
+type BuildSpec struct {
+	Tag        string
+	ContextDir string
+	File       string
+	Labels     map[string]string
+	BuildArgs  []string // KEY=VAL
+	NoCache    bool
+	Pull       bool
+	Memory     string
+}
+
+// RunSpec is a complete engine argv for a run, built by the backend's pure
+// argv builder (sandbox.RunArgs or applecontainer.Lower). It starts with
+// "run"; Run waits for a one-shot command, and a detached run returns once
+// the runtime has created the container.
+type RunSpec struct {
+	Args []string
+}
+
+// ExecSpec is a complete engine argv for an exec, built by the backend's
+// argv builder. It starts with "exec".
+type ExecSpec struct {
+	Args []string
+}
+
+// Engine is the container runtime agent-sandbox drives (spec 3.1).
+type Engine interface {
+	Name() string
+	// Check verifies that the runtime is installed, new enough, and (for
+	// Apple container) that its service is running.
+	Check(ctx context.Context) error
+
+	ImageExists(ctx context.Context, ref string) (bool, error)
+	ImageID(ctx context.Context, ref string) (string, error)
+	ImageRemove(ctx context.Context, ref string) error
+	ImageTags(ctx context.Context, id string) ([]string, error)
+	ListImages(ctx context.Context) ([]Image, error)
+	Build(ctx context.Context, stdio Stdio, spec BuildSpec) error
+
+	VolumeExists(ctx context.Context, name string) (bool, error)
+	VolumeCreate(ctx context.Context, name string, labels map[string]string) error
+	VolumeRemove(ctx context.Context, name string) error
+	VolumeRemoveUnused(ctx context.Context, name string) error
+	ListVolumes(ctx context.Context, labels map[string]string) ([]Volume, error)
+
+	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
+	Run(ctx context.Context, spec RunSpec) error
+	Exec(ctx context.Context, stdio Stdio, spec ExecSpec) (int, error)
+	Stop(ctx context.Context, nameOrID string, timeout int) error
+	Remove(ctx context.Context, nameOrID string) error
+	Logs(ctx context.Context, nameOrID string, w io.Writer) error
+	MountDestinations(ctx context.Context, nameOrID string) ([]string, error)
+	// SessionCount counts a sandbox's session processes, excluding PID 1
+	// and the allowlist proxy. podman uses top; Apple container execs
+	// `agent-sandbox _sessions`.
+	SessionCount(ctx context.Context, nameOrID string) (int, error)
+}

@@ -3,6 +3,7 @@ package initd
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -99,5 +100,21 @@ func TestValidate(t *testing.T) {
 		if err := o.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestSessionsMain(t *testing.T) {
+	proc := fakeProc(t, map[string]string{
+		"1":  "1 (agent-sandbox) S 0 1 1",
+		"23": "23 (bash) S 0 23 23",
+		"67": "67 (defunct) Z 23 67 23",
+	})
+	var out strings.Builder
+	if code := SessionsMain(proc, &out); code != 0 || strings.TrimSpace(out.String()) != "1" {
+		t.Errorf("SessionsMain = %d, %q", code, out.String())
+	}
+	out.Reset()
+	if code := SessionsMain(filepath.Join(proc, "missing"), &out); code == 0 {
+		t.Errorf("missing proc dir reported success: %q", out.String())
 	}
 }

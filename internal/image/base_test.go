@@ -6,12 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 
 	"k8c.io/agent-sandbox/internal/config"
-	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 )
@@ -129,22 +127,6 @@ func TestBaseContextLegacyOverride(t *testing.T) {
 	}
 	if _, _, err := BaseContext("fedora:45", root, t.TempDir()); err == nil || !strings.Contains(err.Error(), "no longer used") {
 		t.Errorf("legacy override: err = %v", err)
-	}
-}
-
-func TestBuildArgs(t *testing.T) {
-	for _, tt := range []struct {
-		opts BuildOptions
-		want []string
-	}{
-		{BuildOptions{}, []string{"/c"}},
-		{BuildOptions{NoCache: true}, []string{"--no-cache", "/c"}},
-		{BuildOptions{Pull: true}, []string{"--pull=always", "--no-cache", "/c"}},
-	} {
-		tt.want = slices.Concat([]string{"build", "--tag", "t", "--file", "/c/Containerfile"}, labels.Args(labels.BaseImage()), tt.want)
-		if got := BuildArgs("t", "/c", tt.opts); !slices.Equal(got, tt.want) {
-			t.Errorf("BuildArgs(%+v) = %q", tt.opts, got)
-		}
 	}
 }
 

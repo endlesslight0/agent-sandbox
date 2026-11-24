@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -55,7 +55,7 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	if exe, err := executable(); err == nil {
 		binHash, _ = selfbin.Hash(exe)
 	}
-	slices.SortFunc(cs, func(a, b podman.Container) int {
+	slices.SortFunc(cs, func(a, b engine.Container) int {
 		return strings.Compare(a.Labels[labels.Project]+a.Labels[labels.Name],
 			b.Labels[labels.Project]+b.Labels[labels.Name])
 	})
@@ -69,8 +69,8 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 			uptime, sessions := "-", "-"
 			if c.State == "running" {
 				uptime = formatUptime(time.Since(time.Unix(c.StartedAt, 0)))
-				if ps, err := e.pm.Top(ctx, c.ID); err == nil {
-					sessions = fmt.Sprint(countSessions(ps))
+				if n, err := e.pm.SessionCount(ctx, c.ID); err == nil {
+					sessions = fmt.Sprint(n)
 				}
 			}
 			stale := "no"
@@ -120,25 +120,12 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 
 // isStale reports whether a sandbox runs an older binary, or an image whose
 // tag a newer build has taken over.
-func (e *env) isStale(ctx context.Context, c podman.Container, binHash string) bool {
+func (e *env) isStale(ctx context.Context, c engine.Container, binHash string) bool {
 	if binHash != "" && c.Labels[labels.Binary] != binHash {
 		return true
 	}
 	tags, err := e.pm.ImageTags(ctx, c.Labels[labels.ImageID])
 	return err != nil || len(tags) == 0
-}
-
-// countSessions counts session processes in podman top output: everything
-// but PID 1 and the proxy, which run as nobody and 65533.
-func countSessions(ps []podman.Process) int {
-	n := 0
-	for _, p := range ps {
-		if p.PID == "1" || p.User == "nobody" || p.User == "65534" || p.User == "65533" {
-			continue
-		}
-		n++
-	}
-	return n
 }
 
 func formatUptime(d time.Duration) string {
@@ -186,7 +173,7 @@ func Stop(ctx context.Context, name string, all bool, out io.Writer) error {
 	return nil
 }
 
-func (e *env) stopContainer(ctx context.Context, c podman.Container) error {
+func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
 		return err
 	}

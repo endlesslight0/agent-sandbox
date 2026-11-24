@@ -101,7 +101,7 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	root.AddCommand(
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
-		newPID1Cmd(code), newProxyCmd(),
+		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(),
 	)
 	return root
 }
@@ -262,6 +262,22 @@ func newPID1Cmd(code *int) *cobra.Command {
 	cmd.Flags().StringArrayVar(&o.AllowDomains, "allow-domain", nil, "allowlist mode: allowed host")
 	cmd.Flags().StringArrayVar(&o.HostAddrs, "host-addr", nil, "host interface address (addr/bits) to block in restricted rules")
 	return cmd
+}
+
+// newSessionsCmd prints the sandbox's session count. Hidden: the Apple
+// container engine runs it inside the guest because the CLI has no top.
+func newSessionsCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:    "_sessions",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if code := initd.SessionsMain("/proc", cmd.OutOrStdout()); code != 0 {
+				return errors.New("counting sessions")
+			}
+			return nil
+		},
+	}
 }
 
 // newProxyCmd is the allowlist proxy (spec 4.4), started by _init as its

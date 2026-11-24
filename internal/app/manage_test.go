@@ -12,15 +12,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/image"
-	"k8c.io/agent-sandbox/internal/podman"
 )
-
-func TestCountSessions(t *testing.T) {
-	ps := []podman.Process{{PID: "1", User: "nobody"}, {PID: "7", User: "65533"}, {PID: "12", User: "kron"}, {PID: "13", User: "kron"}, {PID: "20", User: "root"}}
-	if n := countSessions(ps); n != 3 {
-		t.Errorf("countSessions = %d, want 3", n)
-	}
-}
 
 func TestFormatUptime(t *testing.T) {
 	for d, want := range map[time.Duration]string{

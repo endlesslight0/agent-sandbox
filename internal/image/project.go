@@ -13,9 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/treehash"
 )
 
@@ -73,26 +73,11 @@ type ProjectInput struct {
 	WorkDir     string // holds the build lock
 }
 
-// ProjectBuildArgs returns the podman build argv. The base image is local,
-// so --pull only disables the cache here; build --pull refreshes the base
-// image itself.
-func ProjectBuildArgs(tag string, in ProjectInput, opts BuildOptions) []string {
-	args := []string{
-		"build", "--tag", tag, "--file", filepath.Join(in.ContextDir, "Containerfile"),
-		"--build-arg", "BASE_IMAGE=" + in.BaseTag,
-	}
-	args = append(args, labels.Args(labels.ProjectImage(in.ProjectRoot, in.ProjectID))...)
-	if opts.NoCache || opts.Pull {
-		args = append(args, "--no-cache")
-	}
-	return append(args, in.ContextDir)
-}
-
 // EnsureProject returns the project image tag, building it if missing or
 // if force is set. After a build, older tags of the project's image that no
 // container uses are removed. A failed build never touches a running
 // container.
-func EnsureProject(ctx context.Context, c podman.Client, in ProjectInput, opts BuildOptions, force bool, out io.Writer) (string, error) {
+func EnsureProject(ctx context.Context, c engine.Engine, in ProjectInput, opts BuildOptions, force bool, out io.Writer) (string, error) {
 	cf, err := os.ReadFile(filepath.Join(in.ContextDir, "Containerfile"))
 	if err != nil {
 		return "", err
@@ -121,29 +106,38 @@ func EnsureProject(ctx context.Context, c podman.Client, in ProjectInput, opts B
 		}
 	}
 	fmt.Fprintf(out, "agent-sandbox: building %s\n", tag)
-	code, err := c.R.Stream(ctx, podman.Stdio{Out: out, Err: out}, ProjectBuildArgs(tag, in, opts)...)
+	// The base image is local, so --pull only disables the cache here; an
+	// engine's build --pull would try to fetch the local base tag from a
+	// registry. build --pull refreshes the base image itself.
+	err = c.Build(ctx, engine.Stdio{Out: out, Err: out}, engine.BuildSpec{
+		Tag:        tag,
+		ContextDir: in.ContextDir,
+		File:       filepath.Join(in.ContextDir, "Containerfile"),
+		Labels:     labels.ProjectImage(in.ProjectRoot, in.ProjectID),
+		BuildArgs:  []string{"BASE_IMAGE=" + in.BaseTag},
+		NoCache:    opts.NoCache || opts.Pull,
+	})
 	if err != nil {
-		return "", err
-	}
-	if code != 0 {
-		return "", fmt.Errorf("project image build failed (podman exit %d)", code)
+		return "", fmt.Errorf("project image build failed: %w", err)
 	}
 	pruneProject(ctx, c, in.ProjectID, tag)
 	return tag, nil
 }
 
-// pruneProject removes the project's other image tags. Podman refuses to
-// remove an image a container uses, which keeps running sandboxes intact.
-func pruneProject(ctx context.Context, c podman.Client, projectID, keep string) {
+// pruneProject removes the project's other image tags. The engine refuses
+// to remove an image a container uses, which keeps running sandboxes intact.
+func pruneProject(ctx context.Context, c engine.Engine, projectID, keep string) {
 	repo := ProjectRepo(projectID)
-	out, err := c.R.Output(ctx, "images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference="+repo)
+	is, err := c.ListImages(ctx)
 	if err != nil {
 		return
 	}
-	for _, ref := range strings.Fields(string(out)) {
-		if ref == keep || !strings.HasPrefix(ref, repo+":") {
-			continue
+	for _, im := range is {
+		for _, ref := range im.RepoTags {
+			if ref == keep || !strings.HasPrefix(ref, repo+":") {
+				continue
+			}
+			_ = c.ImageRemove(ctx, ref)
 		}
-		_, _ = c.R.Output(ctx, "rmi", ref)
 	}
 }

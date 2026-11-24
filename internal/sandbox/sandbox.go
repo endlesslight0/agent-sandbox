@@ -11,17 +11,17 @@ import (
 	"slices"
 	"time"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
-	"k8c.io/agent-sandbox/internal/podman"
 )
 
 // Sandbox is one named sandbox of one project, fully resolved.
 type Sandbox struct {
-	Podman podman.Client
-	Stdio  podman.Stdio // the session's stdio
+	Engine engine.Engine
+	Stdio  engine.Stdio // the session's stdio
 	Log    io.Writer    // wrapper messages and logs of failed containers
 
 	Container string            // container name
@@ -84,11 +84,11 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 			return 1, err
 		}
 	}
-	code, err := s.Podman.R.Stream(ctx, s.Stdio, execArgv...)
+	code, err := s.Engine.Exec(ctx, s.Stdio, engine.ExecSpec{Args: execArgv})
 	if err != nil || code != 125 {
 		return code, err
 	}
-	// 125 is podman's own failure code. Retry only if the container is gone.
+	// 125 is the engine's own failure code. Retry only if the container is gone.
 	running, err := s.running(ctx)
 	if err != nil || running {
 		return code, nil
@@ -97,7 +97,7 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 	if err := s.ensureLocked(ctx); err != nil {
 		return 1, err
 	}
-	return s.Podman.R.Stream(ctx, s.Stdio, execArgv...)
+	return s.Engine.Exec(ctx, s.Stdio, engine.ExecSpec{Args: execArgv})
 }
 
 func (s *Sandbox) ensureLocked(ctx context.Context) error {
@@ -118,7 +118,7 @@ func (s *Sandbox) ensureLocked(ctx context.Context) error {
 
 // ensure makes sure the container is running. Must hold the lock.
 func (s *Sandbox) ensure(ctx context.Context) error {
-	cs, err := s.Podman.ListContainers(ctx, s.Lookup)
+	cs, err := s.Engine.ListContainers(ctx, s.Lookup)
 	if err != nil {
 		return err
 	}
@@ -152,10 +152,10 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 			return nil
 		}
 		fmt.Fprintf(s.Log, "agent-sandbox: replacing the running sandbox (%s); its sessions end\n", reason)
-		if err := s.Podman.Stop(ctx, c.ID, 10); err != nil {
+		if err := s.Engine.Stop(ctx, c.ID, 10); err != nil {
 			return fmt.Errorf("stopping the old sandbox: %w", err)
 		}
-		if err := s.Podman.Remove(ctx, c.ID); err != nil {
+		if err := s.Engine.Remove(ctx, c.ID); err != nil {
 			return fmt.Errorf("removing the old sandbox: %w", err)
 		}
 		cs = slices.Delete(cs, i, i+1)
@@ -164,18 +164,18 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 	for _, c := range cs {
 		if c.ExitCode != 0 {
 			fmt.Fprintf(s.Log, "agent-sandbox: the previous sandbox exited with code %d; its logs:\n", c.ExitCode)
-			if err := s.Podman.Logs(ctx, c.ID, s.Log); err != nil {
+			if err := s.Engine.Logs(ctx, c.ID, s.Log); err != nil {
 				fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
 			}
 		}
-		if err := s.Podman.Remove(ctx, c.ID); err != nil {
+		if err := s.Engine.Remove(ctx, c.ID); err != nil {
 			return err
 		}
 	}
 	if err := s.ensureVolumes(ctx); err != nil {
 		return err
 	}
-	if _, err := s.Podman.R.Output(ctx, s.RunArgv...); err != nil {
+	if err := s.Engine.Run(ctx, engine.RunSpec{Args: s.RunArgv}); err != nil {
 		return fmt.Errorf("starting the sandbox: %w", err)
 	}
 	return s.waitReady(ctx)
@@ -196,15 +196,16 @@ func (s *Sandbox) waitReady(ctx context.Context) error {
 	for {
 		// Non-empty, not just present: _init creates it empty at the start of
 		// setup and writes it after the privilege drop.
-		_, err := s.Podman.R.Output(ctx, "exec", s.Container, "test", "-s", initd.ReadyFile)
-		if err == nil {
-			return nil
-		}
-		var ee *podman.ExitError
-		if !errors.As(err, &ee) {
+		code, err := s.Engine.Exec(ctx, engine.Stdio{}, engine.ExecSpec{
+			Args: []string{"exec", s.Container, "test", "-s", initd.ReadyFile},
+		})
+		if err != nil {
 			return err
 		}
-		if ee.Code != 1 { // not just "no file yet": is the container still there?
+		if code == 0 {
+			return nil
+		}
+		if code != 1 { // not just "no file yet": is the container still there?
 			running, err := s.running(ctx)
 			if err != nil {
 				return err
@@ -226,10 +227,10 @@ func (s *Sandbox) waitReady(ctx context.Context) error {
 
 func (s *Sandbox) failStart(ctx context.Context, msg string) error {
 	fmt.Fprintf(s.Log, "agent-sandbox: %s; its logs:\n", msg)
-	if err := s.Podman.Logs(ctx, s.Container, s.Log); err != nil {
+	if err := s.Engine.Logs(ctx, s.Container, s.Log); err != nil {
 		fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
 	}
-	if err := s.Podman.Remove(ctx, s.Container); err != nil {
+	if err := s.Engine.Remove(ctx, s.Container); err != nil {
 		fmt.Fprintf(s.Log, "agent-sandbox: removing the failed sandbox: %v\n", err)
 	}
 	return errors.New(msg)
@@ -237,13 +238,13 @@ func (s *Sandbox) failStart(ctx context.Context, msg string) error {
 
 // stale reports whether the running sandbox was started from an older image
 // or binary.
-func (s *Sandbox) stale(c podman.Container) bool {
+func (s *Sandbox) stale(c engine.Container) bool {
 	return (s.ImageID != "" && c.Labels[labels.ImageID] != s.ImageID) ||
 		(s.BinaryHash != "" && c.Labels[labels.Binary] != s.BinaryHash)
 }
 
 func (s *Sandbox) running(ctx context.Context) (bool, error) {
-	cs, err := s.Podman.ListContainers(ctx, s.Lookup)
+	cs, err := s.Engine.ListContainers(ctx, s.Lookup)
 	if err != nil {
 		return false, err
 	}
@@ -259,18 +260,18 @@ func (s *Sandbox) running(ctx context.Context) (bool, error) {
 // A volume whose init fails is removed again, so it is retried next time.
 func (s *Sandbox) ensureVolumes(ctx context.Context) error {
 	for _, v := range s.Volumes {
-		ok, err := s.Podman.VolumeExists(ctx, v.Name)
+		ok, err := s.Engine.VolumeExists(ctx, v.Name)
 		if err != nil {
 			return err
 		}
 		if ok {
 			continue
 		}
-		if err := s.Podman.VolumeCreate(ctx, v.Name, s.VolumeLabels); err != nil {
+		if err := s.Engine.VolumeCreate(ctx, v.Name, s.VolumeLabels); err != nil {
 			return err
 		}
 		if err := s.initVolume(ctx, v); err != nil {
-			_ = s.Podman.VolumeRemove(ctx, v.Name)
+			_ = s.Engine.VolumeRemove(ctx, v.Name)
 			return fmt.Errorf("initializing volume %s: %w", v.Name, err)
 		}
 	}
@@ -287,8 +288,7 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 		defer cleanup()
 		seed = dir
 	}
-	_, err := s.Podman.R.Output(ctx, VolumeInitArgs(v.Name, s.UID, s.GID, s.VolumeImage, seed)...)
-	return err
+	return s.Engine.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(v.Name, s.UID, s.GID, s.VolumeImage, seed)})
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

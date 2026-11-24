@@ -2,6 +2,8 @@ package initd
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -29,6 +31,19 @@ func CountSessions(procDir string, exclude func(pid int) bool) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// SessionsMain prints the session count for the hidden `_sessions`
+// subcommand, which the Apple container engine runs inside the guest (the
+// CLI has no top). It never runs on the host: procDir has no /proc there.
+func SessionsMain(procDir string, out io.Writer) int {
+	n, err := CountSessions(procDir, nil)
+	if err != nil {
+		fmt.Fprintln(out, err)
+		return 1
+	}
+	fmt.Fprintln(out, n)
+	return 0
 }
 
 // procState returns the state letter from /proc/<pid>/stat.
