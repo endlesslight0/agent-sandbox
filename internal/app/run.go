@@ -80,6 +80,10 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		}
 		cfg.Git = o.Git
 	}
+	caseInsensitive, err := e.caseCheck(cfg, []string{proj.Root})
+	if err != nil {
+		return 1, err
+	}
 	statePath := scan.StatePath(p.DataDir, proj.ID)
 	if o.Strict || cfg.Strict {
 		recorded, err := scan.Load(statePath)
@@ -108,6 +112,11 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		wtCI, err := e.caseCheck(cfg, []string{wt.Path, wt.GitDir})
+		if err != nil {
+			return 1, err
+		}
+		caseInsensitive = caseInsensitive || wtCI
 		tree, gitDir = wt.Path, wt.GitDir
 		gitMount = &mounts.GitMount{GitDir: wt.GitDir, AdminDir: wt.AdminDir, ConfigWorktree: wt.ConfigWorktree}
 		gitEnv = sandbox.GitSessionEnv(o.Name, cfg.GitUserName, cfg.GitUserEmail)
@@ -119,6 +128,36 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	denyPresent, err := mounts.ResolveDeny(tree, deny)
 	if err != nil {
 		return 1, err
+	}
+	// With the opt-in on a case-insensitive volume, compare the protected
+	// files against the baseline the user accepted, not against the start of
+	// this session: a background or concurrent session must not become the
+	// next baseline (D2). The first run after trust records the baseline.
+	// Deleting the findings file after a run that reported a change is the
+	// user's acceptance: the next startup snapshots the current state.
+	baselinePath := ""
+	var baseline *scan.Baseline
+	if caseInsensitive {
+		baselinePath = scan.BaselinePath(p.DataDir, proj.ID)
+		if baseline, err = scan.LoadBaseline(baselinePath); err != nil {
+			return 1, fmt.Errorf("reading protected-file baseline: %w", err)
+		}
+		findingsExist := false
+		if _, statErr := os.Stat(statePath); statErr == nil {
+			findingsExist = true
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			return 1, fmt.Errorf("checking scan findings: %w", statErr)
+		}
+		if baseline == nil || scan.AcceptAfterReview(baseline, findingsExist) {
+			files, err := scan.Snapshot(tree, denyPresent)
+			if err != nil {
+				return 1, fmt.Errorf("recording protected files: %w", err)
+			}
+			baseline = &scan.Baseline{Files: files}
+			if err := scan.SaveBaseline(baselinePath, *baseline); err != nil {
+				return 1, fmt.Errorf("saving protected-file baseline: %w", err)
+			}
+		}
 	}
 	hasSecrets, err := config.CheckSecrets(p.SecretsFile())
 	if err != nil {
@@ -254,12 +293,24 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return code, err
 	}
+	var extra []scan.Finding
+	var after map[string]scan.FileState
+	if caseInsensitive {
+		after, err = scan.Snapshot(tree, denyPresent)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: recording protected files after the session: %v\n", err)
+			after = nil
+		} else {
+			extra = scan.Compare(baseline.Files, after)
+		}
+	}
 	e.postScan(ctx, container, scan.Input{
-		Root:       tree,
-		RootHadGit: proj.HasGit,
-		GitDir:     gitDir,
-		Deny:       deny,
-	}, plan, statePath)
+		Root:            tree,
+		RootHadGit:      proj.HasGit,
+		GitDir:          gitDir,
+		Deny:            deny,
+		CaseInsensitive: caseInsensitive,
+	}, extra, plan, statePath, baselinePath, baseline, after)
 	return code, nil
 }
 
@@ -270,6 +321,31 @@ func statPath(path string) (bool, error) {
 		return false, err
 	}
 	return fi.IsDir(), nil
+}
+
+// caseCheck runs the case-insensitivity gate over dirs and every read-write
+// config mount, and reports whether any of them is on a case-insensitive
+// volume (the opt-in was then given, otherwise the gate refused).
+func (e *env) caseCheck(cfg config.Config, dirs []string) (bool, error) {
+	all := slices.Clone(dirs)
+	for _, m := range cfg.Mounts {
+		if !m.RO {
+			all = append(all, m.Src)
+		}
+	}
+	if err := fspath.CheckCaseSensitive(all, cfg.AllowCaseInsensitiveFS, fspath.CaseSensitive); err != nil {
+		return false, err
+	}
+	for _, d := range all {
+		cs, err := fspath.CaseSensitive(d)
+		if err != nil {
+			return false, err
+		}
+		if !cs {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // denyList is the built-in deny-list plus core.hooksPath targets and git
@@ -331,7 +407,7 @@ func gitIncludes(rels []string, tree string, deny []string) ([]string, error) {
 
 // postScan runs the post-session scan (spec 7) and records and prints its
 // findings. Failures are warnings: the session has already run.
-func (e *env) postScan(ctx context.Context, container string, in scan.Input, plan mounts.Plan, statePath string) {
+func (e *env) postScan(ctx context.Context, container string, in scan.Input, extra []scan.Finding, plan mounts.Plan, statePath, baselinePath string, baseline *scan.Baseline, after map[string]scan.FileState) {
 	overlaid := map[string]bool{}
 	dsts, err := e.pm.MountDestinations(ctx, container)
 	if err != nil { // the sandbox is gone; fall back to this run's plan
@@ -343,7 +419,7 @@ func (e *env) postScan(ctx context.Context, container string, in scan.Input, pla
 		overlaid[d] = true
 	}
 	in.Overlaid = overlaid
-	current := scan.Scan(in)
+	current := append(scan.Scan(in), extra...)
 	recorded, err := scan.Load(statePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agent-sandbox: reading %s: %v\n", statePath, err)
@@ -354,6 +430,24 @@ func (e *env) postScan(ctx context.Context, container string, in scan.Input, pla
 	}
 	if len(all) > 0 {
 		fmt.Fprint(os.Stderr, scan.Warning(all, statePath))
+		// Remember that this run reported a protected-file change. If the
+		// user then deletes the findings file, the next startup accepts the
+		// current files as the baseline; a clean session does not need this
+		// marker because it replaces the baseline below.
+		if len(extra) > 0 && baseline != nil && baselinePath != "" {
+			marked := *baseline
+			marked.Findings = true
+			if err := scan.SaveBaseline(baselinePath, marked); err != nil {
+				fmt.Fprintf(os.Stderr, "agent-sandbox: saving protected-file baseline: %v\n", err)
+			}
+		}
+		return
+	}
+	// A clean session accepts the current protected files as the baseline.
+	if baselinePath != "" && after != nil {
+		if err := scan.SaveBaseline(baselinePath, scan.Baseline{Files: after}); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: saving protected-file baseline: %v\n", err)
+		}
 	}
 }
 

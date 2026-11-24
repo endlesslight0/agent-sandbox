@@ -1,0 +1,86 @@
+package scan
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+)
+
+// Baseline is the protected-file state the user last accepted. Findings
+// records that a comparison against it reported a change: deleting the
+// findings file after reviewing is how the user accepts the current state,
+// and the next startup then snapshots it as the new baseline.
+type Baseline struct {
+	Files    map[string]FileState `json:"files"`
+	Findings bool                 `json:"findings"`
+}
+
+// BaselinePath is where a project's persisted protected-file baseline lives.
+// It sits next to the findings, so `prune state` removes it too.
+func BaselinePath(dataDir, projectID string) string {
+	return filepath.Join(StatesDir(dataDir), projectID, "case-baseline")
+}
+
+// LoadBaseline reads a persisted baseline; a missing file has none. A plain
+// map (the format before the findings marker) is accepted as a clean
+// baseline.
+func LoadBaseline(path string) (*Baseline, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var env Baseline
+	if err := json.Unmarshal(b, &env); err == nil && env.Files != nil {
+		return &env, nil
+	}
+	var files map[string]FileState
+	if err := json.Unmarshal(b, &files); err != nil {
+		return nil, err
+	}
+	return &Baseline{Files: files}, nil
+}
+
+// AcceptAfterReview reports whether the user deleted the findings file after
+// a run that reported a protected-file change. Then the current files become
+// the new baseline. A baseline saved by a clean session stays in place, so a
+// change made after that session (by a background process, another session
+// or the host) is still reported.
+func AcceptAfterReview(b *Baseline, findingsExist bool) bool {
+	return b != nil && b.Findings && !findingsExist
+}
+
+// SaveBaseline writes the baseline atomically with mode 0600.
+func SaveBaseline(path string, baseline Baseline) error {
+	b, err := json.Marshal(baseline)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	// A unique temp file per writer: parallel invocations of one project
+	// save the same baseline, and a fixed .tmp name makes the loser's rename
+	// fail with ENOENT.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

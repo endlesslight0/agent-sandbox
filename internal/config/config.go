@@ -50,8 +50,13 @@ type Config struct {
 	Caches       []string
 	Resources    Resources
 	Strict       bool
-	GitUserName  string // worktree mode commit identity; "" means agent-sandbox (<name>)
-	GitUserEmail string // "" means agent-sandbox@localhost
+	// AllowCaseInsensitiveFS accepts a project on a case-insensitive volume
+	// (macOS default APFS), where a differently cased name can modify a
+	// read-only-protected file. Changes are then detected after the session
+	// instead of prevented. Global only.
+	AllowCaseInsensitiveFS bool
+	GitUserName            string // worktree mode commit identity; "" means agent-sandbox (<name>)
+	GitUserEmail           string // "" means agent-sandbox@localhost
 }
 
 // Defaults returns the configuration used when no file sets a key.
@@ -94,6 +99,9 @@ func Load(globalPath, projectPath string, env Env) (Config, error) {
 		if err := f.validate(p, env); err != nil {
 			return Config{}, err
 		}
+		if p == projectPath && f.AllowCaseInsensitiveFS != nil {
+			return Config{}, fmt.Errorf("%s: allow_case_insensitive_fs is global only; a project cannot relax host protection", p)
+		}
 		c.apply(f)
 	}
 	return c, nil
@@ -125,8 +133,11 @@ type file struct {
 	Caches       []string          `toml:"caches"`
 	Resources    *fileResources    `toml:"resources"`
 	Strict       *bool             `toml:"strict"`
-	GitUserName  *string           `toml:"git_user_name"`
-	GitUserEmail *string           `toml:"git_user_email"`
+	// AllowCaseInsensitiveFS is checked by Load: a project file may not
+	// relax host protection.
+	AllowCaseInsensitiveFS *bool   `toml:"allow_case_insensitive_fs"`
+	GitUserName            *string `toml:"git_user_name"`
+	GitUserEmail           *string `toml:"git_user_email"`
 }
 
 type fileResources struct {
@@ -202,6 +213,9 @@ func (c *Config) apply(f *file) {
 	}
 	if f.Strict != nil {
 		c.Strict = *f.Strict
+	}
+	if f.AllowCaseInsensitiveFS != nil {
+		c.AllowCaseInsensitiveFS = *f.AllowCaseInsensitiveFS
 	}
 	if f.GitUserName != nil {
 		c.GitUserName = *f.GitUserName

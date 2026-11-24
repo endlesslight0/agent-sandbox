@@ -31,6 +31,9 @@ type Input struct {
 	GitDir     string          // the protected top-level git dir, "" if none
 	Deny       []string        // deny-list entries, root-relative
 	Overlaid   map[string]bool // absolute paths overlaid read-only in the sandbox
+	// CaseInsensitive matches each deny-list component case-insensitively,
+	// so a planted ".ENVRC" is found next to an overlaid ".envrc" (D2).
+	CaseInsensitive bool
 }
 
 const (
@@ -79,6 +82,11 @@ func Scan(in Input) []Finding {
 	})
 	for _, rel := range in.Deny {
 		p := filepath.Join(in.Root, rel)
+		if in.CaseInsensitive {
+			if folded := foldPath(in.Root, rel); folded != "" {
+				p = folded
+			}
+		}
 		if _, err := os.Lstat(p); err != nil || in.Overlaid[p] {
 			continue
 		}
@@ -92,6 +100,30 @@ func Scan(in Input) []Finding {
 	}
 	slices.SortFunc(out, func(a, b Finding) int { return strings.Compare(a.Path, b.Path) })
 	return out
+}
+
+// foldPath returns the on-disk path for rel under root, matching every
+// component case-insensitively. It returns "" if a component is missing.
+func foldPath(root, rel string) string {
+	cur := root
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return ""
+		}
+		match := ""
+		for _, e := range entries {
+			if strings.EqualFold(e.Name(), part) {
+				match = e.Name()
+				break
+			}
+		}
+		if match == "" {
+			return ""
+		}
+		cur = filepath.Join(cur, match)
+	}
+	return cur
 }
 
 // pointsInto reports whether the .git file at p points into gitDir.
@@ -196,6 +228,6 @@ func Warning(fs []Finding, statePath string) string {
 	for _, f := range fs {
 		fmt.Fprintf(&b, "  %s\n      %s\n", f.Path, f.Reason)
 	}
-	fmt.Fprintf(&b, "Once reviewed, delete the paths or %s. With --strict, agent-sandbox refuses to start until then.\n", statePath)
+	fmt.Fprintf(&b, "Once reviewed, fix or delete the paths. Deleting %s clears the findings and accepts the current protected-file state; other findings may reappear while their path exists. With --strict, agent-sandbox refuses to start while findings remain.\n", statePath)
 	return b.String()
 }

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"k8c.io/agent-sandbox/internal/fspath"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,5 +159,86 @@ func TestWarning(t *testing.T) {
 		if !strings.Contains(w, want) {
 			t.Errorf("warning lacks %q:\n%s", want, w)
 		}
+	}
+}
+
+func TestScanFoldsDenyListCase(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".CLAUDE"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{".ENVRC", ".CLAUDE/SETTINGS.json"} {
+		if err := os.WriteFile(filepath.Join(root, p), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deny := []string{".envrc", ".claude/settings.json"}
+	in := Input{Root: root, Deny: deny, CaseInsensitive: true}
+	got := Scan(in)
+	want := []Finding{
+		{Path: filepath.Join(root, ".CLAUDE/SETTINGS.json"), Reason: reasonUnprotected},
+		{Path: filepath.Join(root, ".ENVRC"), Reason: reasonUnprotected},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("folded scan (-want +got):\n%s", diff)
+	}
+	// On a case-insensitive host the exact deny path resolves to the
+	// planted file too, so only assert the non-folding behavior where the
+	// filesystem can tell the names apart.
+	if cs, err := fspath.CaseSensitive(root); err == nil && cs {
+		in.CaseInsensitive = false
+		if got := Scan(in); len(got) != 0 {
+			t.Errorf("case-sensitive scan reported %+v", got)
+		}
+	}
+}
+
+func TestSnapshotAndCompare(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := filepath.Join(root, ".envrc")
+	if err := os.WriteFile(env, []byte("export A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deny := []string{".git", ".envrc", ".missing"}
+	before, err := Snapshot(root, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 1 || before[env].Hash == "" || before[env].Mode != 0o644 {
+		t.Fatalf("snapshot = %+v", before)
+	}
+	after, err := Snapshot(root, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Compare(before, after); len(got) != 0 {
+		t.Errorf("unchanged files reported: %+v", got)
+	}
+
+	if err := os.WriteFile(env, []byte("export A=2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(env, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	after, err = Snapshot(root, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := Compare(before, after)
+	if len(got) != 1 || got[0].Path != env || !strings.Contains(got[0].Reason, "changed since the last clean session") {
+		t.Errorf("changed file: %+v", got)
+	}
+
+	if err := os.Remove(env); err != nil {
+		t.Fatal(err)
+	}
+	after, _ = Snapshot(root, deny)
+	got = Compare(before, after)
+	if len(got) != 1 || !strings.Contains(got[0].Reason, "deleted") {
+		t.Errorf("deleted file: %+v", got)
 	}
 }

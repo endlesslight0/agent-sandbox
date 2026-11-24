@@ -243,6 +243,7 @@ Validation:
   could hold a stale `/run/asb/ready` and let a session start before the network rules are applied.
 - `env` must not set reserved keys: `HOME`, `PATH`, `USER`, `GIT_CONFIG_*`, `HTTP_PROXY`, `HTTPS_PROXY`,
   `http_proxy`, `https_proxy`, `NO_PROXY`, `no_proxy`, or any env var a cache preset sets.
+- `allow_case_insensitive_fs` is global only; setting it in a project config is an error (macOS, section 12).
 
 ### 3.2 Secrets
 
@@ -770,3 +771,5 @@ The README states these plainly:
 - Within one project, all named sandboxes share the home and cache volumes, so state planted by one session persists
   into later sessions of the same project.
 - A session can leave a background process running, which keeps the container from going idle; `stop` ends it.
+- macOS with `allow_case_insensitive_fs = true`: a protected file on a case-insensitive volume can be modified through a
+  differently cased name; agent-sandbox detects this after the session, it does not prevent it.

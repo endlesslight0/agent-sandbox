@@ -444,6 +444,7 @@ const configTemplate = `# agent-sandbox project config. Changes need approval: '
 ` + cachesTemplateLine + `
 # resources     = { memory = "8g", cpus = 4, pids = 4096 }
 # strict        = false               # refuse to start while scan findings are unresolved
+# allow_case_insensitive_fs is global only, in ~/.config/agent-sandbox/config.toml (macOS; see README)
 # git_user_name  = ""                 # worktree mode commit identity, default "agent-sandbox (<name>)"
 # git_user_email = ""                 # default "agent-sandbox@localhost"
 `

@@ -193,3 +193,13 @@ func TestLoadEmptyPathMeansNone(t *testing.T) {
 		t.Errorf("(-want +got):\n%s", diff)
 	}
 }
+
+func TestAllowCaseInsensitiveFSGlobalOnly(t *testing.T) {
+	c, err := load(t, "allow_case_insensitive_fs = true\n", "")
+	if err != nil || !c.AllowCaseInsensitiveFS {
+		t.Errorf("global opt-in: %+v, %v", c, err)
+	}
+	if _, err := load(t, "", "allow_case_insensitive_fs = true\n"); err == nil || !strings.Contains(err.Error(), "global") {
+		t.Errorf("project opt-in: %v, want a global-only error", err)
+	}
+}

@@ -129,6 +129,12 @@ git_user_name  = ""                 # worktree mode commit identity, default "ag
 git_user_email = ""                 # default "agent-sandbox@localhost"
 ```
 
+`allow_case_insensitive_fs = true` is **global only** (`~/.config/agent-sandbox/config.toml`) and off by default. On macOS,
+where the default APFS volume is case-insensitive, agent-sandbox refuses to start when the project or a read-write mount
+lies on such a volume, unless this opt-in is set: otherwise writing `.ENVRC` would modify the read-only-protected `.envrc`
+on the host. With the opt-in, protected files are hashed before each session and changes are reported afterwards; the
+post-session scan also matches the deny-list case-insensitively. A project config setting this key is an error.
+
 `mounts` refuses anything that would undo the sandbox: `/`, `$HOME`, system dirs, `$XDG_RUNTIME_DIR` (the podman
 socket), `~/.ssh`, `~/.gnupg`, `~/.config`, podman's storage, parents of the project, and read-write mounts of
 dotfiles or `$PATH` directories.
@@ -224,6 +230,8 @@ names their project IDs and keeps them, and `--all-projects` removes them.
 agent-sandbox narrows what an agent can do; it does not make running one risk-free.
 
 - Kernel and podman escapes are out of scope. The layers are rootless podman, user namespaces, seccomp and SELinux.
+- macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
+  a differently cased name. This is detected after the session, not prevented.
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are
   shared by all projects, so a leaked token is a leak for all of them.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
