@@ -303,3 +303,19 @@ func Render(checks []Check) string {
 	}
 	return b.String()
 }
+
+// Blocking separates the failing checks that must stop `setup` from the
+// service being down, which setup can offer to start. Warnings never block.
+func Blocking(checks []Check) (failures []Check, serviceStopped bool) {
+	for _, c := range checks {
+		if c.Status != Fail {
+			continue
+		}
+		if c.Name == "container service" {
+			serviceStopped = true
+			continue
+		}
+		failures = append(failures, c)
+	}
+	return failures, serviceStopped
+}

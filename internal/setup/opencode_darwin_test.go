@@ -85,7 +85,7 @@ func TestOpenCodeRealStores(t *testing.T) {
 				writeAuth(t, filepath.Join(data, "auth.json"), v1RealKey)
 			}
 			pr := &fakePrompter{confirms: tt.confirms, secrets: []string{tt.secret}}
-			err := OpenCodeStep(context.Background(), Options{
+			_, err := OpenCodeStep(context.Background(), Options{
 				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: ExecOutput{},
 				LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 			})

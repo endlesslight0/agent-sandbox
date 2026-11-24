@@ -10,6 +10,9 @@ import (
 
 	"golang.org/x/term"
 
+	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/doctor"
+	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/setup"
 )
@@ -24,13 +27,39 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	if err := setup.Run(ctx, setup.Options{
-		Paths:    p,
-		Prompter: setup.NewTerminal(os.Stdin, out),
-		Runner:   setup.ExecRunner{In: os.Stdin, Out: out, Err: os.Stderr},
-		Output:   setup.ExecOutput{},
-		Capture:  setup.ExecCapture{},
-	}); err != nil {
+	cfg := config.Defaults()
+	if c, err := config.Load(p.GlobalConfig(), "", setupConfigEnv(p)); err == nil {
+		cfg = c
+	}
+	e := newEngine()
+	checks := doctor.Run(ctx, runtimeProbes(ctx, p))
+	failures, serviceStopped := doctor.Blocking(checks)
+	start := setup.ExecRunner{In: os.Stdin, Out: out, Err: os.Stderr}
+	err = setup.Run(ctx, setup.Options{
+		Paths:           p,
+		Prompter:        setup.NewTerminal(os.Stdin, out),
+		Runner:          start,
+		Output:          setup.ExecOutput{},
+		Capture:         setup.ExecCapture{},
+		RuntimeFailures: failures,
+		ServiceStopped:  serviceStopped,
+		StartService: func(ctx context.Context) error {
+			if err := start.Run(ctx, "container", "system", "start"); err != nil {
+				return err
+			}
+			if !runtimeProbes(ctx, p).ServiceRunning {
+				return errors.New("the container service is still not running")
+			}
+			return nil
+		},
+		Volumes:   e,
+		Verifier:  setup.NewContainerVerifier(p.SecretsFile(), setup.ExecCombined{}),
+		BaseImage: baseImageTag(ctx, e, p, cfg.Base),
+		BuildBase: func(ctx context.Context) (string, error) {
+			return image.EnsureBase(ctx, e, cfg.Base, p.BaseOverrideDir(), p.RuntimeDir, image.BuildOptions{}, false, out)
+		},
+	})
+	if err != nil {
 		return 1, err
 	}
 	return 0, nil

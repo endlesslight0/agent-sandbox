@@ -36,7 +36,12 @@ func ClaudeStep(ctx context.Context, o Options) error {
 		}
 		switch choice {
 		case 0:
-			return SeedClaude(o.Paths.HomeSeedDir(), o.Permissive)
+			if err := SeedClaude(o.Paths.HomeSeedDir(), o.Permissive); err != nil {
+				return err
+			}
+			o.Summary.Add("Claude home seed: "+o.Paths.HomeSeedDir(),
+				"delete "+o.Paths.HomeSeedDir()+"; existing sandboxes keep their homes")
+			return nil
 		case 2:
 			if err := secrets.Remove(o.Paths.SecretsFile(), claudeKey); err != nil {
 				return err
@@ -84,12 +89,18 @@ func ClaudeStep(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	return saveClaudeToken(o, token)
+}
+
+// saveClaudeToken validates a token without echoing it, writes it and seeds
+// the home. It is shared by the setup step and re-verification.
+func saveClaudeToken(o Options, token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return errors.New("no token entered")
 	}
-	if strings.ContainsAny(token, "\r\n") {
-		return errors.New("token contains a newline")
+	if strings.ContainsAny(token, " \t\r\n") {
+		return errors.New("token contains whitespace")
 	}
 	if !strings.HasPrefix(token, "sk-ant-oat01-") {
 		o.Prompter.Printf("  warning: the token does not look like a Claude Code token (expected sk-ant-oat01-...); saving it anyway.")
@@ -98,9 +109,13 @@ func ClaudeStep(ctx context.Context, o Options) error {
 		return err
 	}
 	o.Prompter.Printf("  ✓ saved %s to %s (mode 0600)", claudeKey, o.Paths.SecretsFile())
+	o.Summary.Add("Claude token: "+o.Paths.SecretsFile()+" ("+claudeKey+")",
+		"remove that line, or re-run setup and choose remove")
 	if err := SeedClaude(o.Paths.HomeSeedDir(), o.Permissive); err != nil {
 		return fmt.Errorf("seeding Claude settings: %w", err)
 	}
+	o.Summary.Add("Claude home seed: "+o.Paths.HomeSeedDir(),
+		"delete "+o.Paths.HomeSeedDir()+"; existing sandboxes keep their homes")
 	return nil
 }
 

@@ -19,6 +19,7 @@ import (
 type fakeSetupPrompter struct {
 	out      strings.Builder
 	confirms []bool
+	choices  []int
 	secrets  []string
 }
 
@@ -30,7 +31,14 @@ func (f *fakeSetupPrompter) Confirm(string, bool) (bool, error) {
 	f.confirms = f.confirms[1:]
 	return v, nil
 }
-func (f *fakeSetupPrompter) Choose(string, []string) (int, error) { return 0, nil }
+func (f *fakeSetupPrompter) Choose(string, []string) (int, error) {
+	if len(f.choices) == 0 {
+		return 0, nil
+	}
+	v := f.choices[0]
+	f.choices = f.choices[1:]
+	return v, nil
+}
 func (f *fakeSetupPrompter) Secret(string) (string, error) {
 	v := f.secrets[0]
 	f.secrets = f.secrets[1:]
@@ -62,12 +70,13 @@ func TestSetupSeedsClaudeHome(t *testing.T) {
 	}
 	dataDir := t.TempDir()
 	const token = "sk-ant-oat01-fake-setup-token"
-	pr := &fakeSetupPrompter{confirms: []bool{true, true, false}, secrets: []string{token}}
+	pr := &fakeSetupPrompter{confirms: []bool{true, true, false, false, false}, choices: []int{2}, secrets: []string{token}}
 	err := setup.Run(context.Background(), setup.Options{
-		Paths:    paths.Paths{ConfigDir: cfgDir, DataDir: dataDir},
-		Prompter: pr,
-		Runner:   fakeSetupRunner{},
-		Capture:  fakeSetupCapture{token: token},
+		Paths:     paths.Paths{ConfigDir: cfgDir, DataDir: dataDir},
+		Prompter:  pr,
+		Runner:    fakeSetupRunner{},
+		Capture:   fakeSetupCapture{token: token},
+		BuildBase: func(context.Context) (string, error) { return "img", nil },
 		LookPath: func(name string) (string, error) {
 			if name == "claude" {
 				return "/bin/claude", nil
@@ -130,14 +139,16 @@ func TestSetupSeedsOpenCodeHome(t *testing.T) {
 	const claudeToken = "sk-ant-oat01-fake-claude"
 	const openCodeKey = "oc-fake-open-code-key-012345678901234567890"
 	pr := &fakeSetupPrompter{
-		confirms: []bool{true, true, true},
+		confirms: []bool{true, true, true, false, false},
+		choices:  []int{2},
 		secrets:  []string{openCodeKey},
 	}
 	err := setup.Run(context.Background(), setup.Options{
-		Paths:    paths.Paths{Home: filepath.Join(t.TempDir(), "home"), ConfigDir: cfgDir, DataDir: dataDir},
-		Prompter: pr,
-		Runner:   fakeSetupRunner{},
-		Capture:  fakeSetupCapture{token: claudeToken},
+		Paths:     paths.Paths{Home: filepath.Join(t.TempDir(), "home"), ConfigDir: cfgDir, DataDir: dataDir},
+		Prompter:  pr,
+		Runner:    fakeSetupRunner{},
+		Capture:   fakeSetupCapture{token: claudeToken},
+		BuildBase: func(context.Context) (string, error) { return "img", nil },
 		LookPath: func(name string) (string, error) {
 			if name == "claude" {
 				return "/bin/claude", nil

@@ -195,10 +195,11 @@ func TestClaudeStepRejectsEmptyAndNewline(t *testing.T) {
 
 func TestRunAsksPermissiveThenClaude(t *testing.T) {
 	p := testPaths(t)
-	pr := &fakePrompter{confirms: []bool{true, true, false}}
+	pr := &fakePrompter{confirms: []bool{true, true, false, false, false}, choices: []int{2}}
 	capture := &fakeCapture{stdout: []byte("sk-ant-oat01-run-test")}
 	if err := Run(context.Background(), Options{
 		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Capture: capture,
+		BuildBase: func(context.Context) (string, error) { return "img", nil },
 		LookPath: func(name string) (string, error) {
 			if name == "claude" {
 				return "/bin/claude", nil
@@ -211,7 +212,7 @@ func TestRunAsksPermissiveThenClaude(t *testing.T) {
 	if len(pr.confirms) != 0 {
 		t.Error("unanswered confirms")
 	}
-	if !strings.Contains(pr.out.String(), "Done") {
+	if !strings.Contains(pr.out.String(), "Summary") || !strings.Contains(pr.out.String(), "Next: cd <project>") {
 		t.Errorf("summary missing: %s", pr.out.String())
 	}
 }

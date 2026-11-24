@@ -8,10 +8,11 @@ import (
 
 func TestPromptsDoNotHardcodeYesNoSuffix(t *testing.T) {
 	p := testPaths(t)
-	pr := &fakePrompter{confirms: []bool{true, false, false}}
+	pr := &fakePrompter{confirms: []bool{true, false, false, false, false}, choices: []int{2}}
 	if err := Run(context.Background(), Options{
 		Paths: p, Prompter: pr, Runner: &fakeRunner{},
-		LookPath: func(string) (string, error) { return "", nil },
+		BuildBase: func(context.Context) (string, error) { return "img", nil },
+		LookPath:  func(string) (string, error) { return "", nil },
 	}); err != nil {
 		t.Fatal(err)
 	}

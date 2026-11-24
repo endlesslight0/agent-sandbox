@@ -1,0 +1,4 @@
+# my global config
+command = [
+  "claude",
+]

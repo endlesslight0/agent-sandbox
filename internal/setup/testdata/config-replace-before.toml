@@ -1,0 +1,6 @@
+# my global config
+command = ["claude"] # default session
+network = "open"
+
+[resources]
+memory = "4g"

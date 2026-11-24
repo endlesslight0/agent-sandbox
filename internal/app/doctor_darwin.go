@@ -15,6 +15,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/doctor"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
@@ -51,19 +52,52 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 		cfg = config.Defaults()
 	}
 
+	pr := runtimeProbes(ctx, p)
+	pr.GlobalConfigErr = cfgErr
+	pr.Secrets = inspectSecrets(p.SecretsFile())
+	pr.HostClaude = lookPath("claude")
+	pr.HostOpenCode = lookPath("opencode")
+	pr.Project = doctor.Project{
+		Root:                 proj.Root,
+		IsProject:            proj.HasGit,
+		AllowCaseInsensitive: cfg.AllowCaseInsensitiveFS,
+	}
+	pr.Seed = inspectSeed(p.HomeSeedDir())
+
+	if cs, err := fspath.CaseSensitive(proj.Root); err == nil {
+		pr.Project.CaseSensitive = cs
+	} else {
+		pr.Project.CaseErr = err
+	}
+
+	engine := newEngine()
+	if ims, err := engine.ListImages(ctx); err == nil {
+		for _, im := range ims {
+			for _, tag := range im.RepoTags {
+				if strings.HasPrefix(tag, image.BaseRepo+":") {
+					pr.BaseImage = true
+				}
+			}
+		}
+	} else {
+		pr.BaseImageErr = err
+	}
+
+	checks := doctor.Run(ctx, pr)
+	fmt.Fprint(out, doctor.Render(checks))
+	for _, c := range checks {
+		if c.Status == doctor.Fail {
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+// runtimeProbes collects the host and runtime checks that both doctor and
+// setup need. It makes no writes.
+func runtimeProbes(ctx context.Context, p paths.Paths) doctor.Probes {
 	pr := doctor.Probes{
-		Platform:        doctor.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Version: hostVersion()},
-		KernelInstalled: false,
-		GlobalConfigErr: cfgErr,
-		Secrets:         inspectSecrets(p.SecretsFile()),
-		HostClaude:      lookPath("claude"),
-		HostOpenCode:    lookPath("opencode"),
-		Project: doctor.Project{
-			Root:                 proj.Root,
-			IsProject:            proj.HasGit,
-			AllowCaseInsensitive: cfg.AllowCaseInsensitiveFS,
-		},
-		Seed: inspectSeed(p.HomeSeedDir()),
+		Platform: doctor.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH, Version: hostVersion()},
 	}
 	if path, err := exec.LookPath("container"); err == nil {
 		pr.Container.Path = path
@@ -102,40 +136,44 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 	if fi, err := os.Stat(filepath.Join(appRoot, "kernels", "default.kernel-"+runtime.GOARCH)); err == nil && fi.Mode().IsRegular() {
 		pr.KernelInstalled = true
 	}
-
 	if _, err := selfbin.LinuxBinary(); err == nil {
 		pr.GuestBinary = true
 	} else {
 		pr.GuestErr = err
 	}
+	return pr
+}
 
-	if cs, err := fspath.CaseSensitive(proj.Root); err == nil {
-		pr.Project.CaseSensitive = cs
-	} else {
-		pr.Project.CaseErr = err
+// baseImageTag returns the current base image tag, or "" when it is not
+// built. It computes the same tag image.EnsureBase uses.
+func baseImageTag(ctx context.Context, e engine.Engine, p paths.Paths, base string) string {
+	dir, cleanup, err := image.BaseContext(base, p.BaseOverrideDir(), p.RuntimeDir)
+	if err != nil {
+		return ""
 	}
+	defer cleanup()
+	tag, err := image.BaseTag(dir)
+	if err != nil {
+		return ""
+	}
+	ok, err := e.ImageExists(ctx, tag)
+	if err != nil || !ok {
+		return ""
+	}
+	return tag
+}
 
-	engine := newEngine()
-	if ims, err := engine.ListImages(ctx); err == nil {
-		for _, im := range ims {
-			for _, tag := range im.RepoTags {
-				if strings.HasPrefix(tag, image.BaseRepo+":") {
-					pr.BaseImage = true
-				}
-			}
-		}
-	} else {
-		pr.BaseImageErr = err
+// setupConfigEnv is the host context for loading and validating the global
+// config outside a project.
+func setupConfigEnv(p paths.Paths) config.Env {
+	return config.Env{
+		Home:       p.Home,
+		ConfigHome: p.ConfigHome,
+		DataHome:   p.DataHome,
+		XDGRuntime: p.XDGRuntime,
+		DataDir:    p.DataDir,
+		PathDirs:   filepath.SplitList(os.Getenv("PATH")),
 	}
-
-	checks := doctor.Run(ctx, pr)
-	fmt.Fprint(out, doctor.Render(checks))
-	for _, c := range checks {
-		if c.Status == doctor.Fail {
-			return 1, nil
-		}
-	}
-	return 0, nil
 }
 
 func hostVersion() string {

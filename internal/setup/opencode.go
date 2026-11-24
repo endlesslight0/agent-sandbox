@@ -46,7 +46,7 @@ func chooseSource(v2, v1 *openCodeMeta) (*openCodeMeta, string) {
 // OpenCodeStep sets up the OpenCode Go key: a version-aware import offer
 // (default No), then a hidden paste. It never reads the key before the user
 // says yes and never echoes it.
-func OpenCodeStep(ctx context.Context, o Options) error {
+func OpenCodeStep(ctx context.Context, o Options) (imported bool, err error) {
 	if o.Output == nil {
 		o.Output = ExecOutput{}
 	}
@@ -55,7 +55,7 @@ func OpenCodeStep(ctx context.Context, o Options) error {
 	}
 	keys, err := secrets.Keys(o.Paths.SecretsFile())
 	if err != nil {
-		return err
+		return false, err
 	}
 	existing := false
 	for _, k := range keys {
@@ -67,25 +67,30 @@ func OpenCodeStep(ctx context.Context, o Options) error {
 		o.Prompter.Printf("%s: set", openCodeKey)
 		choice, err := o.Prompter.Choose("Keep, replace or remove it?", []string{"Keep", "Replace", "Remove"})
 		if err != nil {
-			return err
+			return false, err
 		}
 		switch choice {
 		case 0:
-			return SeedOpenCode(o.Paths.HomeSeedDir(), o.Permissive)
+			if err := SeedOpenCode(o.Paths.HomeSeedDir(), o.Permissive); err != nil {
+				return false, err
+			}
+			o.Summary.Add("OpenCode home seed: "+o.Paths.HomeSeedDir(),
+				"delete "+o.Paths.HomeSeedDir()+"; existing sandboxes keep their homes")
+			return false, nil
 		case 2:
 			if err := secrets.Remove(o.Paths.SecretsFile(), openCodeKey); err != nil {
-				return err
+				return false, err
 			}
 			o.Prompter.Printf("removed %s", openCodeKey)
-			return nil
+			return false, nil
 		}
 	} else {
 		ok, err := o.Prompter.Confirm("Set up OpenCode Go?", true)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if !ok {
-			return nil
+			return false, nil
 		}
 	}
 
@@ -108,16 +113,16 @@ func OpenCodeStep(ctx context.Context, o Options) error {
 		o.Prompter.Printf("  A dedicated key from %s is safer and can be revoked on its own.", openCodeConsole)
 		yes, err := o.Prompter.Confirm("Import this key?", false)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if yes {
 			key, err := readOpenCodeKey(ctx, o, meta)
 			if err != nil {
 				o.Prompter.Printf("  Couldn't read the key from your OpenCode login (%v)", err)
-			} else if err := saveOpenCode(o, key); err != nil {
-				return err
+			} else if err := saveOpenCodeKey(o, key); err != nil {
+				return false, err
 			} else {
-				return nil
+				return true, nil
 			}
 		}
 	}
@@ -129,8 +134,14 @@ func OpenCodeStep(ctx context.Context, o Options) error {
 	o.Prompter.Printf("  OpenCode, and the agent inside the sandbox can read it.")
 	key, err := o.Prompter.Secret("  Paste the key (hidden): ")
 	if err != nil {
-		return err
+		return false, err
 	}
+	return false, saveOpenCodeKey(o, key)
+}
+
+// saveOpenCodeKey validates a key without echoing it, writes it and seeds the
+// home. It is shared by the setup step and re-verification.
+func saveOpenCodeKey(o Options, key string) error {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return errors.New("no OpenCode key entered")
@@ -141,17 +152,17 @@ func OpenCodeStep(ctx context.Context, o Options) error {
 	if len(key) < 20 {
 		return errors.New("OpenCode key looks too short")
 	}
-	return saveOpenCode(o, key)
-}
-
-func saveOpenCode(o Options, key string) error {
 	if err := secrets.Set(o.Paths.SecretsFile(), openCodeKey, key); err != nil {
 		return err
 	}
 	o.Prompter.Printf("  ✓ saved %s to %s (mode 0600)", openCodeKey, o.Paths.SecretsFile())
+	o.Summary.Add("OpenCode key: "+o.Paths.SecretsFile()+" ("+openCodeKey+")",
+		"remove that line, or re-run setup and choose remove")
 	if err := SeedOpenCode(o.Paths.HomeSeedDir(), o.Permissive); err != nil {
 		return fmt.Errorf("seeding OpenCode settings: %w", err)
 	}
+	o.Summary.Add("OpenCode home seed: "+o.Paths.HomeSeedDir(),
+		"delete "+o.Paths.HomeSeedDir()+"; existing sandboxes keep their homes")
 	return nil
 }
 

@@ -17,3 +17,16 @@ type ExecOutput struct{}
 func (ExecOutput) Output(ctx context.Context, name string, args ...string) ([]byte, error) {
 	return exec.CommandContext(ctx, name, args...).Output()
 }
+
+// CombinedRunner runs a host command and returns stdout and stderr together.
+// It is used for the one-off verification containers.
+type CombinedRunner interface {
+	CombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error)
+}
+
+// ExecCombined is the real CombinedRunner.
+type ExecCombined struct{}
+
+func (ExecCombined) CombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}

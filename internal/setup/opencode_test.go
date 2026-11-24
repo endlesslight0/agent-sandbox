@@ -76,7 +76,7 @@ func TestOpenCodeImportV2(t *testing.T) {
 		return sqliteKey()
 	}}
 	pr := &fakePrompter{confirms: []bool{true, true}}
-	err := OpenCodeStep(context.Background(), Options{
+	_, err := OpenCodeStep(context.Background(), Options{
 		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
@@ -134,7 +134,7 @@ func TestOpenCodeNoImportNeverReadsKey(t *testing.T) {
 	}
 	out := &fakeOutput{handler: func(args []string) ([]byte, error) { return sqliteMetadata() }}
 	pr := &fakePrompter{confirms: []bool{true, false}, secrets: []string{testOpenCodeKey}}
-	err := OpenCodeStep(context.Background(), Options{
+	_, err := OpenCodeStep(context.Background(), Options{
 		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
@@ -165,7 +165,7 @@ func TestOpenCodeV1Import(t *testing.T) {
 	}
 	pr := &fakePrompter{confirms: []bool{true, true}}
 	out := &fakeOutput{handler: func([]string) ([]byte, error) { return nil, os.ErrNotExist }}
-	err := OpenCodeStep(context.Background(), Options{
+	_, err := OpenCodeStep(context.Background(), Options{
 		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
@@ -193,7 +193,7 @@ func TestOpenCodeUnknownFormatFallsBackToPaste(t *testing.T) {
 		return []byte(`[{"updated":1,"type":"api","key_len":51}]`), nil
 	}}
 	pr := &fakePrompter{confirms: []bool{true}, secrets: []string{testOpenCodeKey}}
-	err := OpenCodeStep(context.Background(), Options{
+	_, err := OpenCodeStep(context.Background(), Options{
 		Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
 		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 	})
@@ -217,7 +217,7 @@ func TestOpenCodeExistingKeepReplaceRemove(t *testing.T) {
 			}
 			pr := &fakePrompter{choices: []int{choice}, confirms: []bool{true, true}, secrets: []string{testOpenCodeKey}}
 			out := &fakeOutput{handler: func([]string) ([]byte, error) { return nil, os.ErrNotExist }}
-			err := OpenCodeStep(context.Background(), Options{
+			_, err := OpenCodeStep(context.Background(), Options{
 				Paths: p, Prompter: pr, Runner: &fakeRunner{}, Output: out,
 				LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 			})
