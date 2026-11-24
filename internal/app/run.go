@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 
 	"golang.org/x/term"
 
@@ -211,6 +212,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 
 	var runArgv, execArgv []string
 	var cfgHash string
+	var guestOverlaid []string
 	volumeInit := sandbox.VolumeInitArgs
 	if runtime.GOOS == "darwin" {
 		in := applecontainer.Input{
@@ -239,10 +241,22 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			return 1, fmt.Errorf("staging read-only file mounts: %w", err)
 		}
 		runArgv, cfgHash = lowered.Args, applecontainer.ConfigHash(in)
+		guestOverlaid = slices.Clone(binds.Ro)
+		for _, rf := range binds.RoFrom {
+			if _, dst, ok := strings.Cut(rf, ":"); ok {
+				guestOverlaid = append(guestOverlaid, dst)
+			}
+		}
 		// Apple container starts exec processes without a passwd entry for
 		// the host uid, so HOME would be "/" (verified). The home volume is
 		// mounted at the host user's home: say so explicitly.
 		execIn.Env = append(execIn.Env, "HOME="+p.Home)
+		if cfg.Git == "worktree" {
+			// virtiofs files show 0:0 in the guest, so git refuses the
+			// worktree as dubiously owned. Inside the sandbox the host user
+			// owns everything the session can see.
+			execIn.Env = sandbox.GitConfigAdd(execIn.Env, "safe.directory", "*")
+		}
 		execArgv = applecontainer.ExecArgs(execIn)
 		volumeInit = applecontainer.VolumeInitArgs
 	} else {
@@ -266,6 +280,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		Stdio:        engine.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr},
 		Log:          os.Stderr,
 		Container:    container,
+		DataDir:      p.DataDir,
 		Lookup:       labels.Lookup(proj.ID, o.Name),
 		RunArgv:      runArgv,
 		LockDir:      p.RuntimeDir,
@@ -310,7 +325,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		GitDir:          gitDir,
 		Deny:            deny,
 		CaseInsensitive: caseInsensitive,
-	}, extra, plan, statePath, baselinePath, baseline, after)
+	}, extra, guestOverlaid, plan, statePath, baselinePath, baseline, after)
 	return code, nil
 }
 
@@ -407,7 +422,7 @@ func gitIncludes(rels []string, tree string, deny []string) ([]string, error) {
 
 // postScan runs the post-session scan (spec 7) and records and prints its
 // findings. Failures are warnings: the session has already run.
-func (e *env) postScan(ctx context.Context, container string, in scan.Input, extra []scan.Finding, plan mounts.Plan, statePath, baselinePath string, baseline *scan.Baseline, after map[string]scan.FileState) {
+func (e *env) postScan(ctx context.Context, container string, in scan.Input, extra []scan.Finding, guestOverlaid []string, plan mounts.Plan, statePath, baselinePath string, baseline *scan.Baseline, after map[string]scan.FileState) {
 	overlaid := map[string]bool{}
 	dsts, err := e.pm.MountDestinations(ctx, container)
 	if err != nil { // the sandbox is gone; fall back to this run's plan
@@ -416,6 +431,9 @@ func (e *env) postScan(ctx context.Context, container string, in scan.Input, ext
 		}
 	}
 	for _, d := range dsts {
+		overlaid[d] = true
+	}
+	for _, d := range guestOverlaid {
 		overlaid[d] = true
 	}
 	in.Overlaid = overlaid

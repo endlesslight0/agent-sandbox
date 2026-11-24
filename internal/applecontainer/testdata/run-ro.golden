@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=e7ba0cd2e90a1ae594709bfd05ad6dbca8cd87ec884c8557eea51bb81e460f52
+agent-sandbox.config=51b8e5458b7d92212491953d954ad1ba19f22ef1178421e360dbbce02e7c7b73
 --label
 agent-sandbox.git-mode=ro
 --label
@@ -28,6 +28,8 @@ SETUID
 SETGID
 --cap-add
 SYS_ADMIN
+--cap-add
+DAC_OVERRIDE
 --memory
 8g
 --cpus
@@ -58,3 +60,4 @@ _init
 --network=restricted
 --idle=10m0s
 --uid=502
+--net-profile=vmnet

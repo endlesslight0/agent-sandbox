@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -92,7 +93,7 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 	args = append(args, labels.Args(in.Labels)...)
 	args = append(args,
 		"--cap-drop", "ALL",
-		"--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "SYS_ADMIN",
+		"--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "SYS_ADMIN", "--cap-add", "DAC_OVERRIDE",
 		"--memory", in.Resources.Memory,
 		"--cpus", strconv.FormatFloat(in.Resources.CPUs, 'f', -1, 64),
 		"--ulimit", "nproc="+strconv.Itoa(in.Resources.PIDs),
@@ -101,7 +102,7 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 	var out RunArgs
 	var binds GuestBinds
 	staged := 0
-	for _, m := range in.Plan.Mounts {
+	for i, m := range in.Plan.Mounts {
 		switch {
 		case m.Dst == mounts.BinaryPath:
 			// The staged binary is a file, which Apple cannot mount. Mount
@@ -120,7 +121,7 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 				return RunArgs{}, GuestBinds{}, fmt.Errorf("stat %s: %w", m.Src, err)
 			}
 			if m.RO && !isDir {
-				if fspath.Within(m.Dst, tree.Dst) {
+				if visibleIn(m.Dst, in.Plan.Mounts, i) {
 					// Visible through the writable project mount; _init
 					// binds it to itself and remounts it read-only.
 					binds.Ro = append(binds.Ro, m.Dst)
@@ -134,7 +135,9 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 					return RunArgs{}, GuestBinds{}, err
 				}
 				args = append(args, "--mount", "type=bind,source="+dir+",target="+target+",readonly")
-				binds.RoFrom = append(binds.RoFrom, path+":"+m.Dst)
+				// _init runs inside the guest, where the staged directory is
+				// at target, not at its host path.
+				binds.RoFrom = append(binds.RoFrom, target+"/"+filepath.Base(m.Src)+":"+m.Dst)
 				staged++
 				continue
 			}
@@ -161,6 +164,22 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 	args = append(args, in.Command...)
 	out.Args = args
 	return out, binds, nil
+}
+
+// visibleIn reports whether path is already visible inside the container
+// through a host bind (not a volume: a volume holds the sandbox's own home or
+// cache, not the host file). Such files can be remounted read-only in place
+// by _init; everything else must be staged.
+func visibleIn(path string, ms []mounts.Mount, skip int) bool {
+	for i, m := range ms {
+		if i == skip || m.Volume {
+			continue
+		}
+		if fspath.Within(path, m.Dst) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkMountPath refuses what Apple's --mount parser would split or
@@ -254,7 +273,7 @@ func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, binds Gue
 // container's staging directory first, so stale files from an earlier
 // container with the same name can never be mounted into this one.
 func PrepareStaged(dataDir, container string, staged []Staged) error {
-	root := filepath.Join(dataDir, "staged", container)
+	root := engine.StagedDir(dataDir, container)
 	if err := os.RemoveAll(root); err != nil {
 		return err
 	}

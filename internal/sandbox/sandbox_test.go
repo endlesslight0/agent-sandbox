@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -465,5 +467,17 @@ func TestReplaceMismatch(t *testing.T) {
 		if len(sessionExecs(f)) != 1 {
 			t.Errorf("%s: sessions = %q", name, sessionExecs(f))
 		}
+	}
+}
+
+func TestRemoveStaged(t *testing.T) {
+	s := &Sandbox{DataDir: t.TempDir(), Container: "asb-p-default", Log: io.Discard}
+	dir := engine.StagedDir(s.DataDir, s.Container)
+	if err := os.MkdirAll(filepath.Join(dir, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.removeStaged()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Error("staged dir survived")
 	}
 }

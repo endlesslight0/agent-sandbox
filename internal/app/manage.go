@@ -177,7 +177,14 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
 		return err
 	}
-	return e.pm.Remove(ctx, c.ID)
+	if err := e.pm.Remove(ctx, c.ID); err != nil {
+		return err
+	}
+	name := c.ID
+	if len(c.Names) > 0 {
+		name = c.Names[0]
+	}
+	return engine.RemoveStaged(e.paths.DataDir, name)
 }
 
 // WorktreeList shows this project's sandbox worktrees (spec 5.3).

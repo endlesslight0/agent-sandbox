@@ -12,6 +12,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -189,7 +190,10 @@ func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 				return err
 			}
 		}
-		return e.pm.Remove(ctx, it.Ref)
+		if err := e.pm.Remove(ctx, it.Ref); err != nil {
+			return err
+		}
+		return engine.RemoveStaged(e.paths.DataDir, it.Name)
 	case prune.Volume:
 		return e.pm.VolumeRemoveUnused(ctx, it.Ref)
 	case prune.Image:

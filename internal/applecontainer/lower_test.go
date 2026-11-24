@@ -74,9 +74,8 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		Plan:      plan,
 		EnvFile:   "/Users/u/.config/agent-sandbox/secrets.env",
 		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
-		Command: sandbox.InitCommandAt(applecontainer.BinaryPath, cfg, 502,
-			nil),
-		DataDir: dataDir,
+		Command:   applecontainer.InitCommand(cfg, 502, nil, applecontainer.GuestBinds{}),
+		DataDir:   dataDir,
 		Stat: func(path string) (bool, error) {
 			isDir, ok := kinds[path]
 			if !ok {
@@ -132,7 +131,7 @@ func TestLowerFileOverlays(t *testing.T) {
 	if !containsSeq(args.Args, wantArgs) {
 		t.Errorf("run argv lacks %q:\n%q", wantArgs, args.Args)
 	}
-	if diff := cmp.Diff([]string{staging + "/kind.yaml:/Users/u/.kube/config"}, binds.RoFrom); diff != "" {
+	if diff := cmp.Diff([]string{"/run/asb-files/0/kind.yaml:/Users/u/.kube/config"}, binds.RoFrom); diff != "" {
 		t.Errorf("RoFrom (-want +got):\n%s", diff)
 	}
 }
@@ -165,4 +164,99 @@ func TestExecArgsGolden(t *testing.T) {
 		Env:       []string{"A=b", "FOO=bar", "GOMODCACHE=/cache/go-mod", "GOCACHE=/cache/go-build"},
 		Cmd:       []string{"claude", "--help"},
 	}))
+}
+
+// Worktree mode: the main .git is a read-only bind with narrow writable
+// openings, and every read-only file inside a host bind (commondir, gitdir,
+// config.worktree, the worktree .git file) is a guest bind.
+func TestLowerWorktree(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Git = "worktree"
+	cfg.Caches = []string{"go"}
+	root := "/Users/u/src/proj"
+	wt := "/Users/u/.local/share/agent-sandbox/worktrees/proj-1a2b3c4d/wt"
+	gitDir := root + "/.git"
+	admin := gitDir + "/worktrees/wt"
+	p := project.Project{Root: root, HasGit: true, ID: "proj-1a2b3c4d"}
+	plan, err := mounts.Build(mounts.Input{
+		Root:     wt,
+		Deny:     []string{".git", ".agent-sandbox"},
+		Worktree: &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: true},
+		ID:       p.ID,
+		Home:     home,
+		Binary:   dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config:   cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]bool{
+		wt: true, wt + "/.git": false, wt + "/.agent-sandbox": true,
+		gitDir: true, gitDir + "/objects": true,
+		gitDir + "/objects/pack": true, gitDir + "/objects/info": true,
+		gitDir + "/refs/heads/asb": true, gitDir + "/logs/refs/heads/asb": true,
+		admin: true, admin + "/commondir": false, admin + "/gitdir": false,
+		admin + "/config.worktree":        false,
+		dataDir + "/bin/0123456789abcdef": true,
+	}
+	in := applecontainer.Input{
+		Container: project.ContainerName(p.ID, "wt"),
+		Labels:    labels.Container(p, "wt", "worktree", "feedface", "beef"),
+		Resources: cfg.Resources,
+		Plan:      plan,
+		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
+		Command:   []string{"_init"},
+		DataDir:   dataDir,
+		Stat: func(path string) (bool, error) {
+			isDir, ok := kinds[path]
+			if !ok {
+				t.Fatalf("unexpected Stat(%q)", path)
+			}
+			return isDir, nil
+		},
+	}
+	in.Command = applecontainer.InitCommand(cfg, 502, nil, applecontainer.GuestBinds{})
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBinds := []string{wt + "/.git", admin + "/commondir", admin + "/gitdir", admin + "/config.worktree"}
+	if diff := cmp.Diff(wantBinds, binds.Ro); diff != "" {
+		t.Errorf("Ro binds (-want +got):\n%s", diff)
+	}
+	if len(binds.RoFrom) != 0 || len(args.Staged) != 0 {
+		t.Errorf("unexpected staged/from: %+v %+v", args.Staged, binds.RoFrom)
+	}
+	golden(t, "run-worktree", args.Args)
+}
+
+func TestPrepareStaged(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "kind.yaml")
+	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staging := filepath.Join(dir, "staged", "c", "0")
+	st := []applecontainer.Staged{{Src: src, Path: filepath.Join(staging, "kind.yaml")}}
+	if err := applecontainer.PrepareStaged(dir, "c", st); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(st[0].Path)
+	if err != nil || string(b) != "apiVersion: v1\n" {
+		t.Errorf("staged copy = %q, %v", b, err)
+	}
+	if fi, _ := os.Stat(st[0].Path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v", fi.Mode())
+	}
+	// A stale file from an earlier container with the same name is removed.
+	stale := filepath.Join(filepath.Dir(st[0].Path), "stale")
+	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := applecontainer.PrepareStaged(dir, "c", st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Error("stale staging file survived")
+	}
 }

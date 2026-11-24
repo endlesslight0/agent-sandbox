@@ -260,3 +260,17 @@ func TestInitCommandHostAddrs(t *testing.T) {
 		t.Error("host addresses changed the config hash")
 	}
 }
+
+func TestGitConfigAdd(t *testing.T) {
+	env := GitSessionEnv("wt", "", "")
+	got := GitConfigAdd(env, "safe.directory", "*")
+	if got[0] != "GIT_CONFIG_COUNT=5" {
+		t.Errorf("count = %q", got[0])
+	}
+	if got[len(got)-2] != "GIT_CONFIG_KEY_4=safe.directory" || got[len(got)-1] != "GIT_CONFIG_VALUE_4=*" {
+		t.Errorf("appended = %q", got[len(got)-2:])
+	}
+	if len(GitConfigAdd(nil, "a", "b")) != 3 {
+		t.Error("empty env not handled")
+	}
+}

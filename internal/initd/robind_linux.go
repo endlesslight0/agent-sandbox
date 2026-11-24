@@ -45,6 +45,12 @@ func applyBinds(ro, roFrom []string) error {
 }
 
 func bindRO(src, dst string) error {
+	if _, err := os.Lstat(src); err != nil {
+		return fmt.Errorf("bind source %s: %w", src, err)
+	}
+	if _, err := os.Lstat(dst); err != nil {
+		return fmt.Errorf("bind target %s: %w", dst, err)
+	}
 	if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind %s over %s: %w", src, dst, err)
 	}

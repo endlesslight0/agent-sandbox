@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/scan"
+	"k8c.io/agent-sandbox/internal/trust"
 )
 
 type appleEnv struct {
@@ -70,7 +72,13 @@ func newAppleProjectAt(t *testing.T, root, cfg string) *appleEnv {
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	e := &appleEnv{t: t, root: root, cfgHome: cfgHome, dataHome: t.TempDir(), id: project.ComputeID(root)}
+	// Resolve /var -> /private/var: a worktree's .git file records the data
+	// dir path, and the guest must find it where it is mounted.
+	dataHome, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &appleEnv{t: t, root: root, cfgHome: cfgHome, dataHome: dataHome, id: project.ComputeID(root)}
 	t.Cleanup(e.cleanup)
 	return e
 }
@@ -796,5 +804,154 @@ func TestApplePruneProject(t *testing.T) {
 	}
 	if exec.Command("container", "volume", "inspect", decoy).Run() != nil {
 		t.Error("prune removed an unlabelled volume")
+	}
+}
+
+func newAppleWorktreeProject(t *testing.T) *appleEnv {
+	t.Helper()
+	cfg := "network = \"open\"\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	for _, args := range [][]string{
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		{"config", "extensions.worktreeConfig", "true"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", e.root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(e.root, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-qm", "init"}} {
+		cmd := exec.Command("git", append([]string{"-C", e.root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	return e
+}
+
+func (e *appleEnv) worktreePath() string {
+	return filepath.Join(e.dataHome, "worktrees", e.id, "wt")
+}
+
+func (e *appleEnv) wt(args ...string) result {
+	return e.run(e.root, "", append([]string{"-n", "wt", "--git", "worktree", "--"}, args...)...)
+}
+
+func TestAppleWorktreeCommitsAndProtectedRefs(t *testing.T) {
+	e := newAppleWorktreeProject(t)
+	out := e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",
+		"git rev-parse --abbrev-ref HEAD; pwd")
+	if want := "asb/wt\n" + e.worktreePath() + "\n"; out != want {
+		t.Fatalf("worktree session = %q, want %q", out, want)
+	}
+	e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",
+		"echo x > f && git add f && git commit -qm work")
+	cmd := exec.Command("git", "-C", e.worktreePath(), "log", "-1", "--format=%s")
+	if out, err := cmd.Output(); err != nil || string(out) != "work\n" {
+		t.Errorf("host sees commit = %q, %v", out, err)
+	}
+	// Only asb/* refs are writable: main stays read-only.
+	r := e.wt("sh", "-c", "git update-ref refs/heads/main HEAD")
+	if r.code == 0 {
+		t.Error("updating refs/heads/main succeeded")
+	}
+	main, _ := exec.Command("git", "-C", e.root, "rev-parse", "refs/heads/main").Output()
+	host, _ := exec.Command("git", "-C", e.root, "rev-parse", "HEAD").Output()
+	if string(main) != string(host) {
+		t.Errorf("host main moved: %q, want %q", main, host)
+	}
+	// The worktree's .git file is read-only.
+	if r := e.wt("sh", "-c", "echo x >> .git"); r.code == 0 {
+		t.Error("writing the worktree .git file succeeded")
+	}
+}
+
+func TestAppleReadOnlyFileMount(t *testing.T) {
+	srcDir, err := os.MkdirTemp(os.Getenv("HOME"), "asb-kube-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(srcDir) })
+	src := filepath.Join(srcDir, "kind.yaml")
+	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := openAppleConfig + "mounts = [{ src = " + strconv.Quote(src) + ", dst = \"~/.kube/config\", ro = true }]\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	if got := e.mustRun(e.root, "", "--", "cat", os.Getenv("HOME")+"/.kube/config"); got != "apiVersion: v1\n" {
+		t.Errorf("read-only mount content = %q", got)
+	}
+	if r := e.run(e.root, "", "--", "sh", "-c", "echo x >> ~/.kube/config"); r.code == 0 {
+		t.Error("writing the read-only file mount succeeded")
+	}
+	cs := e.containers()
+	if len(cs) != 1 {
+		t.Fatalf("containers = %+v", cs)
+	}
+	staged := filepath.Join(e.dataHome, "staged", cs[0].ID)
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged copy missing while the sandbox runs: %v", err)
+	}
+	e.mustRun(e.root, "", "stop")
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("staged copy survived stop: %v", err)
+	}
+
+	// A fresh sandbox stages again; prune removes it with the container.
+	e.mustRun(e.root, "", "--", "true")
+	cs = e.containers()
+	if len(cs) != 1 {
+		t.Fatalf("containers after restart = %+v", cs)
+	}
+	staged = filepath.Join(e.dataHome, "staged", cs[0].ID)
+	if _, err := os.Stat(staged); err != nil {
+		t.Errorf("staged copy missing for the restarted sandbox: %v", err)
+	}
+	e.mustRun(e.root, "", "prune", "all", "-y", "--force")
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("staged copy survived prune: %v", err)
+	}
+}
+
+func TestAppleCachesAndHomeSeed(t *testing.T) {
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig+"caches = [\"go\"]\n")
+	seedDir := filepath.Join(e.cfgHome, "agent-sandbox", "home")
+	if err := os.MkdirAll(seedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seedDir, "seed.txt"), []byte("seeded\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := e.mustRun(e.root, "", "--", "sh", "-c",
+		"cat ~/seed.txt; touch $GOCACHE/x $GOMODCACHE/y && echo caches-ok")
+	if got != "seeded\ncaches-ok\n" {
+		t.Errorf("seed/caches = %q", got)
+	}
+}
+
+func TestAppleProjectContainerfile(t *testing.T) {
+	e := newAppleProject(t)
+	e.mustRun(e.root, "", "init")
+	cf := "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nRUN dnf -y install golang && dnf clean all\n"
+	if err := os.WriteFile(filepath.Join(e.root, ".agent-sandbox", "Containerfile"), []byte(cf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := trust.Evaluate(e.root, trust.NewStore(e.dataHome, e.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.State != trust.Untrusted {
+		t.Fatalf("edited Containerfile state = %v", c.State)
+	}
+	if err := c.Approve(); err != nil {
+		t.Fatal(err)
+	}
+	out := e.mustRun(e.root, "", "--", "go", "version")
+	if !strings.HasPrefix(out, "go version go") {
+		t.Errorf("go version = %q", out)
 	}
 }

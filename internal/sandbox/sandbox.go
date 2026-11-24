@@ -25,6 +25,7 @@ type Sandbox struct {
 	Log    io.Writer    // wrapper messages and logs of failed containers
 
 	Container string            // container name
+	DataDir   string            // holds staged read-only file copies (Apple)
 	Lookup    map[string]string // labels identifying this sandbox
 	RunArgv   []string          // podman run argv (RunArgs)
 	LockDir   string            // holds <container>.lock
@@ -161,6 +162,7 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 		if err := s.Engine.Remove(ctx, c.ID); err != nil {
 			return fmt.Errorf("removing the old sandbox: %w", err)
 		}
+		s.removeStaged()
 		cs = slices.Delete(cs, i, i+1)
 		break
 	}
@@ -174,6 +176,7 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 		if err := s.Engine.Remove(ctx, c.ID); err != nil {
 			return err
 		}
+		s.removeStaged()
 	}
 	if err := s.ensureVolumes(ctx); err != nil {
 		return err
@@ -236,7 +239,20 @@ func (s *Sandbox) failStart(ctx context.Context, msg string) error {
 	if err := s.Engine.Remove(ctx, s.Container); err != nil {
 		fmt.Fprintf(s.Log, "agent-sandbox: removing the failed sandbox: %v\n", err)
 	}
+	s.removeStaged()
 	return errors.New(msg)
+}
+
+// removeStaged deletes this sandbox's staged read-only file copies after
+// its container is gone. They contain copies of config mounts (for example a
+// kubeconfig) and must not outlive the container.
+func (s *Sandbox) removeStaged() {
+	if s.DataDir == "" {
+		return
+	}
+	if err := engine.RemoveStaged(s.DataDir, s.Container); err != nil {
+		fmt.Fprintf(s.Log, "agent-sandbox: removing staged files: %v\n", err)
+	}
 }
 
 // stale reports whether the running sandbox was started from an older image

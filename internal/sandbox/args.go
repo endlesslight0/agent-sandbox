@@ -179,6 +179,24 @@ func GitSessionEnv(name, userName, userEmail string) []string {
 	return env
 }
 
+// GitConfigAdd appends one more GIT_CONFIG_KEY_n/VALUE_n pair to env from
+// GitSessionEnv, incrementing GIT_CONFIG_COUNT. The Apple container engine
+// uses it for safe.directory: virtiofs files appear 0:0 in the guest, so git
+// would otherwise refuse the worktree.
+func GitConfigAdd(env []string, key, value string) []string {
+	n := 0
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "GIT_CONFIG_COUNT=") {
+			if v, err := strconv.Atoi(strings.TrimPrefix(kv, "GIT_CONFIG_COUNT=")); err == nil {
+				n = v
+			}
+			env[i] = "GIT_CONFIG_COUNT=" + strconv.Itoa(n+1)
+			return append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n, value))
+		}
+	}
+	return append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0="+key, "GIT_CONFIG_VALUE_0="+value)
+}
+
 // ExecArgs returns the podman exec argv (spec 4.3). Stdin is always attached
 // (-i) so piped input works; a TTY (-t) only when stdin is a terminal.
 func ExecArgs(in ExecInput) []string {

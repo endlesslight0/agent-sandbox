@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/podman"
@@ -237,5 +238,20 @@ func TestPruneBaseNeedsImages(t *testing.T) {
 	err := Prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Volumes: true}, Base: true}, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "--base") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestPruneContainerRemovesStagedFiles(t *testing.T) {
+	w := newPruneWorld(t, "exited")
+	name := "asb-" + w.e.proj.ID + "-default"
+	staged := engine.StagedDir(w.e.paths.DataDir, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.e.pruneItem(context.Background(), prune.Item{Kind: prune.Container, Ref: "c1", Name: name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Error("staged files survived container removal")
 	}
 }
