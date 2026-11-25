@@ -51,6 +51,9 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
 	cmd := exec.Command(c.bin(), args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.In, s.Out, s.Err
+	if len(s.Env) > 0 {
+		cmd.Env = append(os.Environ(), s.Env...)
+	}
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP)

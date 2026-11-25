@@ -127,7 +127,9 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
    - running with a different git mode, or a different (or no) `agent-sandbox.config` label (section 2.1): refuse and
      ask for `podman stop <container>`. The label is a sha256 of the `podman run` argv without the labels and the
      image, so it covers the network mode, `allow_cidrs`, `allow_domains`, `idle_timeout`, mounts and deny-list
-     overlays, resources and the secrets env file. A sandbox started under an older policy would not enforce the current one;
+     overlays and resources. On Linux the run argv also carries the secrets env file path; on macOS secrets are
+     delivered per exec and are deliberately not part of the hash. A sandbox started under an older policy would not
+     enforce the current one;
      with `--replace`, stop and remove it instead and continue as if absent (its other sessions end);
    - running with the same image ID and binary hash: use it;
    - running with a different image ID or binary hash: warn
@@ -255,6 +257,11 @@ Validation:
 projects: it holds `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`, plus the
 equivalent tokens for codex and opencode. Project config cannot reference other env files. The agent can read these
 tokens (section 11).
+
+On Linux the file goes to `podman run`, so PID 1 inherits it and editing it needs a restart. On macOS the values are
+read once per session start and placed only in the `container exec` child process environment; the argv carries the
+key names with `--env NAME`. PID 1 and the allowlist proxy receive none and no secrets file is created. Editing the
+file takes effect on the next session without restarting. Creating or deleting it likewise affects the next session.
 
 ### 3.3 Images
 
@@ -845,20 +852,23 @@ and `container system status` == running. agent-sandbox never starts the service
 
 Run flags: `run -d --name asb-<id>-<name> <labels> --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add
 SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit nproc=P --network default <mounts>
-[--env-file] <image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet … [--ro-bind…]`.
+<image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet … [--ro-bind…]`. No secrets
+are passed to `container run`.
 
 `DAC_OVERRIDE` is kept only until the drop: `_init` must create the parent of a read-only file mount in the
 session-owned home volume (for example `~/.kube`) as root, and root without it is subject to the volume's permissions.
 It does not survive into sessions.
 
-Sessions: `container exec -i [-t] --uid U --gid G --workdir W <env> <c> /opt/agent-sandbox/bin/agent-sandbox _session --
-CMD`. `HOME` is passed explicitly (Apple exec has no passwd entry for the host uid); in worktree mode
+Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <env> <c> /opt/agent-sandbox/bin/agent-sandbox _session --
+CMD`. The secret values are in the exec CLI process environment only; the argv carries their names. A retry reuses
+the same in-memory values; no file is created. `HOME` is passed explicitly (Apple exec has no passwd entry for the host uid); in worktree mode
 `safe.directory=*` is added because virtiofs files appear root-owned. The home volume is initialized by a one-shot
 container running as root with `CAP_CHOWN`: the marker is written before `chown -R U:G /v`, because a fresh volume is
 root-owned and the session uid cannot write it. (The plan's `--uid U` one-shot cannot work; verified.)
 
-The policy hash (`ConfigHash`) is the sha256 of the lowered argv without labels, image and `--host-addr`, so it covers
-network, mounts, resources and the `_init` flags. Labels are the same constants as podman.
+The policy hash (`ConfigHash`) is the sha256 of the lowered argv without labels, image and `--host-addr`, so it
+covers network, mounts, resources and the `_init` flags. Secrets are not part of the run argv or the hash, so
+editing them does not make a running sandbox stale. Labels are the same constants as podman.
 
 ### 12.4 `_init` and the session shim
 

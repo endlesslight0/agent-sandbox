@@ -21,6 +21,9 @@ type Stdio struct {
 	In  io.Reader
 	Out io.Writer
 	Err io.Writer
+	// Env is added to the child process environment (K=V). It never enters
+	// argv; Apple sessions use it for the secret values.
+	Env []string
 }
 
 // ExitError is an engine command that exited non-zero.

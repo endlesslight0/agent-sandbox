@@ -213,13 +213,25 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	var runArgv, execArgv []string
 	var cfgHash string
 	var guestOverlaid []string
+	var sessionEnv []string
+	var secretNames []string
+	if runtime.GOOS == "darwin" && hasSecrets {
+		vars, err := config.ReadEnvFile(p.SecretsFile())
+		if err != nil {
+			return 1, err
+		}
+		for _, v := range vars {
+			sessionEnv = append(sessionEnv, v.Name+"="+v.Value)
+			secretNames = append(secretNames, v.Name)
+		}
+		execIn.SecretNames = secretNames
+	}
 	if runtime.GOOS == "darwin" {
 		in := applecontainer.Input{
 			Container: container,
 			Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
 			Resources: cfg.Resources,
 			Plan:      plan,
-			EnvFile:   envFile,
 			Image:     im.tag,
 			DataDir:   p.DataDir,
 			Stat:      statPath,
@@ -296,6 +308,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		GitOverride:  o.Git != "",
 		ConfigHash:   cfgHash,
 		Replace:      o.Replace,
+		SessionEnv:   sessionEnv,
 	}
 	if err := sb.Ensure(ctx); err != nil {
 		return 1, err

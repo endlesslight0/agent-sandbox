@@ -60,6 +60,11 @@ type Sandbox struct {
 	// and starts a new one. Sessions still in the old one are killed.
 	Replace bool
 
+	// SessionEnv are secret K=V values for the exec CLI process environment
+	// (Apple). They are read once per session start and reused on a retry;
+	// only their names enter argv. Podman leaves this empty.
+	SessionEnv []string
+
 	ensured bool // Ensure ran; Exec does not repeat it
 }
 
@@ -84,7 +89,14 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 			return 1, err
 		}
 	}
-	code, err := s.Engine.Exec(ctx, s.Stdio, engine.ExecSpec{Args: execArgv})
+	execOnce := func() (int, error) {
+		stdio := s.Stdio
+		if len(s.SessionEnv) > 0 {
+			stdio.Env = s.SessionEnv
+		}
+		return s.Engine.Exec(ctx, stdio, engine.ExecSpec{Args: execArgv})
+	}
+	code, err := execOnce()
 	if err != nil || code != 125 {
 		return code, err
 	}
@@ -97,7 +109,7 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 	if err := s.ensureLocked(ctx); err != nil {
 		return 1, err
 	}
-	return s.Engine.Exec(ctx, s.Stdio, engine.ExecSpec{Args: execArgv})
+	return execOnce()
 }
 
 func (s *Sandbox) ensureLocked(ctx context.Context) error {

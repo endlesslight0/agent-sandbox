@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=51b8e5458b7d92212491953d954ad1ba19f22ef1178421e360dbbce02e7c7b73
+agent-sandbox.config=1673232987169aa363ce27f97996136c406732bbd2b1c2c26d857ebae0f842d5
 --label
 agent-sandbox.git-mode=ro
 --label
@@ -52,8 +52,6 @@ asb-proj-1a2b3c4d-home:/Users/u
 asb-proj-1a2b3c4d-go-mod:/cache/go-mod
 -v
 asb-proj-1a2b3c4d-go-build:/cache/go-build
---env-file
-/Users/u/.config/agent-sandbox/secrets.env
 localhost/agent-sandbox-base:0123456789abcdef
 /opt/agent-sandbox/bin/agent-sandbox
 _init

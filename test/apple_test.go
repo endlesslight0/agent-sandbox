@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
@@ -954,5 +955,70 @@ func TestAppleProjectContainerfile(t *testing.T) {
 	out := e.mustRun(e.root, "", "--", "go", "version")
 	if !strings.HasPrefix(out, "go version go") {
 		t.Errorf("go version = %q", out)
+	}
+}
+
+// filesContaining scans small files only: a container dir also holds its VM
+// disk image, which must not be read into the test process.
+func filesContaining(root, value string) []string {
+	var found []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil || fi.Size() > 8<<20 {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(b), value) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	return found
+}
+
+func TestAppleSessionSecretsArePerExec(t *testing.T) {
+	e := newAppleProject(t)
+	const key = "ASB_TEST_SECRET"
+	const first = "asb-secret-one-0123456789"
+	const second = "asb-secret-two-0123456789"
+	secretsPath := filepath.Join(e.cfgHome, "agent-sandbox", "secrets.env")
+	write := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(secretsPath, []byte(key+"="+value+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(first)
+	if got := e.mustRun(e.root, "", "--", "sh", "-c", `printf %s "$`+key+`"`); got != first {
+		t.Fatalf("first session secret = %q", got)
+	}
+
+	// Editing secrets takes effect on the next session without a restart:
+	// the file is no longer part of the run config or its hash.
+	write(second)
+	if got := e.mustRun(e.root, "", "--", "sh", "-c", `printf %s "$`+key+`"`); got != second {
+		t.Fatalf("second session secret = %q", got)
+	}
+
+	// The container's config and logs must not hold either value.
+	name := project.ContainerName(e.id, "default")
+	root := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "com.apple.container")
+	for _, path := range []string{
+		filepath.Join(root, "containers", name),
+		filepath.Join(root, "logs"),
+		filepath.Join(root, "runtime-configuration.json"),
+	} {
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		for _, value := range []string{first, second} {
+			for _, found := range filesContaining(path, value) {
+				t.Errorf("secret persisted in %s", found)
+			}
+		}
 	}
 }

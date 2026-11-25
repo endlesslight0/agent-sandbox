@@ -138,7 +138,10 @@ type ExecInput struct {
 	Workdir   string
 	TTY       bool
 	Env       []string // K=V, see SessionEnv
-	Cmd       []string
+	// SecretNames are inherited from the exec CLI process environment by
+	// name only on Apple; podman leaves it empty.
+	SecretNames []string
+	Cmd         []string
 }
 
 // passEnv are taken from the host environment when set there. ZELLIJ is a

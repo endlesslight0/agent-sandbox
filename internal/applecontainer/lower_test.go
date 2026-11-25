@@ -72,7 +72,6 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		Labels:    labels.Container(p, "default", "ro", "feedface", "beef"),
 		Resources: cfg.Resources,
 		Plan:      plan,
-		EnvFile:   "/Users/u/.config/agent-sandbox/secrets.env",
 		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
 		Command:   applecontainer.InitCommand(cfg, 502, nil, applecontainer.GuestBinds{}),
 		DataDir:   dataDir,
@@ -163,6 +162,19 @@ func TestExecArgsGolden(t *testing.T) {
 		TTY:       true,
 		Env:       []string{"A=b", "FOO=bar", "GOMODCACHE=/cache/go-mod", "GOCACHE=/cache/go-build"},
 		Cmd:       []string{"claude", "--help"},
+	}))
+}
+
+func TestExecArgsSecretNames(t *testing.T) {
+	golden(t, "exec-env", applecontainer.ExecArgs(sandbox.ExecInput{
+		Container:   "asb-proj-1a2b3c4d-default",
+		UID:         502,
+		GID:         20,
+		Workdir:     "/Users/u/src/proj/pkg",
+		TTY:         true,
+		Env:         []string{"A=b"},
+		SecretNames: []string{"CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY"},
+		Cmd:         []string{"claude"},
 	}))
 }
 

@@ -113,8 +113,8 @@ gate, lifecycle, worktrees, mounts); the podman integration suite is Linux-only.
 
 Each project gets its own home volume, so a `claude login` or `opencode auth login` inside one sandbox does not carry
 over to the next, and host logins (`~/.claude`, `~/.config/opencode`, ...) are never mounted. Instead, agent credentials
-live in one file, `~/.config/agent-sandbox/secrets.env`, which is passed to every sandbox of every project as
-environment variables (`podman run --env-file`):
+live in one file, `~/.config/agent-sandbox/secrets.env`, which is passed to every sandbox session as environment
+variables:
 
 ```sh
 # ~/.config/agent-sandbox/secrets.env, one KEY=value per line
@@ -127,10 +127,13 @@ OPENAI_API_KEY=sk-...
   refuses to start and prints the `chmod` to run.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.
-- It is read when the sandbox container starts. Editing it does not affect a running sandbox; run
-  `agent-sandbox stop` (or `--replace`) to pick up new values. Creating or deleting the file changes the sandbox's
-  config, so new sessions are refused until it is restarted.
-- Values are visible on the host to anyone who can run `podman inspect` as your user.
+- On Linux it is read when the sandbox container starts (`podman run --env-file`); editing it does not affect a
+  running sandbox, so run `agent-sandbox stop` (or `--replace`) to pick up new values. On macOS each
+  `container exec` session receives the values in its own process environment, with only the key names in argv;
+  PID 1 and the allowlist proxy never receive them and no secrets file is created. Editing the file takes effect on
+  the next session without restarting; creating or deleting it likewise affects the next session.
+- On Linux, values are visible on the host to anyone who can run `podman inspect` as your user. On macOS the
+  values are only in the exec process environment and are not written to disk by agent-sandbox.
 - Put only what the agents need there. Everything in it is readable by the agent (see
   [Residual risks](#residual-risks)); use narrowly scoped tokens you can revoke, not personal long-lived keys. For
   other credentials a project needs (a kubeconfig, a registry token), prefer a read-only entry in `mounts` scoped to
@@ -299,7 +302,8 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
   a differently cased name. This is detected after the session, not prevented.
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are
-  shared by all projects, so a leaked token is a leak for all of them.
+  shared by all projects, so a leaked token is a leak for all of them. On macOS the values are passed in the exec
+  process environment, which a process running as your user could read; the agent can still read the tokens.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
   with an attacker's API key.
 - `open` mode can reach the host through `host.containers.internal`, and the LAN.

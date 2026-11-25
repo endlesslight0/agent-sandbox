@@ -27,7 +27,6 @@ type Input struct {
 	Labels    map[string]string
 	Resources config.Resources
 	Plan      mounts.Plan
-	EnvFile   string // "" if there is no secrets file
 	Image     string
 	Command   []string // PID 1
 
@@ -167,9 +166,6 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 			args = append(args, "--mount", spec)
 		}
 	}
-	if in.EnvFile != "" {
-		args = append(args, "--env-file", in.EnvFile)
-	}
 	if len(in.Command) == 0 {
 		return RunArgs{}, GuestBinds{}, fmt.Errorf("no PID 1 command")
 	}
@@ -240,6 +236,9 @@ func ExecArgs(in sandbox.ExecInput) []string {
 		"--workdir", in.Workdir,
 	)
 	args = append(args, sandbox.SessionEnvArgs(in.Env)...)
+	for _, name := range in.SecretNames {
+		args = append(args, "--env", name)
+	}
 	args = append(args, in.Container, BinaryPath, "_session", "--")
 	return append(args, in.Cmd...)
 }

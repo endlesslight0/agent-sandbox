@@ -54,6 +54,9 @@ agent: a change that weakens isolation is a bug even if the tests pass.
 - Adding a config key touches several places: `internal/config/config.go`, `validate.go`, `README.md`, the design
   spec, and `configTemplate` in `internal/app/manage.go`. `allow_case_insensitive_fs` is the exception: it is global
   only, so the scaffold only mentions it in a comment (a project config setting it is an error).
+- On macOS secrets go to `container exec --env NAME` only, never `container run`: PID 1 and the allowlist proxy must
+  not receive them. Values live only in the exec process environment; argv carries the names. Linux keeps
+  `podman run --env-file`.
 - Labels are defined only in `internal/labels` and listed only in the spec 2.1 table; use the constants and builders,
   never a literal key. Never rename a key or value: objects from older versions would be orphaned.
   `labels_test.go` is the one place that spells them out. Apple `container` objects use the same labels; its CLI has no
