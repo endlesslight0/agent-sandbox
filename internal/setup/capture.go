@@ -1,15 +1,15 @@
 package setup
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"regexp"
+	"strings"
 	"sync"
+	"time"
 )
 
 // CaptureRunner runs a host command and returns its raw output. It is used
@@ -71,17 +71,108 @@ func (c ExecCapture) Capture(ctx context.Context, name string, args ...string) (
 	return rawOut.Bytes(), rawErr.Bytes(), err
 }
 
-// streamRedacted copies raw lines to buf and redacted lines to out. The
-// command's token is never written to out.
+// streamRedacted copies raw bytes to buf and redacted output to out. It
+// writes complete lines immediately, flushes a safe partial line after a
+// short idle period (so a prompt without a newline is visible), and holds
+// back any suffix that could become a token.
 func streamRedacted(r io.Reader, raw *bytes.Buffer, out io.Writer) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		raw.WriteString(line)
-		raw.WriteByte('\n')
-		fmt.Fprintln(out, redactToken(line))
+	st := newStreamState(out)
+	defer st.close()
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			raw.Write(buf[:n])
+			st.writeChunk(buf[:n])
+		}
+		if err != nil {
+			return
+		}
 	}
+}
+
+const idleFlush = 200 * time.Millisecond
+
+var trailingTokenRE = regexp.MustCompile(`sk-ant-[A-Za-z0-9._-]+$`)
+
+type streamState struct {
+	mu     sync.Mutex
+	out    io.Writer
+	buf    string
+	timer  *time.Timer
+	closed bool
+}
+
+func newStreamState(out io.Writer) *streamState {
+	s := &streamState{out: out}
+	s.timer = time.AfterFunc(idleFlush, s.flushIdle)
+	return s
+}
+
+func (s *streamState) writeChunk(p []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.buf += string(p)
+	for {
+		i := strings.IndexByte(s.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := s.buf[:i+1]
+		s.buf = s.buf[i+1:]
+		_, _ = io.WriteString(s.out, redactToken(line))
+	}
+	s.timer.Reset(idleFlush)
+}
+
+func (s *streamState) flushIdle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.buf == "" {
+		return
+	}
+	show, hold := safeSplit(s.buf)
+	if show != "" {
+		_, _ = io.WriteString(s.out, redactToken(show))
+	}
+	s.buf = hold
+}
+
+func (s *streamState) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.timer.Stop()
+	if s.buf != "" {
+		_, _ = io.WriteString(s.out, redactToken(s.buf))
+		s.buf = ""
+	}
+}
+
+// safeSplit returns the part of s that is safe to print and the trailing
+// fragment that could be the start of a token. It holds a suffix that is a
+// prefix of "sk-ant-" and an unterminated "sk-ant-…" run.
+func safeSplit(s string) (show, hold string) {
+	holdLen := 0
+	for i := 0; i <= len(s); i++ {
+		if strings.HasPrefix("sk-ant-", s[i:]) {
+			holdLen = len(s) - i
+			break
+		}
+	}
+	if loc := trailingTokenRE.FindStringIndex(s); loc != nil && len(s)-loc[0] > holdLen {
+		holdLen = len(s) - loc[0]
+	}
+	if holdLen > len(s) {
+		holdLen = len(s)
+	}
+	return s[:len(s)-holdLen], s[len(s)-holdLen:]
 }
 
 var tokenRE = regexp.MustCompile(`sk-ant-oat01-[A-Za-z0-9._-]+`)

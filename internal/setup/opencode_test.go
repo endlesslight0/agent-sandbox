@@ -13,6 +13,13 @@ import (
 
 const testOpenCodeKey = "oc-fake-key-012345678901234567890123456789012345678901234"
 
+func skipWithoutSQLite3(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(sqlite3Path); err != nil {
+		t.Skip("/usr/bin/sqlite3 is not available")
+	}
+}
+
 type fakeOutput struct {
 	calls   [][]string
 	handler func(args []string) ([]byte, error)
@@ -61,6 +68,7 @@ func TestChooseSource(t *testing.T) {
 }
 
 func TestOpenCodeImportV2(t *testing.T) {
+	skipWithoutSQLite3(t)
 	p := testPaths(t)
 	db := filepath.Join(p.Home, ".local/share/opencode/opencode.db")
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
@@ -124,6 +132,7 @@ func TestOpenCodeImportV2(t *testing.T) {
 }
 
 func TestOpenCodeNoImportNeverReadsKey(t *testing.T) {
+	skipWithoutSQLite3(t)
 	p := testPaths(t)
 	db := filepath.Join(p.Home, ".local/share/opencode/opencode.db")
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {
@@ -181,6 +190,7 @@ func TestOpenCodeV1Import(t *testing.T) {
 }
 
 func TestOpenCodeUnknownFormatFallsBackToPaste(t *testing.T) {
+	skipWithoutSQLite3(t)
 	p := testPaths(t)
 	db := filepath.Join(p.Home, ".local/share/opencode/opencode.db")
 	if err := os.MkdirAll(filepath.Dir(db), 0o700); err != nil {

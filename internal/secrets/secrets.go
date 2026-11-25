@@ -10,28 +10,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"k8c.io/agent-sandbox/internal/config"
 )
 
 // Keys returns the key names in path, in file order. A missing file has no
 // keys. Values are never returned.
 func Keys(path string) ([]string, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+	vars, err := config.ReadEnvFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var keys []string
-	for _, line := range strings.Split(string(b), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		k, _, ok := strings.Cut(line, "=")
-		if ok && k != "" {
-			keys = append(keys, k)
-		}
+	if len(vars) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(vars))
+	for _, v := range vars {
+		keys = append(keys, v.Name)
 	}
 	return keys, nil
 }
@@ -53,14 +48,13 @@ func Get(path, key string) (string, error) {
 	if !fi.Mode().IsRegular() {
 		return "", fmt.Errorf("%s is not a regular file", path)
 	}
-	b, err := os.ReadFile(path)
+	vars, err := config.ReadEnvFile(path)
 	if err != nil {
 		return "", err
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if ok && k == key {
-			return v, nil
+	for _, v := range vars {
+		if v.Name == key {
+			return v.Value, nil
 		}
 	}
 	return "", fmt.Errorf("%s is not set in %s", key, path)
@@ -119,15 +113,7 @@ func Remove(path, key string) error {
 	})
 }
 
-func checkKey(key string) error {
-	if key == "" {
-		return errors.New("empty secret key")
-	}
-	if strings.ContainsAny(key, "=\r\n") {
-		return fmt.Errorf("secret key %q contains '=' or a newline", key)
-	}
-	return nil
-}
+func checkKey(key string) error { return config.CheckEnvName(key) }
 
 // update reads path (which may be missing), edits its lines and writes it
 // atomically. It refuses a symlinked file or immediate directory.

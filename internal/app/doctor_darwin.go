@@ -48,7 +48,7 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 	e := newEngine()
 	pr := runtimeProbes(ctx, p, e)
 	pr.GlobalConfigErr = cfgErr
-	pr.Secrets = inspectSecrets(p.SecretsFile())
+	pr.Secrets = inspectSecrets(p.SecretsFile(), cfg.SecretsStore, secrets.ServiceFor(p), cfg.KeychainPrompt)
 	pr.HostClaude = lookPath("claude")
 	pr.HostOpenCode = lookPath("opencode")
 	pr.Project = doctor.Project{
@@ -162,24 +162,58 @@ func lookPath(name string) string {
 	return p
 }
 
-func inspectSecrets(path string) doctor.Secrets {
-	present, err := config.CheckSecrets(path)
-	if err != nil {
-		var modeErr *config.SecretsModeError
-		if errors.As(err, &modeErr) {
-			return doctor.Secrets{Path: path, Present: true, Mode: modeErr.Mode, Err: err}
+func inspectSecrets(path, storeKind, keychainService string, keychainPrompt bool) doctor.Secrets {
+	if storeKind == "" {
+		storeKind = "file"
+	}
+	ctx := context.Background()
+	file := secrets.FileStore{Path: path}
+	fileKeys, _ := file.Keys(ctx)
+	keychain := secrets.NewKeychainStore(secrets.ExecRunner{}, keychainService, keychainPrompt)
+	keychainKeys, keychainErr := keychain.Keys(ctx)
+
+	s := doctor.Secrets{
+		Path:         path,
+		Store:        storeKind,
+		Service:      keychainService,
+		FileKeys:     fileKeys,
+		KeychainKeys: keychainKeys,
+	}
+	var selected secrets.Store
+	switch storeKind {
+	case "keychain":
+		selected = keychain
+		s.Keys = keychainKeys
+		if keychainErr != nil {
+			s.Err = keychainErr
 		}
-		return doctor.Secrets{Path: path, Err: err}
+	case "file":
+		selected = file
+		s.Keys = fileKeys
+		present, err := config.CheckSecrets(path)
+		if err != nil {
+			var modeErr *config.SecretsModeError
+			if errors.As(err, &modeErr) {
+				s.Present = true
+				s.Mode = modeErr.Mode
+			}
+			s.Err = err
+		} else if present {
+			s.Present = true
+			if fi, err := os.Stat(path); err == nil {
+				s.Mode = fi.Mode()
+			}
+		}
 	}
-	if !present {
-		return doctor.Secrets{Path: path}
+	if selected != nil {
+		for _, key := range s.Keys {
+			value, err := selected.Get(ctx, key)
+			if err != nil || value == "" {
+				s.Unreadable = append(s.Unreadable, key)
+			}
+		}
 	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		return doctor.Secrets{Present: true, Err: err}
-	}
-	keys, _ := secrets.Keys(path)
-	return doctor.Secrets{Path: path, Present: true, Mode: fi.Mode(), Keys: keys}
+	return s
 }
 
 func inspectSeed(dir string) doctor.Seed {

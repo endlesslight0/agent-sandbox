@@ -20,7 +20,7 @@ func TestInspectSecretsKeepsModeForTheDoctorRow(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := inspectSecrets(path)
+	s := inspectSecrets(path, "file", "agent-sandbox-test-unit", false)
 	if !s.Present || s.Mode.Perm() != 0o644 || s.Err == nil {
 		t.Fatalf("inspectSecrets = %+v", s)
 	}
@@ -41,7 +41,7 @@ func TestInspectSecretsReadsNamesOnly(t *testing.T) {
 	if err := os.WriteFile(path, []byte("CLAUDE_CODE_OAUTH_TOKEN=secret-value\nOPENCODE_API_KEY=other\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := inspectSecrets(path)
+	s := inspectSecrets(path, "file", "agent-sandbox-test-unit", false)
 	if !s.Present || s.Mode.Perm() != 0o600 || s.Err != nil {
 		t.Fatalf("inspectSecrets = %+v", s)
 	}

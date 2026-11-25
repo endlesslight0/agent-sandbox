@@ -8,6 +8,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/doctor"
 	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/secrets"
 )
 
 // Options are the setup inputs. Paths and Prompter are required; Runner and
@@ -33,8 +34,28 @@ type Options struct {
 	BaseImage string // current base image tag, "" if not built
 	BuildBase func(context.Context) (string, error)
 
+	// Store is the credential backend selected by StoreStep. StoreKind is
+	// "file" or "keychain"; Keychain builds the Keychain store (tests
+	// inject a fake so they never touch the real one).
+	Store           secrets.Store
+	StoreKind       string
+	KeychainService string
+	KeychainPrompt  bool
+	Keychain        func(bool) (secrets.Store, error)
+
 	Permissive bool
 	Summary    *Summary
+}
+
+func withDefaultStore(o Options) Options {
+	if o.Store == nil {
+		o.Store = secrets.FileStore{Path: o.Paths.SecretsFile()}
+		o.StoreKind = "file"
+	}
+	if o.KeychainService == "" {
+		o.KeychainService = secrets.ServiceFor(o.Paths)
+	}
+	return o
 }
 
 // Run is the interactive first-time flow: runtime, agent keys and home seed,
@@ -56,6 +77,12 @@ func Run(ctx context.Context, o Options) error {
 	if o.Summary == nil {
 		o.Summary = &Summary{}
 	}
+	o = withDefaultStore(o)
+	if o.Keychain == nil {
+		o.Keychain = func(prompt bool) (secrets.Store, error) {
+			return secrets.NewKeychainStore(secrets.ExecRunner{}, o.KeychainService, prompt), nil
+		}
+	}
 	o.Prompter.Printf("agent-sandbox setup")
 	if err := RuntimeStep(ctx, o); err != nil {
 		return err
@@ -65,6 +92,11 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	o.Permissive = permissive
+	store, kind, err := StoreStep(ctx, o)
+	if err != nil {
+		return err
+	}
+	o.Store, o.StoreKind = store, kind
 	if err := ClaudeStep(ctx, o); err != nil {
 		return err
 	}

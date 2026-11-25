@@ -540,3 +540,40 @@ func TestRemoveStaged(t *testing.T) {
 		t.Error("staged dir survived")
 	}
 }
+
+func TestExecReusesSessionEnvOnRetry(t *testing.T) {
+	w := &world{state: "running", vanish: true, execCodes: []int{3}}
+	s, f, _ := newSandbox(t, w)
+	s.SessionEnv = []string{"A=one"}
+	code, err := s.Exec(context.Background(), execArgv)
+	if err != nil || code != 3 {
+		t.Fatalf("Exec = %d, %v", code, err)
+	}
+	calls, envs := f.Calls(), f.Envs()
+	sessions := 0
+	for i, c := range calls {
+		if len(c) >= 2 && c[0] == "exec" && c[1] == "-i" {
+			sessions++
+			if len(envs[i]) != 1 || envs[i][0] != "A=one" {
+				t.Errorf("session %d env = %q", sessions, envs[i])
+			}
+		}
+	}
+	if sessions != 2 {
+		t.Errorf("session execs = %d, want 2", sessions)
+	}
+}
+
+func TestExecWithoutSessionEnvHasNoStdioEnv(t *testing.T) {
+	w := &world{state: "running", execCodes: []int{0}}
+	s, f, _ := newSandbox(t, w)
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	calls, envs := f.Calls(), f.Envs()
+	for i, c := range calls {
+		if len(c) >= 2 && c[0] == "exec" && c[1] == "-i" && len(envs[i]) != 0 {
+			t.Errorf("exec env = %q", envs[i])
+		}
+	}
+}

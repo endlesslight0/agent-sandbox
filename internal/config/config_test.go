@@ -72,17 +72,19 @@ strict = false
 		t.Fatal(err)
 	}
 	want := Config{
-		Base:        "debian:12",
-		Command:     []string{"opencode", "--x"},
-		Network:     "open",
-		AllowCIDRs:  []string{"10.0.0.1", "192.168.1.0/24", "10.0.0.2"},
-		Git:         "worktree",
-		IdleTimeout: 30 * time.Minute,
-		Env:         map[string]string{"A": "global", "B": "project", "C": "project"},
-		Caches:      []string{"go", "npm"},
-		Resources:   Resources{Memory: "4g", CPUs: 1.5, PIDs: 4096},
-		Strict:      false,
-		GitUserName: "Agent",
+		Base:           "debian:12",
+		Command:        []string{"opencode", "--x"},
+		Network:        "open",
+		AllowCIDRs:     []string{"10.0.0.1", "192.168.1.0/24", "10.0.0.2"},
+		Git:            "worktree",
+		IdleTimeout:    30 * time.Minute,
+		Env:            map[string]string{"A": "global", "B": "project", "C": "project"},
+		Caches:         []string{"go", "npm"},
+		Resources:      Resources{Memory: "4g", CPUs: 1.5, PIDs: 4096},
+		Strict:         false,
+		SecretsStore:   "file",
+		KeychainPrompt: false,
+		GitUserName:    "Agent",
 	}
 	if diff := cmp.Diff(want, c); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)
@@ -201,5 +203,45 @@ func TestAllowCaseInsensitiveFSGlobalOnly(t *testing.T) {
 	}
 	if _, err := load(t, "", "allow_case_insensitive_fs = true\n"); err == nil || !strings.Contains(err.Error(), "global") {
 		t.Errorf("project opt-in: %v, want a global-only error", err)
+	}
+}
+
+func TestSecretsStore(t *testing.T) {
+	dir := t.TempDir()
+	global := filepath.Join(dir, "global.toml")
+	project := filepath.Join(dir, "project.toml")
+	writeFile(t, global, "secrets_store = \"keychain\"\n")
+
+	c, err := Load(global, "", Env{GOOS: "darwin"})
+	if err != nil || c.SecretsStore != "keychain" {
+		t.Errorf("keychain on darwin = %q, %v", c.SecretsStore, err)
+	}
+	if _, err := Load(global, "", Env{GOOS: "linux"}); err == nil || !strings.Contains(err.Error(), "macOS only") {
+		t.Errorf("keychain on linux = %v", err)
+	}
+	writeFile(t, global, "secrets_store = \"bogus\"\n")
+	if _, err := Load(global, "", Env{GOOS: "darwin"}); err == nil || !strings.Contains(err.Error(), "secrets_store") {
+		t.Errorf("unknown store = %v", err)
+	}
+	writeFile(t, global, "")
+	writeFile(t, project, "secrets_store = \"keychain\"\n")
+	if _, err := Load(global, project, Env{GOOS: "darwin"}); err == nil || !strings.Contains(err.Error(), "global only") {
+		t.Errorf("project store = %v", err)
+	}
+}
+
+func TestKeychainPromptGlobalOnly(t *testing.T) {
+	dir := t.TempDir()
+	global := filepath.Join(dir, "global.toml")
+	project := filepath.Join(dir, "project.toml")
+	writeFile(t, global, "keychain_prompt = true\n")
+	c, err := Load(global, "", Env{GOOS: "darwin"})
+	if err != nil || !c.KeychainPrompt {
+		t.Errorf("global prompt = %v, %v", c.KeychainPrompt, err)
+	}
+	writeFile(t, global, "")
+	writeFile(t, project, "keychain_prompt = true\n")
+	if _, err := Load(global, project, Env{GOOS: "darwin"}); err == nil || !strings.Contains(err.Error(), "global only") {
+		t.Errorf("project prompt = %v", err)
 	}
 }

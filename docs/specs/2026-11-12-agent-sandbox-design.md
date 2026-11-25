@@ -252,16 +252,32 @@ Validation:
 
 ### 3.2 Secrets
 
-`~/.config/agent-sandbox/secrets.env` (global only, must be mode 0600, otherwise refuse) is passed with
-`--env-file`. Since home volumes are per project (section 3.5), this is the way to authenticate agents once for all
-projects: it holds `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`, plus the
-equivalent tokens for codex and opencode. Project config cannot reference other env files. The agent can read these
-tokens (section 11).
+`~/.config/agent-sandbox/secrets.env` (global only, must be mode 0600, otherwise refuse) is read by agent-sandbox.
+On Linux it is passed to `podman run` with `--env-file`; on macOS the wrapper reads it and supplies only the exec
+process environment (section 12.3). Names must match `[A-Za-z_][A-Za-z0-9_]*`; values are preserved exactly,
+including spaces and `=`. Since home volumes are per project (section 3.5), this is the way to authenticate agents
+once for all projects: it holds `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`, plus
+the equivalent tokens for codex and opencode. Project config cannot reference other env files. The agent can read
+these tokens (section 11).
 
 On Linux the file goes to `podman run`, so PID 1 inherits it and editing it needs a restart. On macOS the values are
 read once per session start and placed only in the `container exec` child process environment; the argv carries the
 key names with `--env NAME`. PID 1 and the allowlist proxy receive none and no secrets file is created. Editing the
 file takes effect on the next session without restarting. Creating or deleting it likewise affects the next session.
+
+The global-only `secrets_store` key selects the backend: `"file"` (default) or `"keychain"` (macOS only; a Linux
+host or a project config setting it is an error). `internal/secrets` defines one `Store` interface (Keys, Get, Set,
+Remove) with a `FileStore` and a `KeychainStore`; nothing else touches either backend. The Keychain items are
+generic passwords with service `agent-sandbox`, account = the environment variable name and label
+`agent-sandbox: <NAME>`; Set sends the value twice on stdin, reads it back and compares sha256. A mismatch or
+read-back failure leaves the item in place and reports that it is wrong and must be recreated with setup (the old
+item may be an existing correct one). With `keychain_prompt`, Set deletes the item first because `-U` does not
+change an existing item's ACL; this recreates it with `-T ""`. The global-only `keychain_prompt = true` adds `-T ""` (no trusted applications): the prompt spike
+showed plain Allow asks on every read, while Always Allow adds `/usr/bin/security` to the ACL and later reads are
+silent. `dump-keychain` without `-d` does not show the ACL, so doctor cannot detect an item that still trusts
+`/usr/bin/security`; re-running setup after enabling the option recreates the items. At session start the selected
+store supplies the values in the exec process environment; a listed key that cannot be read fails the start with its
+name and the fix (`agent-sandbox setup`).
 
 ### 3.3 Images
 
@@ -787,8 +803,10 @@ covered by the unchanged goldens and unit tests when no Linux box is available.
 The README states these plainly:
 
 - Kernel and podman escapes are out of scope (section 1).
-- The agent can read the tokens in `secrets.env`. In `open` and `restricted` modes it can send them anywhere. They are
-  shared by all projects, so a leaked token is a leak for all of them.
+- The agent can read the tokens in `secrets.env` or the Keychain items. In `open` and `restricted` modes it can send
+  them anywhere. They are shared by all projects, so a leaked token is a leak for all of them. With
+  `secrets_store = "keychain"`, the Keychain protects the items at rest only: any process running as the user can
+  read them through `security` without a prompt, and the agent in the sandbox can still read the tokens.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
   with an attacker's API key.
 - `open` mode can reach the host through `host.containers.internal`, and the LAN.
@@ -974,9 +992,11 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
 - `container` on PATH, version 1.7.0+;
 - the `container` service, kernel and embedded guest binary;
 - the global config parses and validates;
-- `secrets.env` exists, is regular and mode 0600, and at least one agent credential is present
+- the selected `secrets_store` (`file` or `keychain`) is shown with its key names; `secrets.env` exists, is regular
+  and mode 0600 when the file store is selected, and at least one agent credential is present
   (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `OPENCODE_API_KEY`); a wrong mode warns with
-  `chmod 600 <the actual path>`, including under `AGENT_SANDBOX_CONFIG_DIR`;
+  `chmod 600 <the actual path>`, including under `AGENT_SANDBOX_CONFIG_DIR`; each listed key is read (length only)
+  and a key that cannot be read is named; keys in the unselected store trigger a warning;
 - host `claude` / `opencode` on PATH (informational);
 - the base image is built;
 - the current directory is a git project, and whether it is on a case-sensitive volume;
@@ -996,27 +1016,49 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    is stopped: the first start offers to install it, and setup re-runs the checks afterwards.
 2. **Permissive mode.** `Run agents in permissive mode inside the sandbox?` (default yes) selects which keys the home
    seed gets. It never adds flags or aliases; the seed does the work.
-3. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
+3. **Secrets backend.** `Store agent keys in the macOS Keychain (recommended) or in ~/.config/agent-sandbox/secrets.env?`
+   writes `secrets_store` with the editor in 13.5; `keychain_prompt = true` (global only) makes each Keychain read ask
+   for Allow. Choosing the Keychain migrates every key already in `secrets.env`
+   (Set and sha256 read-back, then remove the line; delete the file when no keys remain); choosing the file migrates
+   Keychain items back. The following steps use the selected Store.
+4. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
    stdout/stderr, extracts the token and writes it without displaying it; a hidden paste is the fallback when the host
    tool is missing or returns no token. A prefix check (`sk-ant-oat01-`) only warns.
-4. **OpenCode Go.** The version-aware import in 13.3, or a hidden paste. Unknown formats never guess.
-5. **Default agent and network.** Choose `claude`, `opencode` or `none` (bash), then offer `network = "allowlist"`.
+5. **OpenCode Go.** The version-aware import in 13.3, or a hidden paste. Unknown formats never guess.
+6. **Default agent and network.** Choose `claude`, `opencode` or `none` (bash), then offer `network = "allowlist"`.
    The config editor in 13.5 writes a plain `command`; no permission flags.
-6. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
+7. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
    minutes), and the returned tag is used for verification.
-7. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
+8. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
    the home seed reaches only new home volumes and prints `cd <project> && agent-sandbox prune volumes` for each.
    It never prunes.
-8. **Verify keys.** 13.4, then the summary: every path and key name written, how to undo it, a note that Claude
-   project trust is not seeded (the first interactive `claude` asks once), and `cd <project> && agent-sandbox`.
+9. **Verify keys.** 13.4, then the summary: every path, backend and key name written, how to undo it, a note that
+   Claude project trust is not seeded (the first interactive `claude` asks once), and `cd <project> && agent-sandbox`.
 
 Re-runs are idempotent: an existing key shows `set` (name only) and asks keep / replace / remove; existing config
 values are shown before a replacement.
 
-### 13.3 Secrets and the OpenCode import
+### 13.3 Secrets, the store and the OpenCode import
 
-`internal/secrets` is the only writer of `secrets.env`: atomic temp file + rename, mode 0600, other lines and
-comments kept. Setup never passes a value in argv, never logs one and never prints one; error messages name keys only.
+`internal/secrets` defines a `Store` (Keys, Get, Set, Remove) with a `FileStore` and a `KeychainStore`; nothing else
+touches either backend. The global-only `secrets_store` key selects `"file"` (default) or `"keychain"` (an error on
+Linux and in a project config). The `FileStore` writes `secrets.env` atomically with mode 0600, keeps other lines and
+comments, and refuses symlinks. Setup never passes a value in argv, never logs one and never prints one; error
+messages name keys only.
+
+`KeychainStore` uses `/usr/bin/security` by absolute path only. Items are generic passwords with service
+`agent-sandbox`, account = the environment variable name, and label `agent-sandbox: <NAME>`. Set runs
+`add-generic-password -U -s agent-sandbox -a NAME -l LABEL -w` with the value on stdin twice (`v\nv\n`), then reads
+it back and compares sha256; a mismatch deletes the item and fails. (Given the value once, `security` stores an empty
+item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline. Keys
+parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values. Remove runs
+`delete-generic-password`; a not-found item is not an error. Values never appear in argv.
+
+At session start the selected store supplies the values in the exec process environment (section 12.3); with
+`keychain`, each key is read with Get. A listed key that is missing or unreadable fails the start with its name and
+the fix (`agent-sandbox setup`); the wrapper never starts silently without it. Setup's Claude/OpenCode steps and verification
+write and read through the selected store, and the summary names the backend and the Keychain delete command as the
+undo.
 
 `claude setup-token` normally prints the token, so setup captures stdout/stderr instead of inheriting them, extracts
 the first `sk-ant-oat01-[A-Za-z0-9._-]+`, and passes it straight to `secrets.Set`. Only a success line is printed.
@@ -1051,8 +1093,14 @@ After an explicit `Verify your keys now?` (default yes; the prompt mentions an i
 per configured agent, sequentially:
 
 ```
-container run --rm --name agent-sandbox-verify-<agent>-<nsec>   --env-file <secrets.env> --network default <base image>   claude -p "Reply with OK"        # or: opencode run "Reply with OK"
+container run -d --name agent-sandbox-verify-<agent>-<nsec> \
+  --network default <base image> sh -c "sleep 3600"
+container exec --env <NAME> agent-sandbox-verify-<agent>-<nsec> \
+  claude -p "Reply with OK"   # or: opencode run "Reply with OK"
 ```
+
+Each verification run gets only its own agent's key from the selected Store, passed by name with `--env <NAME>` and
+only in the exec process environment. The throwaway container is deleted when the run returns.
 
 Setup verifies the credentials it manages: `CLAUDE_CODE_OAUTH_TOKEN` and `OPENCODE_API_KEY`. Doctor still reports
 `ANTHROPIC_API_KEY` as a credential, but setup does not verify or remove it.
@@ -1105,9 +1153,12 @@ secrets.
 ### 13.7 Testing and spike results
 
 Unit tests inject a fake Prompter, command runner, output runner and engine/verifier, and cover every verification
-outcome, the config goldens (create, append, replace, ambiguous), the volume warning and the summary. Darwin
-integration tests run `setup` with fake tokens against an isolated `AGENT_SANDBOX_CONFIG_DIR`, then start a sandbox
-and assert the seeded Claude/OpenCode files. The real interactive runs used the isolated `~/.asb-setup-demo` config.
+outcome, the config goldens (create, append, replace, ambiguous), the volume warning, store selection, the
+Keychain stdin/read-back/parse rules and the summary. Darwin integration tests run `setup` with fake tokens against
+an isolated `AGENT_SANDBOX_CONFIG_DIR`, then start a sandbox and assert the seeded Claude/OpenCode files. A darwin
+Keychain test uses a random `agent-sandbox-test-*` service, and an Apple integration test uses a dummy
+`ASB_TEST_KEY` in the real service, removes it, and asserts the session sees it and the container files do not
+persist it. The real interactive runs used the isolated `~/.asb-setup-demo` config.
 
 Spikes on 2026-11-24 (macOS 26, Apple container 1.7.1, OpenCode v2.3.2, Claude Code 2.1.323):
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/setup"
 )
 
@@ -67,12 +68,13 @@ func TestSetupSeedsClaudeHome(t *testing.T) {
 	}
 	dataDir := t.TempDir()
 	const token = "sk-ant-oat01-fake-setup-token"
-	pr := &fakeSetupPrompter{confirms: []bool{true, true, false, false, false}, choices: []int{2}, secrets: []string{token}}
+	pr := &fakeSetupPrompter{confirms: []bool{true, true, false, false, false}, choices: []int{1, 2}, secrets: []string{token}}
 	err := setup.Run(context.Background(), setup.Options{
 		Paths:     paths.Paths{ConfigDir: cfgDir, DataDir: dataDir},
 		Prompter:  pr,
 		Capture:   fakeSetupCapture{token: token},
 		BuildBase: func(context.Context) (string, error) { return "img", nil },
+		Keychain:  func(bool) (secrets.Store, error) { return nil, fmt.Errorf("test must not use the Keychain") },
 		LookPath: func(name string) (string, error) {
 			if name == "claude" {
 				return "/bin/claude", nil
@@ -137,7 +139,7 @@ func TestSetupSeedsOpenCodeHome(t *testing.T) {
 	const openCodeKey = "oc-fake-open-code-key-012345678901234567890"
 	pr := &fakeSetupPrompter{
 		confirms: []bool{true, true, true, false, false},
-		choices:  []int{2},
+		choices:  []int{1, 2},
 		secrets:  []string{openCodeKey},
 	}
 	err := setup.Run(context.Background(), setup.Options{
@@ -145,6 +147,7 @@ func TestSetupSeedsOpenCodeHome(t *testing.T) {
 		Prompter:  pr,
 		Capture:   fakeSetupCapture{token: claudeToken},
 		BuildBase: func(context.Context) (string, error) { return "img", nil },
+		Keychain:  func(bool) (secrets.Store, error) { return nil, fmt.Errorf("test must not use the Keychain") },
 		LookPath: func(name string) (string, error) {
 			if name == "claude" {
 				return "/bin/claude", nil

@@ -52,11 +52,16 @@ type Tool struct {
 // Secrets is the state of ~/.config/agent-sandbox/secrets.env. Only key
 // names are carried; never values.
 type Secrets struct {
-	Path    string
-	Present bool
-	Mode    fs.FileMode
-	Keys    []string
-	Err     error
+	Path         string
+	Present      bool
+	Mode         fs.FileMode
+	Store        string // "file" or "keychain"
+	Service      string // Keychain service, when store is keychain
+	Keys         []string
+	FileKeys     []string
+	KeychainKeys []string
+	Unreadable   []string
+	Err          error
 }
 
 // Project is the current directory and its filesystem.
@@ -149,26 +154,53 @@ func Run(_ context.Context, p Probes) []Check {
 		add("global config", OK, "valid", "")
 	}
 
+	store := p.Secrets.Store
+	if store == "" {
+		store = "file"
+	}
 	switch {
-	case p.Secrets.Present && p.Secrets.Mode.Perm() != 0o600:
-		fix := "chmod 600 " + secretsPathPlaceholder
-		if p.Secrets.Path != "" {
-			fix = "chmod 600 " + p.Secrets.Path
-		}
-		add("secrets.env", Warn, fmt.Sprintf("mode %04o", p.Secrets.Mode.Perm()), fix)
-	case p.Secrets.Err != nil:
-		add("secrets.env", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
-	case !p.Secrets.Present:
-		add("secrets.env", Warn, "not found", "agent-sandbox setup")
+	case len(p.Secrets.FileKeys) > 0 && len(p.Secrets.KeychainKeys) > 0:
+		add("secrets store", Warn,
+			fmt.Sprintf("both the file (%d keys) and the Keychain (%d keys) hold keys; using %s", len(p.Secrets.FileKeys), len(p.Secrets.KeychainKeys), store),
+			"remove the unused keys, or run `agent-sandbox setup`")
+	case p.Secrets.Err != nil && store == "keychain":
+		add("secrets store", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
 	default:
-		add("secrets.env", OK, keyList(p.Secrets.Keys), "")
+		detail := store + ": " + keyList(p.Secrets.Keys)
+		if store == "keychain" && p.Secrets.Service != "" {
+			detail = store + " (" + p.Secrets.Service + "): " + keyList(p.Secrets.Keys)
+		}
+		add("secrets store", OK, detail, "")
+	}
+
+	if store == "keychain" {
+		add("secrets.env", OK, "not used (Keychain selected)", "")
+	} else {
+		switch {
+		case p.Secrets.Present && p.Secrets.Mode.Perm() != 0o600:
+			fix := "chmod 600 " + secretsPathPlaceholder
+			if p.Secrets.Path != "" {
+				fix = "chmod 600 " + p.Secrets.Path
+			}
+			add("secrets.env", Warn, fmt.Sprintf("mode %04o", p.Secrets.Mode.Perm()), fix)
+		case p.Secrets.Err != nil:
+			add("secrets.env", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
+		case !p.Secrets.Present:
+			add("secrets.env", Warn, "not found", "agent-sandbox setup")
+		default:
+			add("secrets.env", OK, keyList(p.Secrets.Keys), "")
+		}
 	}
 
 	creds := presentCredentials(p.Secrets.Keys)
-	if len(creds) == 0 {
+	switch {
+	case len(p.Secrets.Unreadable) > 0:
+		add("agent credentials", Warn, "unreadable: "+strings.Join(p.Secrets.Unreadable, ", "),
+			"run `agent-sandbox setup`")
+	case len(creds) == 0:
 		add("agent credentials", Warn, "none of CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, OPENCODE_API_KEY",
 			"agent-sandbox setup")
-	} else {
+	default:
 		add("agent credentials", OK, strings.Join(creds, ", "), "")
 	}
 

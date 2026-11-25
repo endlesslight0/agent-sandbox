@@ -26,6 +26,7 @@ import (
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
+	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
@@ -160,7 +161,25 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			}
 		}
 	}
-	hasSecrets, err := config.CheckSecrets(p.SecretsFile())
+	storeKind := cfg.SecretsStore
+	if storeKind == "" {
+		storeKind = "file"
+	}
+	store, err := secrets.Open(storeKind, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
+	if err != nil {
+		return 1, err
+	}
+	if file, ok := store.(secrets.FileStore); ok {
+		if err := file.Validate(); err != nil {
+			return 1, err
+		}
+	}
+	keys, err := store.Keys(ctx)
+	if err != nil {
+		return 1, err
+	}
+	hasSecrets := len(keys) > 0
+	secretEnv, secretNames, err := sessionSecrets(runtime.GOOS, ctx, store, keys)
 	if err != nil {
 		return 1, err
 	}
@@ -189,7 +208,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	}
 	container := project.ContainerName(proj.ID, o.Name)
 	envFile := ""
-	if hasSecrets {
+	if hasSecrets && storeKind == "file" {
 		envFile = p.SecretsFile()
 	}
 	uid, gid := os.Getuid(), os.Getgid()
@@ -201,32 +220,20 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		command = []string{"bash", "-l"}
 	}
 	execIn := sandbox.ExecInput{
-		Container: container,
-		UID:       uid,
-		GID:       gid,
-		Workdir:   workdir(e.cwd, proj.Root, tree),
-		TTY:       term.IsTerminal(int(os.Stdin.Fd())),
-		Env:       sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
-		Cmd:       command,
+		Container:   container,
+		UID:         uid,
+		GID:         gid,
+		Workdir:     workdir(e.cwd, proj.Root, tree),
+		TTY:         term.IsTerminal(int(os.Stdin.Fd())),
+		Env:         sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
+		SecretNames: secretNames,
+		Cmd:         command,
 	}
 
 	var runArgv, execArgv []string
 	var cfgHash string
 	var guestOverlaid []string
-	var sessionEnv []string
-	var secretNames []string
 	var stage func() error
-	if runtime.GOOS == "darwin" && hasSecrets {
-		vars, err := config.ReadEnvFile(p.SecretsFile())
-		if err != nil {
-			return 1, err
-		}
-		for _, v := range vars {
-			sessionEnv = append(sessionEnv, v.Name+"="+v.Value)
-			secretNames = append(secretNames, v.Name)
-		}
-		execIn.SecretNames = secretNames
-	}
 	if runtime.GOOS == "darwin" {
 		in := applecontainer.Input{
 			Container: container,
@@ -320,7 +327,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		GitOverride:  o.Git != "",
 		ConfigHash:   cfgHash,
 		Replace:      o.Replace,
-		SessionEnv:   sessionEnv,
+		SessionEnv:   secretEnv,
 		Stage:        stage,
 	}
 	if err := sb.Ensure(ctx); err != nil {
@@ -553,4 +560,33 @@ func sessionEnv(cfg config.Config, plan mounts.Plan, gitEnv []string) []string {
 		env = append(env, sandbox.ProxyEnv(initd.ProxyAddr)...)
 	}
 	return env
+}
+
+// sessionSecrets reads the values only on macOS. Linux keeps the podman
+// --env-file path and never pulls values into the wrapper or exec env.
+func sessionSecrets(goos string, ctx context.Context, store secrets.Store, keys []string) ([]string, []string, error) {
+	if goos != "darwin" {
+		return nil, nil, nil
+	}
+	return readStoreEnv(ctx, store, keys)
+}
+
+// readStoreEnv reads each key exactly once and returns the K=V values for
+// the exec process and the names for argv. The caller reuses both on a retry.
+func readStoreEnv(ctx context.Context, store secrets.Store, keys []string) ([]string, []string, error) {
+	var env, names []string
+	for _, key := range keys {
+		value, err := store.Get(ctx, key)
+		// Store errors name keys and paths, never values, so the cause is
+		// shown: a symlinked or unreadable file is not fixed by setup alone.
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read %s from the %s secrets store: %w; fix it or run `agent-sandbox setup`", key, store.Name(), err)
+		}
+		if value == "" {
+			return nil, nil, fmt.Errorf("%s is empty in the %s secrets store; run `agent-sandbox setup`", key, store.Name())
+		}
+		env = append(env, key+"="+value)
+		names = append(names, key)
+	}
+	return env, names, nil
 }

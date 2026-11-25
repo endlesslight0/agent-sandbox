@@ -5,6 +5,7 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,8 +28,10 @@ import (
 
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/scan"
+	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/trust"
 )
 
@@ -1249,6 +1252,45 @@ func TestAppleSessionSecretsArePerExec(t *testing.T) {
 			for _, found := range filesContaining(path, value) {
 				t.Errorf("secret persisted in %s", found)
 			}
+		}
+	}
+}
+
+func TestAppleKeychainSession(t *testing.T) {
+	key := fmt.Sprintf("ASB_TEST_KEY_%d", time.Now().UnixNano())
+	const value = "asb-keychain-value-0123456789"
+	root := mustHomeDir(t)
+	t.Cleanup(func() { cleanupProject(t, root) })
+	e := newAppleProjectAt(t, root, openAppleConfig+"secrets_store = \"keychain\"\n")
+	service := secrets.ServiceFor(paths.Paths{
+		Home:      os.Getenv("HOME"),
+		ConfigDir: filepath.Join(e.cfgHome, "agent-sandbox"),
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	kc := secrets.NewKeychainStore(secrets.ExecRunner{}, service)
+	if err := kc.Set(ctx, key, value); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = kc.Remove(c, key)
+	})
+	got := e.mustRun(e.root, "", "--", "sh", "-c", `printf %s "$`+key+`"`)
+	if got != value {
+		t.Fatalf("session secret = %q", got)
+	}
+
+	name := project.ContainerName(e.id, "default")
+	base := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "com.apple.container")
+	for _, path := range []string{
+		filepath.Join(base, "containers", name),
+		filepath.Join(base, "logs"),
+		filepath.Join(base, "runtime-configuration.json"),
+	} {
+		for _, found := range filesContaining(path, value) {
+			t.Errorf("keychain secret persisted in %s", found)
 		}
 	}
 }

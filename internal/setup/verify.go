@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"k8c.io/agent-sandbox/internal/secrets"
@@ -49,18 +51,18 @@ func (e *KeyUnavailableError) Error() string {
 func (e *KeyUnavailableError) Unwrap() error { return e.Err }
 
 // ContainerVerifier runs the verification command in a throwaway container
-// from the base image: no project mount, a per-run env file with only that
-// agent's key, the default container network and a 60 s timeout. A failed or
-// timed-out run is cleaned up by name; the env file is removed either way.
+// from the base image: no project mount, only that agent's key in the exec
+// process environment, the default container network and a 60 s timeout. A
+// failed or timed-out run is cleaned up by name; the container is deleted
+// either way.
 type ContainerVerifier struct {
-	SecretsFile string
-	RuntimeDir  string
-	Runner      CombinedRunner
+	Store  secrets.Store
+	Runner CombinedRunner
 }
 
 // NewContainerVerifier builds the real verifier.
-func NewContainerVerifier(secretsFile, runtimeDir string, r CombinedRunner) *ContainerVerifier {
-	return &ContainerVerifier{SecretsFile: secretsFile, RuntimeDir: runtimeDir, Runner: r}
+func NewContainerVerifier(store secrets.Store, r CombinedRunner) *ContainerVerifier {
+	return &ContainerVerifier{Store: store, Runner: r}
 }
 
 func (v *ContainerVerifier) Verify(ctx context.Context, agent, image string) ([]byte, error) {
@@ -75,54 +77,38 @@ func (v *ContainerVerifier) Verify(ctx context.Context, agent, image string) ([]
 	if agent == "opencode" {
 		keyName = openCodeKey
 	}
-	value, err := secrets.Get(v.SecretsFile, keyName)
-	if err != nil {
-		return nil, &KeyUnavailableError{Name: keyName, Store: v.SecretsFile, Err: err}
+	if v.Store == nil {
+		return nil, errors.New("verification needs a credential store")
 	}
-	if strings.ContainsAny(value, " \t\r\n") || value == "" {
-		return nil, &KeyUnavailableError{Name: keyName, Store: v.SecretsFile, Err: errors.New("value is empty or contains whitespace")}
+	value, err := v.Store.Get(ctx, keyName)
+	if err != nil || value == "" {
+		return nil, &KeyUnavailableError{Name: keyName, Store: v.Store.Name(), Err: err}
 	}
-	if v.RuntimeDir == "" {
-		return nil, errors.New("verification needs a runtime directory")
-	}
-	if err := os.MkdirAll(v.RuntimeDir, 0o700); err != nil {
-		return nil, err
-	}
-	envFile, err := os.CreateTemp(v.RuntimeDir, "verify-*.env")
-	if err != nil {
-		return nil, err
-	}
-	envName := envFile.Name()
-	defer func() { _ = os.Remove(envName) }()
-	if err := envFile.Chmod(0o600); err != nil {
-		_ = envFile.Close()
-		return nil, err
-	}
-	if _, err := envFile.WriteString(keyName + "=" + value + "\n"); err != nil {
-		_ = envFile.Close()
-		return nil, err
-	}
-	if err := envFile.Close(); err != nil {
-		return nil, err
+	if strings.ContainsAny(value, " \t\r\n") {
+		return nil, &KeyUnavailableError{Name: keyName, Store: v.Store.Name(), Err: errors.New("value contains whitespace")}
 	}
 
-	name := fmt.Sprintf("agent-sandbox-verify-%s-%d", agent, time.Now().UnixNano())
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	args := []string{
-		"run", "--rm", "--name", name,
-		"--env-file", envName,
-		"--network", "default",
-		image,
-	}
-	args = append(args, cmd...)
-	out, err := v.Runner.CombinedOutput(runCtx, "container", args...)
-	if err != nil {
+	name := fmt.Sprintf("agent-sandbox-verify-%s-%d", agent, time.Now().UnixNano())
+	defer func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanCancel()
-		_, _ = v.Runner.CombinedOutput(cleanCtx, "container", "delete", "--force", name)
+		_, _ = v.Runner.CombinedOutput(cleanCtx, nil, "container", "delete", "--force", name)
+	}()
+
+	// The container is started without secrets; only the exec process gets
+	// the agent's key, by name in argv and value in its environment.
+	runArgs := []string{"run", "-d", "--name", name, "--network", "default", image, "sh", "-c", "sleep 3600"}
+	if _, err := v.Runner.CombinedOutput(runCtx, nil, "container", runArgs...); err != nil {
+		return nil, err
 	}
-	return out, err
+	args := []string{"exec", "--env", keyName, name}
+	args = append(args, cmd...)
+	env := []string{keyName + "=" + value}
+	return v.Runner.CombinedOutput(runCtx, env, "container", args...)
 }
 
 // classifyVerifyOutput turns a run into an outcome without keeping or
@@ -152,11 +138,12 @@ func classifyVerifyOutput(agent string, out []byte, err error) (VerifyOutcome, s
 	return VerifyError, "verification failed"
 }
 
-// VerifyStep is setup step 8 (spec 13.2): one tiny request per configured agent, after an
+// VerifyStep is setup step 9 (spec 13.2): one tiny request per configured agent, after an
 // explicit yes. The imported flag makes the prompt mention the imported key
 // and defaults verification to Yes.
 func VerifyStep(ctx context.Context, o Options, imported bool) error {
-	keys, err := secrets.Keys(o.Paths.SecretsFile())
+	o = withDefaultStore(o)
+	keys, err := o.Store.Keys(ctx)
 	if err != nil {
 		return err
 	}
@@ -177,8 +164,7 @@ func VerifyStep(ctx context.Context, o Options, imported bool) error {
 		return nil
 	}
 	if o.Verifier == nil {
-		o.Prompter.Printf("No verification runner is available; skipping.")
-		return nil
+		o.Verifier = NewContainerVerifier(o.Store, ExecCombined{})
 	}
 	q := "Verify your keys now? One tiny request per agent, uses a little quota"
 	if imported {
@@ -218,6 +204,9 @@ func verifyOne(ctx context.Context, o Options, agent string, imported bool) erro
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		out, err := o.Verifier.Verify(ctx, agent, o.BaseImage)
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
 		var ke *KeyUnavailableError
 		if errors.As(err, &ke) {
 			o.Prompter.Printf("  ! Couldn't read %s from %s; run `agent-sandbox setup` to set it.", ke.Name, ke.Store)
@@ -260,9 +249,9 @@ func verifyOne(ctx context.Context, o Options, agent string, imported bool) erro
 					return err
 				}
 				if agent == "claude" {
-					err = saveClaudeToken(o, secret)
+					err = saveClaudeToken(ctx, o, secret)
 				} else {
-					err = saveOpenCodeKey(o, secret)
+					err = saveOpenCodeKey(ctx, o, secret)
 				}
 				if err != nil {
 					return err

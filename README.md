@@ -171,13 +171,15 @@ OPENAI_API_KEY=sk-...
 OPENCODE_API_KEY=...
 ```
 
-On macOS, `agent-sandbox setup` writes this file for you: it runs `claude setup-token` and captures the token without
-displaying it (a hidden paste is the fallback), imports the OpenCode Go key from your OpenCode login only after an
-explicit yes (metadata is read first; unknown formats fall back to a hidden paste), and never puts a value in argv,
-logs or error messages.
+On macOS, `agent-sandbox setup` writes the keys through the selected backend: it runs `claude setup-token` and
+captures the token without displaying it (a hidden paste is the fallback), imports the OpenCode Go key from your
+OpenCode login only after an explicit yes (metadata is read first; unknown formats fall back to a hidden paste),
+and never puts a value in argv, logs or error messages. With `secrets_store = "keychain"` the items live in the
+login Keychain instead of this file.
 
 - The file is optional. If it exists it must be a regular file with mode exactly `0600`; otherwise agent-sandbox
-  refuses to start and prints the `chmod` to run.
+  refuses to start and prints the `chmod` to run. Names must match `[A-Za-z_][A-Za-z0-9_]*`; values keep spaces and
+  `=` exactly as written.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.
 - On Linux it is read when the sandbox container starts (`podman run --env-file`); editing it does not affect a
@@ -187,6 +189,13 @@ logs or error messages.
   the next session without restarting; creating or deleting it likewise affects the next session.
 - On Linux, values are visible on the host to anyone who can run `podman inspect` as your user. On macOS the
   values are only in the exec process environment and are not written to disk by agent-sandbox.
+- On macOS, `setup` can store the keys in the login Keychain (`secrets_store = "keychain"`). The Keychain protects
+  them at rest only: any process running as your user can read them through `security` without a prompt, and the
+  agent in the sandbox can still read the tokens. The file is not used in that mode. With
+  `keychain_prompt = true`, setup creates the items with no trusted applications, so every read asks for Allow
+  (Always Allow adds `/usr/bin/security` to the item's ACL and makes later reads silent). `dump-keychain` without
+  `-d` does not show the ACL, so doctor cannot detect an item that still trusts `/usr/bin/security`; re-run setup
+  after enabling `keychain_prompt` to recreate the items.
 - Put only what the agents need there. Everything in it is readable by the agent (see
   [Residual risks](#residual-risks)); use narrowly scoped tokens you can revoke, not personal long-lived keys. For
   other credentials a project needs (a kubeconfig, a registry token), prefer a read-only entry in `mounts` scoped to
@@ -233,6 +242,8 @@ values override global ones; lists are concatenated. Unknown keys are errors.
 
 ```toml
 base          = "fedora:45"         # fedora:45 (default) | debian:12 | ubuntu:26.04 | alpine:3
+secrets_store = "file"              # file (default) | keychain (macOS; global only)
+keychain_prompt = false             # keychain: ask on every read (global only)
 command       = ["claude"]          # default command; bash -l if unset
 network       = "restricted"        # restricted (default) | open | allowlist
 allow_cidrs   = []                  # extra reachable private addresses (e.g. a local registry)
@@ -362,9 +373,11 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
   sessions) while it runs.
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
   a differently cased name. This is detected after the session, not prevented.
-- The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are
-  shared by all projects, so a leaked token is a leak for all of them. On macOS the values are passed in the exec
-  process environment, which a process running as your user could read; the agent can still read the tokens.
+- The agent can read the tokens in `secrets.env` (or the Keychain items). In `open` and `restricted` mode it can send
+  them anywhere. They are shared by all projects, so a leaked token is a leak for all of them. On macOS the values
+  are passed in the exec process environment, which any process running as your user could read; the agent can still
+  read the tokens. The Keychain protects the items at rest only; `security` can read them without a prompt for any
+  process running as your user.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
   with an attacker's API key.
 - `open` mode can reach the host through `host.containers.internal`, and the LAN.

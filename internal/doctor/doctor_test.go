@@ -37,8 +37,8 @@ func find(t *testing.T, checks []Check, name string) Check {
 
 func TestRunAllOK(t *testing.T) {
 	checks := Run(context.Background(), okProbes())
-	if len(checks) != 12 {
-		t.Fatalf("checks = %d, want 12", len(checks))
+	if len(checks) != 13 {
+		t.Fatalf("checks = %d, want 13", len(checks))
 	}
 	for _, c := range checks {
 		if c.Status != OK {
@@ -73,8 +73,14 @@ func TestRunProblems(t *testing.T) {
 		"no host claude":    {func(p *Probes) { p.HostClaude = "" }, "host agents", Warn, "claude-code", "claude"},
 		"no base image":     {func(p *Probes) { p.BaseImage = false }, "base image", Warn, "agent-sandbox build", "not built"},
 		"case-insensitive":  {func(p *Probes) { p.Project.CaseSensitive = false }, "project filesystem", Warn, "diskutil apfs addVolume", "case-insensitive"},
-		"no seed":           {func(p *Probes) { p.Seed = Seed{} }, "home seed", Warn, "agent-sandbox setup", "onboarding"},
-		"no permissive":     {func(p *Probes) { p.Seed.ClaudePermissive = false }, "home seed", Warn, "agent-sandbox setup", "permissive"},
+		"both stores": {func(p *Probes) {
+			p.Secrets.FileKeys = []string{"A"}
+			p.Secrets.KeychainKeys = []string{"B"}
+			p.Secrets.Keys = []string{"A"}
+		}, "secrets store", Warn, "remove the unused keys", ""},
+		"unreadable key": {func(p *Probes) { p.Secrets.Unreadable = []string{"CLAUDE_CODE_OAUTH_TOKEN"} }, "agent credentials", Warn, "agent-sandbox setup", ""},
+		"no seed":        {func(p *Probes) { p.Seed = Seed{} }, "home seed", Warn, "agent-sandbox setup", "onboarding"},
+		"no permissive":  {func(p *Probes) { p.Seed.ClaudePermissive = false }, "home seed", Warn, "agent-sandbox setup", "permissive"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

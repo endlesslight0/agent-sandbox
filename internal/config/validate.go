@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -14,8 +15,9 @@ import (
 var Bases = []string{"fedora:45", "debian:12", "ubuntu:26.04", "alpine:3"}
 
 var (
-	networks = []string{"restricted", "open", "allowlist"}
-	gitModes = []string{"ro", "worktree"}
+	networks     = []string{"restricted", "open", "allowlist"}
+	gitModes     = []string{"ro", "worktree"}
+	secretsStore = []string{"file", "keychain"}
 )
 
 // CheckGitMode reports whether mode is a valid git mode (the --git flag).
@@ -117,6 +119,19 @@ func (f *file) validate(path string, env Env) error {
 	}
 	if f.Network != nil && !slices.Contains(networks, *f.Network) {
 		bad("network", "%q is not one of %s", *f.Network, strings.Join(networks, ", "))
+	}
+	if f.SecretsStore != nil {
+		if !slices.Contains(secretsStore, *f.SecretsStore) {
+			bad("secrets_store", "%q is not one of %s", *f.SecretsStore, strings.Join(secretsStore, ", "))
+		} else if *f.SecretsStore == "keychain" {
+			goos := env.GOOS
+			if goos == "" {
+				goos = runtime.GOOS
+			}
+			if goos != "darwin" {
+				bad("secrets_store", "keychain is macOS only")
+			}
+		}
 	}
 	if f.Git != nil && !slices.Contains(gitModes, *f.Git) {
 		bad("git", "%q is not one of %s", *f.Git, strings.Join(gitModes, ", "))

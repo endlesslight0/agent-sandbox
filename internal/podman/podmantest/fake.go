@@ -23,13 +23,15 @@ type Fake struct {
 
 	mu    sync.Mutex
 	calls [][]string
+	envs  [][]string
 }
 
 var _ podman.Runner = (*Fake)(nil)
 
-func (f *Fake) handle(args []string) Result {
+func (f *Fake) handle(args []string, env []string) Result {
 	f.mu.Lock()
 	f.calls = append(f.calls, slices.Clone(args))
+	f.envs = append(f.envs, slices.Clone(env))
 	h := f.Handler
 	f.mu.Unlock()
 	if h == nil {
@@ -40,7 +42,7 @@ func (f *Fake) handle(args []string) Result {
 
 // Output implements podman.Runner.
 func (f *Fake) Output(_ context.Context, args ...string) ([]byte, error) {
-	r := f.handle(args)
+	r := f.handle(args, nil)
 	if r.Err != nil {
 		return nil, r.Err
 	}
@@ -52,7 +54,7 @@ func (f *Fake) Output(_ context.Context, args ...string) ([]byte, error) {
 
 // Stream implements podman.Runner; Out is written to stdio.Out.
 func (f *Fake) Stream(_ context.Context, s podman.Stdio, args ...string) (int, error) {
-	r := f.handle(args)
+	r := f.handle(args, s.Env)
 	if s.Out != nil {
 		_, _ = io.WriteString(s.Out, r.Out)
 	}
@@ -64,6 +66,13 @@ func (f *Fake) Calls() [][]string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.calls)
+}
+
+// Envs returns the Stdio.Env of every Stream call, in call order.
+func (f *Fake) Envs() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.envs)
 }
 
 // CallsWith returns the recorded calls whose leading args equal prefix.

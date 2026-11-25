@@ -58,10 +58,12 @@ agent: a change that weakens isolation is a bug even if the tests pass.
 - On macOS secrets go to `container exec --env NAME` only, never `container run`: PID 1 and the allowlist proxy must
   not receive them. Values live only in the exec process environment; argv carries the names. Linux keeps
   `podman run --env-file`.
-- `internal/secrets` is the only writer of `secrets.env`; nothing else may write or echo a value. Setup reads
-  secrets only with echo off, never in argv, never logs them, and prints key names only. It reads another tool's
-  credential store only for the version-aware OpenCode import (read-only, metadata first, the key only after an
-  explicit yes); never widen that.
+- `internal/secrets` is the only writer of `secrets.env` and the only code that touches `KeychainStore`; nothing
+  else may write or echo a value. Setup reads secrets only with echo off, never in argv, never logs them, and prints
+  key names only. Keychain Set sends the value twice on stdin and verifies by sha256; a value never enters argv.
+  `keychain_prompt = true` only adds `-T ""` to the add command; never put a value in an argument. Setup
+  reads another tool's credential store only for the version-aware OpenCode import (read-only, metadata first, the
+  key only after an explicit yes); never widen that.
 - Labels are defined only in `internal/labels` and listed only in the spec 2.1 table; use the constants and builders,
   never a literal key. Never rename a key or value: objects from older versions would be orphaned.
   `labels_test.go` is the one place that spells them out. Apple `container` objects use the same labels; its CLI has no

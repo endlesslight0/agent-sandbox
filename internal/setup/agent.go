@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// AgentStep is setup step 5 (spec 13.2): choose the default agent and offer allowlist
+// AgentStep is setup step 6 (spec 13.2): choose the default agent and offer allowlist
 // mode. It edits only the one line it must, asks before replacing a
 // different value, and never adds permission flags (the home seed does that).
 func AgentStep(ctx context.Context, o Options) error {

@@ -16,6 +16,7 @@ import (
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/setup"
 )
 
@@ -36,6 +37,10 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 	} else {
 		cfgErr = err
 	}
+	store, err := secrets.Open(cfg.SecretsStore, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
+	if err != nil {
+		return 1, err
+	}
 	e := newEngine()
 	checks := doctor.Run(ctx, setupProbes(ctx, p, e, cfgErr))
 	failures, serviceStopped := doctor.Blocking(checks)
@@ -53,9 +58,12 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 			failures, stopped := doctor.Blocking(doctor.Run(ctx, setupProbes(ctx, p, e, cfgErr)))
 			return failures, stopped, nil
 		},
-		Volumes:   e,
-		Verifier:  setup.NewContainerVerifier(p.SecretsFile(), p.RuntimeDir, setup.ExecCombined{}),
-		BaseImage: baseImageTag(ctx, e, p, cfg.Base),
+		Volumes:         e,
+		Store:           store,
+		StoreKind:       cfg.SecretsStore,
+		KeychainService: secrets.ServiceFor(p),
+		KeychainPrompt:  cfg.KeychainPrompt,
+		BaseImage:       baseImageTag(ctx, e, p, cfg.Base),
 		BuildBase: func(ctx context.Context) (string, error) {
 			return image.EnsureBase(ctx, e, cfg.Base, p.BaseOverrideDir(), p.RuntimeDir, image.BuildOptions{}, false, out)
 		},

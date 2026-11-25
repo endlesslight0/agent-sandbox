@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"os"
 	"os/exec"
 )
 
@@ -19,14 +20,18 @@ func (ExecOutput) Output(ctx context.Context, name string, args ...string) ([]by
 }
 
 // CombinedRunner runs a host command and returns stdout and stderr together.
-// It is used for the one-off verification containers.
+// Env is added to the child process environment; it never enters argv.
 type CombinedRunner interface {
-	CombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error)
+	CombinedOutput(ctx context.Context, env []string, name string, args ...string) ([]byte, error)
 }
 
 // ExecCombined is the real CombinedRunner.
 type ExecCombined struct{}
 
-func (ExecCombined) CombinedOutput(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+func (ExecCombined) CombinedOutput(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	return cmd.CombinedOutput()
 }

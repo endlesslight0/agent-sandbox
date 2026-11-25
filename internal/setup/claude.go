@@ -7,19 +7,19 @@ import (
 	"os/exec"
 	"strings"
 	"time"
-
-	"k8c.io/agent-sandbox/internal/secrets"
 )
 
 const claudeKey = "CLAUDE_CODE_OAUTH_TOKEN"
 
-// ClaudeStep sets up the Claude subscription token and the home seed. With an
+// ClaudeStep is setup step 4 (spec 13.2): the Claude subscription token
+// and the home seed. With an
 // existing key it asks keep/replace/remove first. It never echoes a token.
 func ClaudeStep(ctx context.Context, o Options) error {
+	o = withDefaultStore(o)
 	if o.Capture == nil {
 		o.Capture = ExecCapture{}
 	}
-	keys, err := secrets.Keys(o.Paths.SecretsFile())
+	keys, err := o.Store.Keys(ctx)
 	if err != nil {
 		return err
 	}
@@ -38,7 +38,7 @@ func ClaudeStep(ctx context.Context, o Options) error {
 				"delete "+o.Paths.HomeSeedDir()+"; existing sandboxes keep their homes")
 			return nil
 		case 2:
-			if err := secrets.Remove(o.Paths.SecretsFile(), claudeKey); err != nil {
+			if err := o.Store.Remove(ctx, claudeKey); err != nil {
 				return err
 			}
 			o.Prompter.Printf("removed %s", claudeKey)
@@ -86,12 +86,12 @@ func ClaudeStep(ctx context.Context, o Options) error {
 			return err
 		}
 	}
-	return saveClaudeToken(o, token)
+	return saveClaudeToken(ctx, o, token)
 }
 
 // saveClaudeToken validates a token without echoing it, writes it and seeds
 // the home. It is shared by the setup step and re-verification.
-func saveClaudeToken(o Options, token string) error {
+func saveClaudeToken(ctx context.Context, o Options, token string) error {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return errors.New("no token entered")
@@ -102,12 +102,11 @@ func saveClaudeToken(o Options, token string) error {
 	if !strings.HasPrefix(token, "sk-ant-oat01-") {
 		o.Prompter.Printf("  warning: the token does not look like a Claude Code token (expected sk-ant-oat01-...); saving it anyway.")
 	}
-	if err := secrets.Set(o.Paths.SecretsFile(), claudeKey, token); err != nil {
+	if err := o.Store.Set(ctx, claudeKey, token); err != nil {
 		return err
 	}
-	o.Prompter.Printf("  ✓ saved %s to %s (mode 0600)", claudeKey, o.Paths.SecretsFile())
-	o.Summary.Add("Claude token: "+o.Paths.SecretsFile()+" ("+claudeKey+")",
-		"remove that line, or re-run setup and choose remove")
+	o.Prompter.Printf("  ✓ saved %s to %s%s", claudeKey, storeLabel(o), storeModeNote(o))
+	o.Summary.Add("Claude token: "+storeLabel(o)+" ("+claudeKey+")", keyUndo(o, claudeKey))
 	if err := SeedClaude(o.Paths.HomeSeedDir(), o.Permissive); err != nil {
 		return fmt.Errorf("seeding Claude settings: %w", err)
 	}

@@ -19,7 +19,7 @@ func write(t *testing.T, path, content string, mode os.FileMode) {
 
 func TestKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.env")
-	write(t, path, "# comment\nCLAUDE_CODE_OAUTH_TOKEN=x\nOPENCODE_API_KEY=y\nBAD LINE\n=empty\n", 0o600)
+	write(t, path, "# comment\nCLAUDE_CODE_OAUTH_TOKEN=x\nOPENCODE_API_KEY=y\n", 0o600)
 	keys, err := Keys(path)
 	if err != nil {
 		t.Fatal(err)
@@ -199,5 +199,28 @@ func TestGetRefusesSymlink(t *testing.T) {
 	}
 	if _, err := Get(link, "A"); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("Get symlink = %v", err)
+	}
+}
+
+func TestKeysBadName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.env")
+	write(t, path, "GOOD=1\n1BAD=value\n", 0o600)
+	_, err := Keys(path)
+	if err == nil || !strings.Contains(err.Error(), "1BAD") || !strings.Contains(err.Error(), ":2:") {
+		t.Errorf("err = %v", err)
+	}
+	if err != nil && strings.Contains(err.Error(), "value") {
+		t.Errorf("error contains the value: %v", err)
+	}
+}
+
+func TestGetPreservesSpacesAndEquals(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.env")
+	if err := Set(path, "A", "  value with = inside  "); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Get(path, "A")
+	if err != nil || got != "  value with = inside  " {
+		t.Errorf("Get = %q, %v", got, err)
 	}
 }

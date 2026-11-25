@@ -182,7 +182,7 @@ func TestClaudeStepRejectsEmptyAndNewline(t *testing.T) {
 
 func TestRunAsksPermissiveThenClaude(t *testing.T) {
 	p := testPaths(t)
-	pr := &fakePrompter{confirms: []bool{true, true, false, false, false}, choices: []int{2}}
+	pr := &fakePrompter{confirms: []bool{true, true, false, false, false}, choices: []int{1, 2}}
 	capture := &fakeCapture{stdout: []byte("sk-ant-oat01-run-test")}
 	if err := Run(context.Background(), Options{
 		Paths: p, Prompter: pr, Capture: capture,
