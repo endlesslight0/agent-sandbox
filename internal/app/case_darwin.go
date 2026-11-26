@@ -1,0 +1,78 @@
+//go:build darwin
+
+package app
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/setup"
+)
+
+// caseProbes is the real CaseProbes for setup and doctor.
+type caseProbes struct {
+	home string
+	out  setup.OutputRunner
+}
+
+func (p caseProbes) HomeCaseSensitive() (bool, error) {
+	return fspath.CaseSensitive(p.home)
+}
+
+func (p caseProbes) CaseSensitiveVolumes() ([]string, error) {
+	entries, err := os.ReadDir("/Volumes")
+	if err != nil {
+		return nil, err
+	}
+	var vols []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join("/Volumes", e.Name())
+		cs, err := fspath.CaseSensitive(path)
+		if err != nil || !cs {
+			continue
+		}
+		out, err := p.out.Output(context.Background(), "diskutil", "info", "-plist", path)
+		if err != nil {
+			continue
+		}
+		info, err := fspath.ParseDiskutilInfo(out)
+		if err != nil || !strings.EqualFold(info["FilesystemType"], "apfs") {
+			continue
+		}
+		vols = append(vols, path)
+	}
+	return vols, nil
+}
+
+func (p caseProbes) BootAPFSContainer(ctx context.Context) (string, error) {
+	out, err := p.out.Output(ctx, "diskutil", "info", "-plist", "/")
+	if err != nil {
+		return "", err
+	}
+	return fspath.ParseAPFSContainer(out)
+}
+
+func (p caseProbes) VolumeExists(name string) (bool, error) {
+	_, err := os.Lstat(filepath.Join("/Volumes", name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (p caseProbes) AddVolume(ctx context.Context, container, name string) error {
+	_, err := p.out.Output(ctx, "diskutil", "apfs", "addVolume", container, "Case-sensitive APFS", name)
+	return err
+}
+
+func (p caseProbes) VolumeCaseSensitive(name string) (bool, error) {
+	return fspath.CaseSensitive(filepath.Join("/Volumes", name))
+}

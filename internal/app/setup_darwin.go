@@ -58,12 +58,14 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 			failures, stopped := doctor.Blocking(doctor.Run(ctx, setupProbes(ctx, p, e, cfgErr)))
 			return failures, stopped, nil
 		},
-		Volumes:         e,
-		Store:           store,
-		StoreKind:       cfg.SecretsStore,
-		KeychainService: secrets.ServiceFor(p),
-		KeychainPrompt:  cfg.KeychainPrompt,
-		BaseImage:       baseImageTag(ctx, e, p, cfg.Base),
+		Volumes:              e,
+		CaseProbes:           caseProbes{home: p.Home, out: setup.ExecOutput{}},
+		AllowCaseInsensitive: cfg.AllowCaseInsensitiveFS,
+		Store:                store,
+		StoreKind:            cfg.SecretsStore,
+		KeychainService:      secrets.ServiceFor(p),
+		KeychainPrompt:       cfg.KeychainPrompt,
+		BaseImage:            baseImageTag(ctx, e, p, cfg.Base),
 		BuildBase: func(ctx context.Context) (string, error) {
 			return image.EnsureBase(ctx, e, cfg.Base, p.BaseOverrideDir(), p.RuntimeDir, image.BuildOptions{}, false, out)
 		},

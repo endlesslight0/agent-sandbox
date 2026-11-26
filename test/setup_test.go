@@ -21,6 +21,7 @@ type fakeSetupPrompter struct {
 	out      strings.Builder
 	confirms []bool
 	choices  []int
+	inputs   []string
 	secrets  []string
 }
 
@@ -40,6 +41,15 @@ func (f *fakeSetupPrompter) Choose(string, []string) (int, error) {
 	f.choices = f.choices[1:]
 	return v, nil
 }
+func (f *fakeSetupPrompter) Input(string, string) (string, error) {
+	if len(f.inputs) == 0 {
+		return "", fmt.Errorf("unexpected input")
+	}
+	v := f.inputs[0]
+	f.inputs = f.inputs[1:]
+	return v, nil
+}
+
 func (f *fakeSetupPrompter) Secret(string) (string, error) {
 	v := f.secrets[0]
 	f.secrets = f.secrets[1:]

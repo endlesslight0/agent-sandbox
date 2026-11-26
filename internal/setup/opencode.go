@@ -41,7 +41,7 @@ func chooseSource(v2, v1 *openCodeMeta) (*openCodeMeta, string) {
 	return v1, ""
 }
 
-// OpenCodeStep is setup step 5 (spec 13.2): the OpenCode Go key: a version-aware import offer
+// OpenCodeStep is setup step 6 (spec 13.2): the OpenCode Go key: a version-aware import offer
 // (default No), then a hidden paste. It never reads the key before the user
 // says yes and never echoes it.
 func OpenCodeStep(ctx context.Context, o Options) (imported bool, err error) {

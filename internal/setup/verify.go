@@ -138,7 +138,7 @@ func classifyVerifyOutput(agent string, out []byte, err error) (VerifyOutcome, s
 	return VerifyError, "verification failed"
 }
 
-// VerifyStep is setup step 9 (spec 13.2): one tiny request per configured agent, after an
+// VerifyStep is setup step 10 (spec 13.2): one tiny request per configured agent, after an
 // explicit yes. The imported flag makes the prompt mention the imported key
 // and defaults verification to Yes.
 func VerifyStep(ctx context.Context, o Options, imported bool) error {

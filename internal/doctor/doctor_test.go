@@ -10,17 +10,18 @@ import (
 
 func okProbes() Probes {
 	return Probes{
-		Platform:        Platform{GOOS: "darwin", GOARCH: "arm64", Version: "26.7.3"},
-		Container:       Tool{Path: "/opt/homebrew/bin/container", Version: "1.7.1"},
-		ServiceRunning:  true,
-		KernelInstalled: true,
-		GuestBinary:     true,
-		Secrets:         Secrets{Present: true, Mode: 0o600, Keys: []string{"CLAUDE_CODE_OAUTH_TOKEN"}},
-		HostClaude:      "/opt/homebrew/bin/claude",
-		HostOpenCode:    "/opt/homebrew/bin/opencode",
-		BaseImage:       true,
-		Project:         Project{IsProject: true, CaseSensitive: true},
-		Seed:            Seed{ClaudeOnboarding: true, ClaudePermissive: true, OpenCodePermissive: true},
+		Platform:             Platform{GOOS: "darwin", GOARCH: "arm64", Version: "26.7.3"},
+		Container:            Tool{Path: "/opt/homebrew/bin/container", Version: "1.7.1"},
+		ServiceRunning:       true,
+		KernelInstalled:      true,
+		GuestBinary:          true,
+		Secrets:              Secrets{Present: true, Mode: 0o600, Keys: []string{"CLAUDE_CODE_OAUTH_TOKEN"}},
+		HostClaude:           "/opt/homebrew/bin/claude",
+		HostOpenCode:         "/opt/homebrew/bin/opencode",
+		BaseImage:            true,
+		CaseSensitiveVolumes: []string{"/Volumes/Code"},
+		Project:              Project{IsProject: true, CaseSensitive: true},
+		Seed:                 Seed{ClaudeOnboarding: true, ClaudePermissive: true, OpenCodePermissive: true},
 	}
 }
 
@@ -37,8 +38,8 @@ func find(t *testing.T, checks []Check, name string) Check {
 
 func TestRunAllOK(t *testing.T) {
 	checks := Run(context.Background(), okProbes())
-	if len(checks) != 13 {
-		t.Fatalf("checks = %d, want 13", len(checks))
+	if len(checks) != 14 {
+		t.Fatalf("checks = %d, want 14", len(checks))
 	}
 	for _, c := range checks {
 		if c.Status != OK {
@@ -58,21 +59,26 @@ func TestRunProblems(t *testing.T) {
 		fix    string
 		detail string
 	}{
-		"linux":             {func(p *Probes) { p.Platform.GOOS = "linux" }, "macOS", Fail, "macOS", "linux"},
-		"old macOS":         {func(p *Probes) { p.Platform.Version = "15.7" }, "macOS", Fail, "macOS 26", "15.7"},
-		"intel":             {func(p *Probes) { p.Platform.GOARCH = "amd64" }, "macOS", Fail, "Apple silicon", "amd64"},
-		"no container":      {func(p *Probes) { p.Container = Tool{} }, "container", Fail, "brew install container", "not found"},
-		"old container":     {func(p *Probes) { p.Container.Version = "1.6.2" }, "container", Fail, "1.7.0", "1.6.2"},
-		"stopped service":   {func(p *Probes) { p.ServiceRunning = false }, "container service", Fail, "container system start", "not running"},
-		"missing kernel":    {func(p *Probes) { p.KernelInstalled = false }, "kernel", Fail, "container system start", "not installed"},
-		"no guest binary":   {func(p *Probes) { p.GuestBinary = false }, "guest binary", Fail, "make build", "no embedded"},
-		"bad global config": {func(p *Probes) { p.GlobalConfigErr = errors.New("bad key") }, "global config", Fail, "config", "bad key"},
-		"no secrets":        {func(p *Probes) { p.Secrets = Secrets{} }, "secrets.env", Warn, "agent-sandbox setup", "not found"},
-		"bad secrets mode":  {func(p *Probes) { p.Secrets.Present = true; p.Secrets.Mode = 0o644 }, "secrets.env", Warn, "chmod 600", "0644"},
-		"no credentials":    {func(p *Probes) { p.Secrets.Keys = []string{"OTHER"} }, "agent credentials", Warn, "agent-sandbox setup", "none"},
-		"no host claude":    {func(p *Probes) { p.HostClaude = "" }, "host agents", Warn, "claude-code", "claude"},
-		"no base image":     {func(p *Probes) { p.BaseImage = false }, "base image", Warn, "agent-sandbox build", "not built"},
-		"case-insensitive":  {func(p *Probes) { p.Project.CaseSensitive = false }, "project filesystem", Warn, "diskutil apfs addVolume", "case-insensitive"},
+		"linux":               {func(p *Probes) { p.Platform.GOOS = "linux" }, "macOS", Fail, "macOS", "linux"},
+		"old macOS":           {func(p *Probes) { p.Platform.Version = "15.7" }, "macOS", Fail, "macOS 26", "15.7"},
+		"intel":               {func(p *Probes) { p.Platform.GOARCH = "amd64" }, "macOS", Fail, "Apple silicon", "amd64"},
+		"no container":        {func(p *Probes) { p.Container = Tool{} }, "container", Fail, "brew install container", "not found"},
+		"old container":       {func(p *Probes) { p.Container.Version = "1.6.2" }, "container", Fail, "1.7.0", "1.6.2"},
+		"stopped service":     {func(p *Probes) { p.ServiceRunning = false }, "container service", Fail, "container system start", "not running"},
+		"missing kernel":      {func(p *Probes) { p.KernelInstalled = false }, "kernel", Fail, "container system start", "not installed"},
+		"no guest binary":     {func(p *Probes) { p.GuestBinary = false }, "guest binary", Fail, "make build", "no embedded"},
+		"bad global config":   {func(p *Probes) { p.GlobalConfigErr = errors.New("bad key") }, "global config", Fail, "config", "bad key"},
+		"no secrets":          {func(p *Probes) { p.Secrets = Secrets{} }, "secrets.env", Warn, "agent-sandbox setup", "not found"},
+		"bad secrets mode":    {func(p *Probes) { p.Secrets.Present = true; p.Secrets.Mode = 0o644 }, "secrets.env", Warn, "chmod 600", "0644"},
+		"no credentials":      {func(p *Probes) { p.Secrets.Keys = []string{"OTHER"} }, "agent credentials", Warn, "agent-sandbox setup", "none"},
+		"no host claude":      {func(p *Probes) { p.HostClaude = "" }, "host agents", Warn, "claude-code", "claude"},
+		"no base image":       {func(p *Probes) { p.BaseImage = false }, "base image", Warn, "agent-sandbox build", "not built"},
+		"case-insensitive":    {func(p *Probes) { p.Project.CaseSensitive = false }, "project filesystem", Warn, "diskutil apfs addVolume", "case-insensitive"},
+		"no case volumes":     {func(p *Probes) { p.CaseSensitiveVolumes = nil }, "case-sensitive volumes", Warn, "agent-sandbox setup", "none"},
+		"case scan error":     {func(p *Probes) { p.CaseVolumesErr = errors.New("scan failed") }, "case-sensitive volumes", Warn, "agent-sandbox setup", "scan failed"},
+		"no volumes, opt-in":  {func(p *Probes) { p.CaseSensitiveVolumes = nil; p.Project.AllowCaseInsensitive = true }, "case-sensitive volumes", OK, "", "allow_case_insensitive_fs"},
+		"no volumes, home CS": {func(p *Probes) { p.CaseSensitiveVolumes = nil; p.HomeCaseSensitive = true }, "case-sensitive volumes", OK, "", "home volume is case-sensitive"},
+		"home check failed":   {func(p *Probes) { p.CaseSensitiveVolumes = nil; p.HomeCaseErr = errors.New("pathconf failed") }, "case-sensitive volumes", Warn, "agent-sandbox setup", "couldn't check the home volume"},
 		"both stores": {func(p *Probes) {
 			p.Secrets.FileKeys = []string{"A"}
 			p.Secrets.KeychainKeys = []string{"B"}

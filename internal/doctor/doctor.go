@@ -82,20 +82,24 @@ type Seed struct {
 // Probes are the observed inputs. They are injected so the checks are
 // unit-testable without a Mac or a runtime.
 type Probes struct {
-	Platform        Platform
-	Container       Tool
-	ServiceRunning  bool
-	KernelInstalled bool
-	GuestBinary     bool
-	GuestErr        error
-	GlobalConfigErr error
-	Secrets         Secrets
-	HostClaude      string
-	HostOpenCode    string
-	BaseImage       bool
-	BaseImageErr    error
-	Project         Project
-	Seed            Seed
+	Platform             Platform
+	Container            Tool
+	ServiceRunning       bool
+	KernelInstalled      bool
+	GuestBinary          bool
+	GuestErr             error
+	GlobalConfigErr      error
+	Secrets              Secrets
+	HostClaude           string
+	HostOpenCode         string
+	BaseImage            bool
+	BaseImageErr         error
+	CaseSensitiveVolumes []string
+	CaseVolumesErr       error
+	HomeCaseSensitive    bool
+	HomeCaseErr          error
+	Project              Project
+	Seed                 Seed
 }
 
 // Run evaluates every check in display order.
@@ -225,6 +229,21 @@ func Run(_ context.Context, p Probes) []Check {
 		add("base image", OK, "built", "")
 	}
 
+	switch {
+	case p.CaseVolumesErr != nil:
+		add("case-sensitive volumes", Warn, p.CaseVolumesErr.Error(), "run `agent-sandbox setup`")
+	case len(p.CaseSensitiveVolumes) > 0:
+		add("case-sensitive volumes", OK, strings.Join(p.CaseSensitiveVolumes, ", "), "")
+	case p.HomeCaseSensitive:
+		add("case-sensitive volumes", OK, "none under /Volumes; the home volume is case-sensitive", "")
+	case p.Project.AllowCaseInsensitive:
+		add("case-sensitive volumes", OK, "none under /Volumes; allow_case_insensitive_fs is set", "")
+	case p.HomeCaseErr != nil:
+		add("case-sensitive volumes", Warn, "none under /Volumes; couldn't check the home volume: "+p.HomeCaseErr.Error(),
+			"run `agent-sandbox setup`")
+	default:
+		add("case-sensitive volumes", Warn, "none under /Volumes", "run `agent-sandbox setup` to create or choose one")
+	}
 	switch {
 	case p.Project.CaseErr != nil:
 		add("project filesystem", Warn, p.Project.CaseErr.Error(), "check the project's filesystem")

@@ -27,7 +27,7 @@ func keyUndo(o Options, name string) string {
 	return "remove that line, or re-run setup and choose remove"
 }
 
-// StoreStep is setup step 3 (spec 13.2): choose the macOS Keychain or
+// StoreStep is setup step 4 (spec 13.2): choose the macOS Keychain or
 // secrets.env, write secrets_store, and migrate existing keys. It returns
 // the store the following steps must use.
 func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {

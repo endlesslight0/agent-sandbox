@@ -1,0 +1,373 @@
+package setup
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+type fakeCaseProbes struct {
+	home         bool
+	homeErr      error
+	volumes      []string
+	volumesErr   error
+	container    string
+	containerErr error
+	exists       map[string]bool
+	existsAfter  map[string]bool
+	added        [][2]string
+	addErr       error
+	cs           map[string]bool
+	csErr        error
+}
+
+func (f *fakeCaseProbes) HomeCaseSensitive() (bool, error) { return f.home, f.homeErr }
+func (f *fakeCaseProbes) CaseSensitiveVolumes() ([]string, error) {
+	return f.volumes, f.volumesErr
+}
+func (f *fakeCaseProbes) BootAPFSContainer(context.Context) (string, error) {
+	return f.container, f.containerErr
+}
+func (f *fakeCaseProbes) VolumeExists(name string) (bool, error) {
+	if len(f.added) > 0 && f.existsAfter != nil {
+		return f.existsAfter[name], nil
+	}
+	return f.exists[name], nil
+}
+func (f *fakeCaseProbes) AddVolume(_ context.Context, container, name string) error {
+	f.added = append(f.added, [2]string{container, name})
+	return f.addErr
+}
+func (f *fakeCaseProbes) VolumeCaseSensitive(name string) (bool, error) {
+	return f.cs[name], f.csErr
+}
+
+func TestCaseSensitivityHomeAlreadyCaseSensitive(t *testing.T) {
+	pr := &fakePrompter{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, CaseProbes: &fakeCaseProbes{home: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pr.out.String(), "✓") || len(pr.prompts) != 0 {
+		t.Errorf("out = %q prompts = %q", pr.out.String(), pr.prompts)
+	}
+}
+
+func TestCaseSensitivityOptInAlreadySet(t *testing.T) {
+	pr := &fakePrompter{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, AllowCaseInsensitive: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pr.out.String(), "allow_case_insensitive_fs is set") || len(pr.prompts) != 0 {
+		t.Errorf("out = %q prompts = %q", pr.out.String(), pr.prompts)
+	}
+}
+
+func TestCaseSensitivityNoCSVolume(t *testing.T) {
+	pr := &fakePrompter{choices: []int{2}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s,
+		CaseProbes: &fakeCaseProbes{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := pr.out.String()
+	t.Log(out)
+	if len(pr.chooseOptions) > 0 {
+		t.Logf("choice options: %q", pr.chooseOptions[0])
+	}
+	for _, want := range []string{"ENVRC", "reported after", "shares free space", "refused", "doctor"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if len(pr.chooseOptions) != 1 || len(pr.chooseOptions[0]) != 3 ||
+		!strings.Contains(pr.chooseOptions[0][0], "Create") ||
+		!strings.Contains(pr.chooseOptions[0][1], "Allow") ||
+		!strings.Contains(pr.chooseOptions[0][2], "Skip") {
+		t.Errorf("options = %q", pr.chooseOptions)
+	}
+	if !strings.Contains(s.Render(), "Case sensitivity: skipped") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityExistingVolume(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s,
+		CaseProbes: &fakeCaseProbes{volumes: []string{"/Volumes/CS"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.chooseOptions) != 1 || len(pr.chooseOptions[0]) != 3 || !strings.Contains(pr.chooseOptions[0][0], "existing") {
+		t.Errorf("options = %q", pr.chooseOptions)
+	}
+	if !strings.Contains(pr.out.String(), "/Volumes/CS") {
+		t.Errorf("output = %s", pr.out.String())
+	}
+	if !strings.Contains(s.Render(), "using /Volumes/CS") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityCreateVolume(t *testing.T) {
+	p := testPaths(t)
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{true}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{container: "disk6", cs: map[string]bool{"Code": true}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: p, Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pr.out.String(), `diskutil apfs addVolume disk6 "Case-sensitive APFS" Code`) {
+		t.Errorf("output lacks the exact command:\n%s", pr.out.String())
+	}
+	if len(cp.added) != 1 || cp.added[0] != [2]string{"disk6", "Code"} {
+		t.Errorf("added = %q", cp.added)
+	}
+	if !strings.Contains(s.Render(), "delete it with `diskutil apfs deleteVolume /Volumes/Code`") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityCreateDeclinedRunsNothing(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{false}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{container: "disk6"}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: &Summary{}, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.added) != 0 {
+		t.Errorf("declined create ran: %q", cp.added)
+	}
+	if !strings.Contains(pr.out.String(), "Nothing changed") {
+		t.Errorf("output = %s", pr.out.String())
+	}
+}
+
+func TestCaseSensitivityNameCollisionThenEmptyReturnsToMenu(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0, 2}, inputs: []string{"Code", ""}}
+	cp := &fakeCaseProbes{container: "disk6", exists: map[string]bool{"Code": true}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.added) != 0 {
+		t.Errorf("collision ran: %q", cp.added)
+	}
+	if !strings.Contains(pr.out.String(), "already exists") || !strings.Contains(s.Render(), "skipped") {
+		t.Errorf("out = %s summary = %s", pr.out.String(), s.Render())
+	}
+}
+
+func TestCaseSensitivityBadNamesRetry(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{true}, inputs: []string{".bad", "a:b", "a/b", "Good"}}
+	cp := &fakeCaseProbes{container: "disk6", cs: map[string]bool{"Good": true}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.added) != 1 || cp.added[0][1] != "Good" {
+		t.Errorf("added = %q", cp.added)
+	}
+	out := pr.out.String()
+	for _, want := range []string{"cannot start", "cannot contain"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("out lacks %q: %s", want, out)
+		}
+	}
+	if !strings.Contains(s.Render(), "/Volumes/Good") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityAddFailureRecheckSucceeds(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{true, true}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{
+		container: "disk6", addErr: errors.New("add failed"),
+		existsAfter: map[string]bool{"Code": true}, cs: map[string]bool{"Code": true},
+	}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := pr.out.String()
+	if !strings.Contains(out, `diskutil apfs addVolume disk6 "Case-sensitive APFS" Code`) ||
+		!strings.Contains(out, "Run it yourself") {
+		t.Errorf("output lacks manual hint:\n%s", out)
+	}
+	if len(cp.added) != 1 || cp.added[0][1] != "Code" {
+		t.Errorf("added = %q", cp.added)
+	}
+	if !strings.Contains(s.Render(), "/Volumes/Code") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityRecheckDeclinedReturnsToMenu(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0, 2}, confirms: []bool{true, false}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{container: "disk6", addErr: errors.New("add failed")}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.confirmQuestions) != 2 ||
+		!strings.Contains(pr.confirmQuestions[0], "Create it now?") || pr.confirmDefaults[0] != false ||
+		!strings.Contains(pr.confirmQuestions[1], "Re-check now?") || pr.confirmDefaults[1] != true {
+		t.Errorf("confirms = %q defaults = %v", pr.confirmQuestions, pr.confirmDefaults)
+	}
+	if len(cp.added) != 1 || cp.added[0][1] != "Code" {
+		t.Errorf("added = %q", cp.added)
+	}
+	if !strings.Contains(pr.out.String(), "creating the volume failed") ||
+		!strings.Contains(pr.out.String(), "Run it yourself") {
+		t.Errorf("output = %s", pr.out.String())
+	}
+	if len(pr.chooseOptions) != 2 || !strings.Contains(s.Render(), "Case sensitivity: skipped") {
+		t.Errorf("menus = %q summary = %s", pr.chooseOptions, s.Render())
+	}
+}
+
+func TestCaseSensitivityAddFailureTranscript(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0, 2}, confirms: []bool{true, true}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{container: "disk6", addErr: errors.New("add failed")}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Log(pr.out.String())
+	t.Logf("menu options: %q", pr.chooseOptions)
+	if len(pr.chooseOptions) != 2 {
+		t.Errorf("menus = %q", pr.chooseOptions)
+	}
+	if !strings.Contains(s.Render(), "Case sensitivity: skipped") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityCreatedNotCaseSensitiveReturnsToMenu(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0, 2}, confirms: []bool{true}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{container: "disk6", cs: map[string]bool{"Code": false}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pr.out.String(), "not case-sensitive") {
+		t.Errorf("output = %s", pr.out.String())
+	}
+	if !strings.Contains(s.Render(), "skipped") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityBootContainerMissingHidesCreate(t *testing.T) {
+	pr := &fakePrompter{choices: []int{1}}
+	cp := &fakeCaseProbes{containerErr: errors.New("no container")}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: &Summary{}, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.chooseOptions) != 1 || len(pr.chooseOptions[0]) != 2 ||
+		!strings.Contains(pr.chooseOptions[0][0], "Allow") || !strings.Contains(pr.chooseOptions[0][1], "Skip") {
+		t.Errorf("options = %q", pr.chooseOptions)
+	}
+	if !strings.Contains(pr.out.String(), "couldn't find the boot APFS container") {
+		t.Errorf("output = %s", pr.out.String())
+	}
+}
+
+func TestCaseSensitivityQuotesNameAndUndo(t *testing.T) {
+	name := "Asb Spike'CS"
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{true}, inputs: []string{name}}
+	cp := &fakeCaseProbes{container: "disk6", cs: map[string]bool{name: true}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.added) != 1 || cp.added[0][1] != name {
+		t.Errorf("argv = %q", cp.added)
+	}
+	wantAdd := `diskutil apfs addVolume disk6 "Case-sensitive APFS" 'Asb Spike'\''CS'`
+	wantUndo := "diskutil apfs deleteVolume '/Volumes/Asb Spike'\\''CS'"
+	if !strings.Contains(pr.out.String(), wantAdd) {
+		t.Errorf("add command missing from %s", pr.out.String())
+	}
+	if !strings.Contains(s.Render(), wantUndo) {
+		t.Errorf("undo missing from %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityAllowOptIn(t *testing.T) {
+	p := testPaths(t)
+	pr := &fakePrompter{choices: []int{1}, confirms: []bool{true}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: p, Prompter: pr, Summary: s, CaseProbes: &fakeCaseProbes{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(p.GlobalConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "allow_case_insensitive_fs = true") {
+		t.Errorf("config = %s", b)
+	}
+	if !strings.Contains(s.Render(), "allow_case_insensitive_fs = true") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivitySkip(t *testing.T) {
+	pr := &fakePrompter{choices: []int{2}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: &fakeCaseProbes{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := pr.out.String()
+	if !strings.Contains(out, "refused") || !strings.Contains(out, "doctor") {
+		t.Errorf("output = %s", out)
+	}
+	if !strings.Contains(s.Render(), "Case sensitivity: skipped") {
+		t.Errorf("summary = %s", s.Render())
+	}
+}
+
+func TestCaseSensitivityProbeErrorStillOffersSkip(t *testing.T) {
+	pr := &fakePrompter{choices: []int{2}}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, CaseProbes: &fakeCaseProbes{homeErr: errors.New("pathconf failed")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pr.out.String(), "couldn't check") {
+		t.Errorf("output = %s", pr.out.String())
+	}
+}

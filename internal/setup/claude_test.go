@@ -13,16 +13,22 @@ import (
 )
 
 type fakePrompter struct {
-	out      strings.Builder
-	confirms []bool
-	choices  []int
-	secrets  []string
-	prompts  []string
+	out              strings.Builder
+	confirms         []bool
+	confirmQuestions []string
+	confirmDefaults  []bool
+	choices          []int
+	chooseOptions    [][]string
+	inputs           []string
+	secrets          []string
+	prompts          []string
 }
 
 func (f *fakePrompter) Printf(format string, args ...any) { fmt.Fprintf(&f.out, format+"\n", args...) }
-func (f *fakePrompter) Confirm(q string, _ bool) (bool, error) {
+func (f *fakePrompter) Confirm(q string, def bool) (bool, error) {
 	f.prompts = append(f.prompts, q)
+	f.confirmQuestions = append(f.confirmQuestions, q)
+	f.confirmDefaults = append(f.confirmDefaults, def)
 	if len(f.confirms) == 0 {
 		return false, fmt.Errorf("unexpected confirm %q", q)
 	}
@@ -30,8 +36,9 @@ func (f *fakePrompter) Confirm(q string, _ bool) (bool, error) {
 	f.confirms = f.confirms[1:]
 	return v, nil
 }
-func (f *fakePrompter) Choose(q string, _ []string) (int, error) {
+func (f *fakePrompter) Choose(q string, options []string) (int, error) {
 	f.prompts = append(f.prompts, q)
+	f.chooseOptions = append(f.chooseOptions, append([]string{}, options...))
 	if len(f.choices) == 0 {
 		return 0, fmt.Errorf("unexpected choose %q", q)
 	}
@@ -39,6 +46,16 @@ func (f *fakePrompter) Choose(q string, _ []string) (int, error) {
 	f.choices = f.choices[1:]
 	return v, nil
 }
+func (f *fakePrompter) Input(q, _ string) (string, error) {
+	f.prompts = append(f.prompts, q)
+	if len(f.inputs) == 0 {
+		return "", fmt.Errorf("unexpected input %q", q)
+	}
+	v := f.inputs[0]
+	f.inputs = f.inputs[1:]
+	return v, nil
+}
+
 func (f *fakePrompter) Secret(q string) (string, error) {
 	f.prompts = append(f.prompts, q)
 	if len(f.secrets) == 0 {

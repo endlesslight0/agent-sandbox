@@ -19,15 +19,19 @@ agent-sandbox setup
 cd ~/src/myproject && agent-sandbox
 ```
 
-`setup` guides the first run: it checks and (if you agree) starts Apple `container`, captures a Claude subscription
-token without displaying it, imports an OpenCode Go key if you say yes (or takes a hidden paste), writes a default
-agent and `network = "allowlist"`, builds the base image, and verifies the keys with one tiny request each. It never
-prints a secret and never edits your shell rc files. Re-run it any time; it shows the current state and asks
-keep/replace.
+`setup` guides the first run: it checks and (if you agree) starts Apple `container`, explains the case-insensitive
+APFS trade-off and offers to create a case-sensitive volume, use an existing one, allow the disk, or skip, captures a
+Claude subscription token without displaying it, imports an OpenCode Go key if you say yes (or takes a hidden paste),
+writes a default agent and `network = "allowlist"`, builds the base image, and verifies the keys with one tiny request
+each. It never prints a secret and never edits your shell rc files. A new case-sensitive APFS volume shares free space
+with the main disk and appears as a separate volume to Spotlight and Time Machine (Time Machine includes it by
+default). A bad volume name or failed command returns to the volume menu and prints the exact command for you to run
+in Terminal; setup re-checks when you say so and never runs sudo. Re-run setup any time; it shows the current state and
+asks keep/replace.
 
-`agent-sandbox doctor` is the read-only companion: it checks the runtime, global config, `secrets.env`, base image,
-home seed and the current project, and prints a one-line fix for each problem. It makes no network calls and writes
-nothing; warnings exit 0, failures exit 1.
+`agent-sandbox doctor` is the read-only companion: it checks the runtime, global config, `secrets.env`,
+case-sensitive APFS volumes under `/Volumes`, base image, home seed and the current project, and prints a one-line fix
+for each problem. It makes no network calls and writes nothing; warnings exit 0, failures exit 1.
 
 ## Requirements
 
@@ -148,7 +152,10 @@ Differences on macOS:
   setting it is an error) to accept detection instead of prevention: protected files are hashed before each session,
   changes are reported afterwards, and the post-session scan matches the deny-list case-insensitively. After reviewing
   a change, delete the findings file to accept the current state as the new baseline; `--strict` blocks until you do.
-  This is a documented residual risk, not equivalent protection.
+  This is a documented residual risk, not equivalent protection. `agent-sandbox setup` offers these choices (create a
+  case-sensitive volume, use an existing one, allow the disk, or skip) and creates the volume only after showing the
+  exact `diskutil apfs addVolume` command and asking. The new volume is a separate volume for Spotlight and Time
+  Machine; Time Machine includes it by default.
 - **Builder flake.** Apple `container`'s BuildKit builder can occasionally wedge (`container build` hangs, its logs
   repeat `reset healthcheck failure`). Interrupt it, run `container builder delete` and retry; a failed or
   interrupted build names this fix. agent-sandbox does not delete the builder itself, since that drops its cache.
@@ -229,8 +236,8 @@ enforces an older policy.
 | `agent-sandbox worktree list` | worktree-mode worktrees: branch, commits ahead, dirty, running |
 | `agent-sandbox worktree rm NAME [--force] [--delete-branch]` | remove a worktree (the branch stays by default) |
 | `agent-sandbox prune KIND... [--orphaned \| --all-projects] [--base] [--force] [--dry-run] [-y]` | remove this project's `containers`, `volumes`, `images`, `state` or `all`; see [Cleaning up](#cleaning-up) |
-| `agent-sandbox doctor` | macOS: read-only checks of the runtime, config, secrets, base image, home seed and current project; prints a fix for each problem (warnings exit 0, failures exit 1, Linux exits 2) |
-| `agent-sandbox setup` | macOS: guided first-time setup (runtime, Claude/OpenCode keys, home seed, default agent, network, base image, key verification); safe to re-run |
+| `agent-sandbox doctor` | macOS: read-only checks of the runtime, config, secrets, case-sensitive volumes, base image, home seed and current project; prints a fix for each problem (warnings exit 0, failures exit 1, Linux exits 2) |
+| `agent-sandbox setup` | macOS: guided first-time setup (runtime, case sensitivity, Claude/OpenCode keys, home seed, default agent, network, base image, key verification); safe to re-run |
 
 Inside the sandbox the project is at the same path as on the host, the working directory follows yours, and `$HOME`
 is the project's own home volume.

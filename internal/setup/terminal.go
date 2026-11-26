@@ -48,6 +48,19 @@ func (t *Terminal) Confirm(question string, def bool) (bool, error) {
 	}
 }
 
+func (t *Terminal) Input(question, def string) (string, error) {
+	fmt.Fprint(t.Out, question)
+	if def != "" {
+		fmt.Fprintf(t.Out, " [%s]", def)
+	}
+	fmt.Fprint(t.Out, ": ")
+	line, err := t.in.ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
 func (t *Terminal) Choose(question string, options []string) (int, error) {
 	for {
 		fmt.Fprintln(t.Out, question)

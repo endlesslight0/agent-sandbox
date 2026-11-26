@@ -29,10 +29,13 @@ type Options struct {
 	// kernel is often installed by that first start.
 	RecheckRuntime func(context.Context) ([]doctor.Check, bool, error)
 
-	Volumes   VolumeLister
-	Verifier  AgentVerifier
-	BaseImage string // current base image tag, "" if not built
-	BuildBase func(context.Context) (string, error)
+	Volumes  VolumeLister
+	Verifier AgentVerifier
+
+	CaseProbes           CaseProbes
+	AllowCaseInsensitive bool
+	BaseImage            string // current base image tag, "" if not built
+	BuildBase            func(context.Context) (string, error)
 
 	// Store is the credential backend selected by StoreStep. StoreKind is
 	// "file" or "keychain"; Keychain builds the Keychain store (tests
@@ -58,9 +61,9 @@ func withDefaultStore(o Options) Options {
 	return o
 }
 
-// Run is the interactive first-time flow: runtime, agent keys and home seed,
-// default agent and network, base image, existing-volume warning, key
-// verification and the summary.
+// Run is the interactive first-time flow: runtime, case sensitivity, agent
+// keys and home seed, default agent and network, base image,
+// existing-volume warning, key verification and the summary.
 func Run(ctx context.Context, o Options) error {
 	if o.Prompter == nil {
 		return fmt.Errorf("setup needs a terminal")
@@ -85,6 +88,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	o.Prompter.Printf("agent-sandbox setup")
 	if err := RuntimeStep(ctx, o); err != nil {
+		return err
+	}
+	if err := CaseSensitivityStep(ctx, o); err != nil {
 		return err
 	}
 	permissive, err := o.Prompter.Confirm("Run agents in permissive mode inside the sandbox?", true)

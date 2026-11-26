@@ -1000,6 +1000,8 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
 - host `claude` / `opencode` on PATH (informational);
 - the base image is built;
 - the current directory is a git project, and whether it is on a case-sensitive volume;
+- case-sensitive APFS volumes mounted under `/Volumes`; none is OK when the home volume is case-sensitive or
+  `allow_case_insensitive_fs` is set, and a warning otherwise (a volume-scan error is also a warning);
 - the home seed has the Claude onboarding keys and, unless permission defaults were declined, the agents' permissive
   defaults.
 
@@ -1014,25 +1016,45 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    setup offers to start it (warning that the first start may download a ~200 MB kernel), runs
    `container system start` with inherited stdio, and re-probes. A missing kernel is not blocking while the service
    is stopped: the first start offers to install it, and setup re-runs the checks afterwards.
-2. **Permissive mode.** `Run agents in permissive mode inside the sandbox?` (default yes) selects which keys the home
+2. **Case sensitivity.** Detect the home volume and case-sensitive APFS volumes under `/Volumes`. If the home is
+   case-sensitive or `allow_case_insensitive_fs` is set, print one ✓. Otherwise explain that `.ENVRC`/`.envrc` are
+   the same file, the opt-in reports such changes after the session rather than blocking them, and a case-sensitive
+   APFS volume shares free space and keeps protection. Find the boot APFS container first; if that fails, print why
+   and omit the create choice for this pass. The menu loops until a choice completes or skip:
+   - create (only when no case-sensitive volume exists): ask for a name defaulting to `Code`; reject empty-after-retry,
+     names containing `/`, `:` or a newline, names starting with `.`, and existing `/Volumes/<name>` with a printed
+     reason and ask again. Then show the shell-quoted exact `diskutil apfs addVolume ...` command, confirm (default
+     No), run it, and verify the mount is case-sensitive. A failed command prints the error, the exact command and a
+     manual-run hint; "Re-check now?" (default Yes) continues on a mounted case-sensitive volume, otherwise the menu
+     returns. A volume that exists but is not case-sensitive is reported and never deleted. Accepting a creation tells
+     the user to move or clone projects there;
+   - use an existing case-sensitive volume (list it; change nothing);
+   - allow the disk (write and show the opt-in diff);
+   - skip with a warning that runs are refused until one of the above is done.
+
+   Shell quoting: names made only of `[A-Za-z0-9._-]` stay bare; otherwise single-quote them, with `'` written as
+   `'\''`. The undo is `diskutil apfs deleteVolume /Volumes/<quoted name>` once the volume is empty (it erases it).
+   The add argv passes the raw name as one argument. A new volume is a separate volume for Spotlight and Time
+   Machine (Time Machine includes it by default); the user moves projects.
+3. **Permissive mode.** `Run agents in permissive mode inside the sandbox?` (default yes) selects which keys the home
    seed gets. It never adds flags or aliases; the seed does the work.
-3. **Secrets backend.** `Store agent keys in the macOS Keychain (recommended) or in ~/.config/agent-sandbox/secrets.env?`
+4. **Secrets backend.** `Store agent keys in the macOS Keychain (recommended) or in ~/.config/agent-sandbox/secrets.env?`
    writes `secrets_store` with the editor in 13.5; `keychain_prompt = true` (global only) makes each Keychain read ask
    for Allow. Choosing the Keychain migrates every key already in `secrets.env`
    (Set and sha256 read-back, then remove the line; delete the file when no keys remain); choosing the file migrates
    Keychain items back. The following steps use the selected Store.
-4. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
+5. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
    stdout/stderr, extracts the token and writes it without displaying it; a hidden paste is the fallback when the host
    tool is missing or returns no token. A prefix check (`sk-ant-oat01-`) only warns.
-5. **OpenCode Go.** The version-aware import in 13.3, or a hidden paste. Unknown formats never guess.
-6. **Default agent and network.** Choose `claude`, `opencode` or `none` (bash), then offer `network = "allowlist"`.
+6. **OpenCode Go.** The version-aware import in 13.3, or a hidden paste. Unknown formats never guess.
+7. **Default agent and network.** Choose `claude`, `opencode` or `none` (bash), then offer `network = "allowlist"`.
    The config editor in 13.5 writes a plain `command`; no permission flags.
-7. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
+8. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
    minutes), and the returned tag is used for verification.
-8. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
+9. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
    the home seed reaches only new home volumes and prints `cd <project> && agent-sandbox prune volumes` for each.
    It never prunes.
-9. **Verify keys.** 13.4, then the summary: every path, backend and key name written, how to undo it, a note that
+10. **Verify keys.** 13.4, then the summary: every path, backend and key name written, how to undo it, a note that
    Claude project trust is not seeded (the first interactive `claude` asks once), and `cd <project> && agent-sandbox`.
 
 Re-runs are idempotent: an existing key shows `set` (name only) and asks keep / replace / remove; existing config
@@ -1152,9 +1174,10 @@ secrets.
 
 ### 13.7 Testing and spike results
 
-Unit tests inject a fake Prompter, command runner, output runner and engine/verifier, and cover every verification
-outcome, the config goldens (create, append, replace, ambiguous), the volume warning, store selection, the
-Keychain stdin/read-back/parse rules and the summary. Darwin integration tests run `setup` with fake tokens against
+Unit tests inject a fake Prompter, case probes, command runner, output runner and engine/verifier, and cover every
+verification outcome, the config goldens (create, append, replace, ambiguous), the volume warning, store selection,
+the Keychain stdin/read-back/parse rules, the case-sensitivity choices (create/use/opt-in/skip, name checks and the
+exact command), the diskutil plist parser and the summary. Darwin integration tests run `setup` with fake tokens against
 an isolated `AGENT_SANDBOX_CONFIG_DIR`, then start a sandbox and assert the seeded Claude/OpenCode files. A darwin
 Keychain test uses a random `agent-sandbox-test-*` service, and an Apple integration test uses a dummy
 `ASB_TEST_KEY` in the real service, removes it, and asserts the session sees it and the container files do not

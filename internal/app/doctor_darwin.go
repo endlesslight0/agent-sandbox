@@ -23,6 +23,7 @@ import (
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/selfbin"
+	"k8c.io/agent-sandbox/internal/setup"
 )
 
 // Doctor runs the read-only first-time setup checks and prints the table.
@@ -56,6 +57,8 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 		AllowCaseInsensitive: cfg.AllowCaseInsensitiveFS,
 	}
 	pr.Seed = inspectSeed(p.HomeSeedDir())
+	pr.CaseSensitiveVolumes, pr.CaseVolumesErr = caseProbes{home: p.Home, out: setup.ExecOutput{}}.CaseSensitiveVolumes()
+	pr.HomeCaseSensitive, pr.HomeCaseErr = fspath.CaseSensitive(p.Home)
 
 	if cs, err := fspath.CaseSensitive(proj.Root); err == nil {
 		pr.Project.CaseSensitive = cs

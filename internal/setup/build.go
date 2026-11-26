@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-// BuildStep is setup step 7 (spec 13.2): offer to build the base image. An
+// BuildStep is setup step 8 (spec 13.2): offer to build the base image. An
 // existing image is reported and left alone. It returns the image tag to use
 // for verification, or "" when the image is not built.
 func BuildStep(ctx context.Context, o Options) (string, error) {

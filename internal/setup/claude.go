@@ -11,7 +11,7 @@ import (
 
 const claudeKey = "CLAUDE_CODE_OAUTH_TOKEN"
 
-// ClaudeStep is setup step 4 (spec 13.2): the Claude subscription token
+// ClaudeStep is setup step 5 (spec 13.2): the Claude subscription token
 // and the home seed. With an
 // existing key it asks keep/replace/remove first. It never echoes a token.
 func ClaudeStep(ctx context.Context, o Options) error {
