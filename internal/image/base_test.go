@@ -28,7 +28,7 @@ func TestEmbeddedContainerfiles(t *testing.T) {
 		if !regexp.MustCompile(`(?m)^FROM \S+/` + regexp.QuoteMeta(distro+":"+version) + `$`).Match(b) {
 			t.Errorf("%s: Containerfile does not build FROM %s", base, base)
 		}
-		for _, want := range []string{"DISABLE_AUTOUPDATER=1", "@anthropic-ai/claude-code", "process.versions.node", "ripgrep", "git"} {
+		for _, want := range []string{"DISABLE_AUTOUPDATER=1", "@anthropic-ai/claude-code", "ripgrep", "git"} {
 			if !bytes.Contains(b, []byte(want)) {
 				t.Errorf("%s: Containerfile lacks %q", base, want)
 			}

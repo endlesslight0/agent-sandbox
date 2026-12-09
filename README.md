@@ -25,11 +25,11 @@ go install k8c.io/agent-sandbox/cmd/agent-sandbox@main
 ## Development
 
 ```sh
-just build          # will build a binary to dist/agent-sandbox
-just install        # will build a binary to $GOBIN/agent-sandbox
-just test           # unit tests
-just integration    # real rootless podman; each escape attempt must fail
-just lint
+make build          # will build a binary to dist/agent-sandbox
+make install        # will build a binary to $GOBIN/agent-sandbox
+make test           # unit tests
+make integration    # real rootless podman; each escape attempt must fail
+make lint
 ```
 
 The integration tests use `AGENT_SANDBOX_CONFIG_DIR` and `AGENT_SANDBOX_DATA_DIR` to keep their state out of yours;

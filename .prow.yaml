@@ -13,3 +13,46 @@
 # limitations under the License.
 
 presubmits:
+  - name: pull-agent-sandbox-govulncheck
+    always_run: true
+    decorate: true
+    clone_uri: "https://github.com/kubermatic-labs/agent-sandbox.git"
+    path_alias: k8c.io/agent-sandbox
+    labels:
+      preset-goproxy: "true"
+    spec:
+      containers:
+        - image: docker.io/golang:1.27
+          imagePullPolicy: Always
+          command:
+            - make
+          args:
+            - govulncheck
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: 2
+            limits:
+              memory: 2Gi
+
+  - name: pull-agent-sandbox-test
+    always_run: true
+    decorate: true
+    clone_uri: "https://github.com/kubermatic-labs/agent-sandbox.git"
+    path_alias: k8c.io/agent-sandbox
+    labels:
+      preset-goproxy: "true"
+    spec:
+      containers:
+        - image: docker.io/golang:1.27
+          imagePullPolicy: Always
+          command:
+            - make
+          args:
+            - test
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: 2
+            limits:
+              memory: 2Gi
