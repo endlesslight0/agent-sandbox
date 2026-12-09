@@ -1,7 +1,11 @@
 # See the OWNERS docs: https://git.k8s.io/community/contributors/guide/owners.md
 
 approvers:
-  - development
+  - adoi
+  - buraksekili
+  - kron4eg
 
 reviewers:
-  - development
+  - adoi
+  - buraksekili
+  - kron4eg
