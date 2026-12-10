@@ -35,6 +35,22 @@ func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
 	return nil
 }
 
+// CheckDetached verifies that no target is still a mount point. A read-write
+// file's shared parent directory must be gone before the ready file exists:
+// mounted, it would expose the file's siblings to sessions.
+func CheckDetached(mountinfo []byte, targets []string) error {
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		if mp := unescapeMountinfo(f[4]); slices.Contains(targets, mp) {
+			return fmt.Errorf("%s is still mounted; refusing to run with it reachable", mp)
+		}
+	}
+	return nil
+}
+
 // unescapeMountinfo decodes the octal escapes the kernel uses for space,
 // tab, newline and backslash in mount points.
 func unescapeMountinfo(s string) string {
@@ -52,19 +68,19 @@ func unescapeMountinfo(s string) string {
 
 func isOctal(b byte) bool { return b >= '0' && b <= '7' }
 
-// SplitRoBindFrom splits a --ro-bind-from value "src:dst" and requires both
-// sides to be absolute. Nothing expands "~", so a typo cannot silently bind
-// a relative path.
-func SplitRoBindFrom(s string) (src, dst string, err error) {
+// SplitBindFrom splits a --ro-bind-from or --bind-from (flag) value
+// "src:dst" and requires both sides to be absolute. Nothing expands "~", so
+// a typo cannot silently bind a relative path.
+func SplitBindFrom(flag, s string) (src, dst string, err error) {
 	src, dst, ok := strings.Cut(s, ":")
 	if !ok {
-		return "", "", fmt.Errorf("--ro-bind-from %q: want SRC:DST", s)
+		return "", "", fmt.Errorf("--%s %q: want SRC:DST", flag, s)
 	}
 	if !filepath.IsAbs(src) || !filepath.IsAbs(dst) {
-		return "", "", fmt.Errorf("--ro-bind-from %q: both paths must be absolute", s)
+		return "", "", fmt.Errorf("--%s %q: both paths must be absolute", flag, s)
 	}
 	if src == "" || dst == "" {
-		return "", "", fmt.Errorf("--ro-bind-from %q: empty path", s)
+		return "", "", fmt.Errorf("--%s %q: empty path", flag, s)
 	}
 	return src, dst, nil
 }

@@ -1,6 +1,9 @@
 package initd
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 const goodSessionStatus = `Name:	bash
 Uid:	502	502	502	502
@@ -11,7 +14,8 @@ CapEff:	0000000000000000
 CapBnd:	00000000000007ff
 CapAmb:	0000000000000000
 NoNewPrivs:	1
-Seccomp:	0
+Seccomp:	2
+Seccomp_filters:	1
 `
 
 func TestCheckSessionStatus(t *testing.T) {
@@ -28,6 +32,9 @@ func TestCheckSessionStatus(t *testing.T) {
 		"nnp missing":     "Uid:\t502\t502\t502\t502\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\n",
 		"uid missing":     "CapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\nNoNewPrivs:\t1\n",
 		"uid line broken": "Uid:\nCapPrm:\t0\nCapEff:\t0\nCapAmb:\t0\nNoNewPrivs:\t1\n",
+		"seccomp off":     strings.Replace(goodSessionStatus, "Seccomp:\t2", "Seccomp:\t0", 1),
+		"seccomp strict":  strings.Replace(goodSessionStatus, "Seccomp:\t2", "Seccomp:\t1", 1),
+		"seccomp missing": strings.Replace(goodSessionStatus, "Seccomp:\t2\n", "", 1),
 	}
 	for name, status := range cases {
 		if err := CheckSessionStatus([]byte(status)); err == nil {

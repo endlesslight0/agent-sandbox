@@ -35,6 +35,9 @@ type Input struct {
 	// Stat reports whether a path is a directory. Required: Lower stays
 	// pure and never touches the filesystem itself.
 	Stat func(path string) (isDir bool, err error)
+	// Resolve, if set, resolves symlinks in a read-write file mount's
+	// source: its real parent directory is what gets shared.
+	Resolve func(path string) (string, error)
 }
 
 // Staged is one host file copied into a directory that is then mounted
@@ -54,10 +57,14 @@ type RunArgs struct {
 
 // GuestBinds are applied by _init after nftables and before the privilege
 // drop: Ro entries are remounted read-only, RoFrom entries are bound from a
-// staged read-only directory over their destination (spec 3.2).
+// staged read-only directory over their destination (spec 3.2), RwFrom
+// entries are bound read-write from a shared parent directory, and Detach
+// are those parent directories' mounts, removed once the files are bound.
 type GuestBinds struct {
 	Ro     []string
 	RoFrom []string // "src:dst"
+	RwFrom []string // "src:dst"
+	Detach []string
 }
 
 // Lower turns the mount plan into Apple container's `run` argv and the
@@ -65,8 +72,9 @@ type GuestBinds struct {
 // as a plan for the caller to materialize.
 //
 // Apple's CLI cannot mount single files (only directories), so file-level
-// read-only overlays happen inside the guest. A read-only file outside the
-// project is staged into a directory mounted at /run/asb-files/<n>.
+// overlays happen inside the guest. A read-only file outside the project,
+// and every read-write file, is staged into a directory mounted at
+// /run/asb-files/<n>.
 func Lower(in Input) (RunArgs, GuestBinds, error) {
 	hash, err := ConfigHash(in)
 	if err != nil {
@@ -114,6 +122,7 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 	var out RunArgs
 	var binds GuestBinds
 	staged := 0
+	shares := map[string]string{} // shared parent directory -> guest target
 	for i, m := range in.Plan.Mounts {
 		switch {
 		case m.Dst == mounts.BinaryPath:
@@ -132,11 +141,19 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 			if err != nil {
 				return RunArgs{}, GuestBinds{}, fmt.Errorf("stat %s: %w", m.Src, err)
 			}
-			if m.RO && !isDir {
-				if visibleIn(m.Dst, in.Plan.Mounts, i) {
+			if !isDir {
+				if m.RO && visibleIn(m.Dst, in.Plan.Mounts, i) {
 					// Visible through the writable project mount; _init
 					// binds it to itself and remounts it read-only.
 					binds.Ro = append(binds.Ro, m.Dst)
+					continue
+				}
+				if !m.RO {
+					bind, err := lowerRWFile(in, m, shares, &args, &binds)
+					if err != nil {
+						return RunArgs{}, GuestBinds{}, err
+					}
+					binds.RwFrom = append(binds.RwFrom, bind)
 					continue
 				}
 				dir := filepath.Join(in.DataDir, "staged", in.Container, strconv.Itoa(staged))
@@ -147,17 +164,14 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 					return RunArgs{}, GuestBinds{}, err
 				}
 				if strings.ContainsAny(target, ":") || strings.ContainsAny(m.Dst, ":") {
-					return RunArgs{}, GuestBinds{}, fmt.Errorf("--ro-bind-from cannot express %s:%s", target, m.Dst)
+					return RunArgs{}, GuestBinds{}, fmt.Errorf("a guest file bind cannot express %s:%s", target, m.Dst)
 				}
-				args = append(args, "--mount", "type=bind,source="+dir+",target="+target+",readonly")
 				// _init runs inside the guest, where the staged directory is
 				// at target, not at its host path.
+				args = append(args, "--mount", "type=bind,source="+dir+",target="+target+",readonly")
 				binds.RoFrom = append(binds.RoFrom, target+"/"+filepath.Base(m.Src)+":"+m.Dst)
 				staged++
 				continue
-			}
-			if !isDir {
-				return RunArgs{}, GuestBinds{}, fmt.Errorf("single-file read-write mounts are not supported by Apple container; mount the directory containing %s", m.Src)
 			}
 			if err := checkMountPath(m.Src, m.Dst); err != nil {
 				return RunArgs{}, GuestBinds{}, err
@@ -283,6 +297,12 @@ func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname,
 	for _, p := range binds.RoFrom {
 		cmd = append(cmd, "--ro-bind-from="+p)
 	}
+	for _, p := range binds.RwFrom {
+		cmd = append(cmd, "--bind-from="+p)
+	}
+	for _, p := range binds.Detach {
+		cmd = append(cmd, "--detach="+p)
+	}
 	return cmd
 }
 
@@ -335,4 +355,36 @@ func PrepareStaged(dataDir, container string, staged []Staged) error {
 		}
 	}
 	return nil
+}
+
+// lowerRWFile lowers a read-write single-file mount. Apple shares only
+// directories, and a copy or hard link would not stay the host file (Apple
+// finds a hard-linked file by whichever name the host used last), so the
+// file's real parent directory is shared read-write at /run/asb-shares/<n>.
+// _init binds the file over its destination and then detaches the share,
+// before any session starts: sessions see the file, not its siblings.
+func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, args *[]string, binds *GuestBinds) (string, error) {
+	src := m.Src
+	if in.Resolve != nil {
+		real, err := in.Resolve(src)
+		if err != nil {
+			return "", fmt.Errorf("resolving %s: %w", src, err)
+		}
+		src = real
+	}
+	dir, base := filepath.Dir(src), filepath.Base(src)
+	target, ok := shares[dir]
+	if !ok {
+		target = "/run/asb-shares/" + strconv.Itoa(len(shares))
+		if err := checkMountPath(dir, target); err != nil {
+			return "", err
+		}
+		shares[dir] = target
+		*args = append(*args, "--mount", "type=bind,source="+dir+",target="+target)
+		binds.Detach = append(binds.Detach, target)
+	}
+	if strings.Contains(base, ":") || strings.Contains(m.Dst, ":") {
+		return "", fmt.Errorf("a guest file bind cannot express %s:%s", target+"/"+base, m.Dst)
+	}
+	return target + "/" + base + ":" + m.Dst, nil
 }

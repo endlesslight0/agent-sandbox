@@ -236,6 +236,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			Image:     im.tag,
 			DataDir:   p.DataDir,
 			Stat:      statPath,
+			Resolve:   filepath.EvalSymlinks,
 			// Lower is called once to learn the guest binds that the PID 1
 			// command must carry, then again with the real command.
 			Command: []string{"_init"},
@@ -263,7 +264,8 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		}
 		runArgv, cfgHash = lowered.Args, lowered.Hash
 		guestOverlaid = slices.Clone(binds.Ro)
-		for _, rf := range binds.RoFrom {
+		// Every mount destination counts, as podman lists them all on Linux.
+		for _, rf := range slices.Concat(binds.RoFrom, binds.RwFrom) {
 			if _, dst, ok := strings.Cut(rf, ":"); ok {
 				guestOverlaid = append(guestOverlaid, dst)
 			}
