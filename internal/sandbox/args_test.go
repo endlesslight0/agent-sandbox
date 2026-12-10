@@ -15,6 +15,7 @@ import (
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/seccomp"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -257,5 +258,18 @@ func TestInitCommand(t *testing.T) {
 		"--allow-cidr=10.0.0.1", "--allow-cidr=192.168.1.0/24"}
 	if diff := cmp.Diff(want, InitCommand(cfg, 1000, nil)); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
+// The Apple sandbox's seccomp filter is podman's profile evaluated for the
+// capabilities podman gives a Linux sandbox; they must stay the same.
+func TestSeccompCapsMatchPodmanCaps(t *testing.T) {
+	var caps []string
+	for _, c := range seccomp.SandboxCaps {
+		caps = append(caps, strings.TrimPrefix(c, "CAP_"))
+	}
+	want := "--cap-add=" + strings.Join(caps, ",")
+	if args := runArgs(RunInput{}, nil); !slices.Contains(args, want) {
+		t.Errorf("podman run lacks %s: %q", want, args)
 	}
 }

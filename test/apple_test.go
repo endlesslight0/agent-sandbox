@@ -184,6 +184,24 @@ func TestAppleHostnameMatchesLinux(t *testing.T) {
 	}
 }
 
+// Apple container applies no seccomp filter; agent-sandbox applies podman's
+// default profile to PID 1 (and so the allowlist proxy) and to every
+// session, as podman does to a whole Linux sandbox. The probes are calls the
+// guest kernel itself would allow: an AF_VSOCK socket (Apple's guest agent
+// listens on vsock) and personality(1).
+func TestAppleSeccompMatchesPodman(t *testing.T) {
+	e := newAppleProject(t)
+	script := `grep '^Seccomp:' /proc/self/status /proc/1/status | sed 's/.*status://'
+perl -e 'socket(S, 40, 1, 0) ? print "vsock=open\n" : print "vsock=$!\n";
+  print syscall(92, 1) == -1 ? "personality=$!\n" : "personality=ok\n";
+  socket(T, 2, 1, 0) ? print "inet=ok\n" : print "inet=$!\n"'`
+	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	want := "Seccomp:\t2\nSeccomp:\t2\nvsock=Operation not permitted\npersonality=Function not implemented\ninet=ok\n"
+	if got != want {
+		t.Errorf("seccomp state:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestAppleExitCodePassthrough(t *testing.T) {
 	e := newAppleProject(t)
 	if r := e.run(e.root, "", "--", "sh", "-c", "exit 7"); r.code != 7 {

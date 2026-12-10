@@ -10,7 +10,8 @@ import (
 
 // CheckSessionStatus verifies the process state the `_session` shim requires
 // before it execs the agent: not root, no permitted/effective/ambient
-// capabilities, and no_new_privs set. Apple container has no seccomp and no
+// capabilities, no_new_privs set, and a seccomp filter (podman's default
+// profile, which Apple container does not apply). Apple container has no
 // user namespace, so this is what stops a setuid-root binary from regaining
 // the sandbox's added capabilities (spec 3.3).
 //
@@ -61,6 +62,13 @@ func CheckSessionStatus(status []byte) error {
 		return fmt.Errorf("/proc/self/status has no NoNewPrivs line")
 	default:
 		return fmt.Errorf("NoNewPrivs is %s, want 1", fields["NoNewPrivs"])
+	}
+	switch fields["Seccomp"] {
+	case "2": // SECCOMP_MODE_FILTER
+	case "":
+		return fmt.Errorf("/proc/self/status has no Seccomp line")
+	default:
+		return fmt.Errorf("seccomp mode is %s, want 2 (filter)", fields["Seccomp"])
 	}
 	return nil
 }

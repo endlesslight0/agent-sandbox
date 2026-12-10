@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/seccomp"
 )
 
 func (o *Options) defaults() {
@@ -84,6 +86,24 @@ func setup(o Options, log io.Writer) (int, error) {
 		return 0, fmt.Errorf("creating %s: %w", o.ReadyFile, err)
 	}
 	defer func() { _ = ready.Close() }()
+	// 0. Apple container: the hostname (podman's --hostname does it on
+	// Linux; it needs CAP_SYS_ADMIN, which the filter refuses without it),
+	// then podman's default seccomp filter, which podman puts on the whole
+	// Linux container, PID 1 included. The proxy and every child inherit it.
+	if o.Hostname != "" {
+		if err := unix.Sethostname([]byte(o.Hostname)); err != nil {
+			return 0, fmt.Errorf("setting the hostname: %w", err)
+		}
+	}
+	if o.Profile == "vmnet" {
+		prog, err := seccomp.Podman(runtime.GOARCH, seccomp.SandboxCaps)
+		if err == nil {
+			err = seccomp.Install(prog)
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
 	// 1. Network rules. Open mode has none.
 	if o.Network != "open" {
 		in, err := netInputs(o)
@@ -112,23 +132,16 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, err
 		}
 	}
-	// 3. The hostname, which Apple container cannot set (podman's --hostname
-	// does it on Linux). Needs CAP_SYS_ADMIN, so it runs before the drop.
-	if o.Hostname != "" {
-		if err := unix.Sethostname([]byte(o.Hostname)); err != nil {
-			return 0, fmt.Errorf("setting the hostname: %w", err)
-		}
-	}
-	// 4. Guest-side read-only overlays. Apple container cannot bind single
+	// 3. Guest-side read-only overlays. Apple container cannot bind single
 	// files from the host; these run while PID 1 still has CAP_SYS_ADMIN.
 	if err := applyBinds(o.RoBinds, o.RoBindFrom, o.BindFrom, o.Detach); err != nil {
 		return 0, fmt.Errorf("applying read-only binds: %w", err)
 	}
-	// 5. Drop privileges for good.
+	// 4. Drop privileges for good.
 	if err := DropPrivileges(NobodyID, NobodyID); err != nil {
 		return 0, fmt.Errorf("dropping privileges: %w", err)
 	}
-	// 6. Ready, last.
+	// 5. Ready, last.
 	if err := markReady(ready); err != nil {
 		return 0, fmt.Errorf("writing %s: %w", o.ReadyFile, err)
 	}
