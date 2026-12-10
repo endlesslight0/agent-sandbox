@@ -467,12 +467,11 @@ keys anyway (section 3.1).
 
 ### 4.4 Network modes
 
-All modes use `--network pasta` on Linux. On macOS the sandboxes share vmnet's `default` network (`192.168.64.0/24`,
-gateway `192.168.64.1`); restriction is still enforced by nftables in the guest, in the `output` hook. The only
-difference is DNS: the `vmnet` profile accepts udp/tcp 53 to the gateway (`192.168.64.1`) and nothing else on it, and
-requires the gateway in `/etc/resolv.conf` (fail closed). The private-range, on-link and host-address rejects are the
-same. Other containers on the vmnet network are reachable only in `open` mode (section 12.5; per-sandbox networks are a
-follow-up).
+All modes use `--network pasta` on Linux. On macOS each sandbox has its own Apple `container` network, so sandboxes
+cannot reach each other in any mode, as with pasta (section 12.5); restriction is still enforced by nftables in the
+guest, in the `output` hook. The only difference is DNS: the `vmnet` profile accepts udp/tcp 53 to the network's
+gateway (passed by the host) and nothing else on it, and requires the gateway in `/etc/resolv.conf` (fail closed). The
+private-range, on-link and host-address rejects are the same.
 
 - **open:** no rules. The host is reachable through `host.containers.internal` (section 11).
 - **restricted (default):** the *private set* is 0.0.0.0/8, 127.0.0.0/8 (except via `lo`), 10.0.0.0/8,
@@ -826,17 +825,17 @@ and `container system status` == running. agent-sandbox never starts the service
 
 | Area | Fact | Consequence |
 |---|---|---|
-| Isolation | One VM per container; no user namespace, no seccomp, no no-new-privileges by default. | Sessions go through `_session`; caps are dropped at the `_init` drop. |
+| Isolation | One VM per container; no user namespace, no seccomp, no no-new-privileges by default. In a plain container an unprivileged process can open `AF_VSOCK` sockets and call `personality(1)`. | `_init` and `_session` install podman's default seccomp profile; sessions go through `_session`; caps are dropped at the `_init` drop. |
 | Caps | `--cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SYS_ADMIN [--cap-add DAC_OVERRIDE]` works; exec as uid 1000 gives CapEff=0 but the bounding set keeps added caps. | Without NNP a setuid-root binary could regain caps; `_session` sets NNP and verifies. |
 | Namespaces | `container exec` joins PID 1's mount and pid namespaces; the container uses the VM's root net namespace. | `_init`'s binds and nftables rules apply to every session. |
 | Bind mounts | Directories only; single files fail (`is not a directory`). `--mount type=bind,...,readonly` is enforced. | File-level read-only overlays are guest binds; a read-write file is bound from its shared, then detached, parent directory. |
 | Ownership | virtiofs files appear 0:0; writes as any uid land on the host owned by the Mac user. Named volumes are ext4. | Guest permission checks are not the boundary; worktree git needs `safe.directory=*`. |
 | In-guest binds | With SYS_ADMIN, `mount --bind F F && mount -o remount,bind,ro F` makes files read-only (EROFS). | `_init --ro-bind` / `--ro-bind-from`. |
 | Case bypass | On default APFS, writing `.ENVRC` modifies the read-only-protected `.envrc` from the host or the guest; directories are safe. | The case gate and the opt-in (12.6). |
-| Network | vmnet `default` = 192.168.64.0/24, gateway/DNS 192.168.64.1; containers reach each other; egress works. | The `vmnet` nftables profile. |
-| CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; the name is the hostname. | `nproc`; `_sessions`; client-side label filtering. |
+| Network | vmnet `default` = 192.168.64.0/24, gateway/DNS 192.168.64.1; containers on one network reach each other. `network create` gives a /24 from 192.168.64.0/18 with its own bridge, gateway and DNS forwarder (`x.y.z.1`); separate networks cannot reach each other, even from a root guest that readdresses itself. | One network per sandbox; the `vmnet` nftables profile with that network's gateway. |
+| CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; the name is the default hostname. | `_init --hostname`; `nproc`; `_sessions`; client-side label filtering. |
 | Builder | `container build` runs BuildKit in a separate builder VM (default 2 CPU / 2 GB). | The Fedora 45 base (node + agents) builds in ~150 s; no `-m` needed. |
-| Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code. | The wrapper removes idle-exited containers silently; `_init` failures are printed by the ready poll. |
+| Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listing reads it for stopped containers, and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
 
 ### 12.3 Run lowering
 
@@ -856,9 +855,11 @@ and `container system status` == running. agent-sandbox never starts the service
 - the staged binary's directory at `/opt/agent-sandbox/bin`, run as `/opt/agent-sandbox/bin/agent-sandbox`.
 
 Run flags: `run -d --name asb-<id>-<name> <labels> --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add
-SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit nproc=P --network default <mounts>
-<image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet … [--ro-bind…]`. No secrets
-are passed to `container run`.
+SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit nproc=P --network asb-<id>-<name>
+<mounts> <image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet --hostname=asb-<dir>
+--vmnet-gateway=<gw> … [--ro-bind…] [--bind-from… --detach…]`. No secrets are passed to `container run`. File
+mounts are staged only when a container is about to start (`Sandbox.Stage`), after a previous one and its staged
+files are removed.
 
 `DAC_OVERRIDE` is kept only until the drop: `_init` must create the parent of a read-only file mount in the
 session-owned home volume (for example `~/.kube`) as root, and root without it is subject to the volume's permissions.
@@ -877,17 +878,38 @@ editing them does not make a running sandbox stale. Labels are the same constant
 
 ### 12.4 `_init` and the session shim
 
-`_init` is unchanged for Linux. On macOS it additionally applies `--ro-bind`/`--ro-bind-from` after nftables and before
-the privilege drop, then verifies every target has `ro` in `/proc/self/mountinfo`; any failure exits before
-`/run/asb/ready`. `_session` is the no-new-privileges replacement (section 4.3). `_sessions` prints
+`_init` is unchanged for Linux. On macOS (`--net-profile=vmnet`) it first sets the hostname (which the profile refuses
+without `CAP_SYS_ADMIN`) and installs podman's default seccomp profile, so the rest of setup, the allowlist proxy and
+every child run under it, as under podman. It then applies `--bind-from` and `--detach` (verifying the shares are gone)
+and `--ro-bind`/`--ro-bind-from` after nftables and before the privilege drop, and verifies every read-only target has
+`ro` in `/proc/self/mountinfo`; any failure exits before `/run/asb/ready`. Its last log line is `agent-sandbox _init:
+exit status N`. `_session` is the no-new-privileges replacement (section 4.3): on the thread that execs it sets
+`no_new_privs`, installs the same filter with `SECCOMP_FILTER_FLAG_TSYNC`, and requires `Seccomp: 2` in
+`/proc/self/status`.
+
+The filter (`internal/seccomp`) compiles the embedded profile (containers/container-libs
+`common/pkg/seccomp/seccomp.json` at `common/v0.70.0`, as podman 6.2.1 uses) for arm64. Includes and excludes are
+evaluated for `SandboxCaps`, podman's `--cap-add` set; where rules overlap the more restrictive wins, as in libseccomp
+(errno rules before allow rules); a foreign architecture is killed and unknown syscalls get `ENOSYS`. Syscall numbers
+are generated from `golang.org/x/sys`. `_sessions` prints
 `initd.CountSessions("/proc", …)` minus its own pid and the allowlist proxy (by uid); Apple has no `top`, so `status`
 uses it.
 
 ### 12.5 Network (vmnet profile)
 
-`NetInputs.Profile` is `pasta` (Linux) or `vmnet`. For `vmnet`, `dnsForwarders` accepts only `192.168.64.1` and fails
-closed if it is absent from `/etc/resolv.conf`. Rule order is unchanged: lo, NDP, DNS (to the gateway only), allow_cidrs,
-the private set, on-link prefixes and host addresses, then accept. Goldens: `restricted-vmnet`, `allowlist-vmnet`.
+`NetInputs.Profile` is `pasta` (Linux) or `vmnet`. For `vmnet`, `dnsForwarders` accepts only `NetInputs.Gateway`
+(`--vmnet-gateway`, from `container network inspect`) and fails closed if it is missing, not IPv4 or absent from
+`/etc/resolv.conf`. Rule order is unchanged: lo, NDP, DNS (to the gateway only), allow_cidrs,
+the private set, on-link prefixes and host addresses, then accept. Goldens: `restricted-vmnet`, `allowlist-vmnet`
+(gateway 192.168.64.1) and `restricted-vmnet-own-network`.
+
+Each sandbox's network is named after its container and carries `labels.Network`. `run` ensures it before lowering
+(creating it if missing, tolerating a parallel create) and passes its gateway to `_init`; a replaced container reuses
+it, so the gateway and config hash stay the same. `stop` removes it after the container; `prune` removes it with its
+container, or when its container is gone (`prune.Network`, after containers). Networks without `--subnet` take /24s from
+vmnet's 192.168.64.0/18 pool (64, `default` included); creating one beyond that makes Apple's network helper hang, so
+`EnsureNetwork` refuses at 64 and every `container network` call has a 15 s timeout whose error names the `launchctl
+bootout` fix. `container network prune` (global) is never used.
 Measured: macOS vmnet accepts a TCP connection to the gateway's non-DNS ports and closes it before the host listener sees
 it, so that case does not distinguish `open` from `restricted`; LAN addresses and other containers do.
 
@@ -919,11 +941,19 @@ APFS" Code` and the residual risk.
 5. `container run -d` returns (~0.8 s) before PID 1 runs; the ready file appeared ~1.9 s after start, so the 10 s ready
    poll is ample.
 6. `unix.Pathconf(path, 11)` works without cgo: 0 on default APFS, 1 on a case-sensitive APFS image.
+7. Per-sandbox networks: two `network create` networks and `default` cannot reach each other (IPv4, IPv6, ICMP, TCP,
+   UDP), also from a root guest with `NET_ADMIN` that readdresses itself or changes its MAC; each reaches the internet,
+   its own DNS forwarder and the Mac. Create takes ~0.2 s; a stopped container still pins its network.
+8. Read-write file mounts: a hard link in a staged directory carries writes until the host looks the file up by its
+   real path; then the guest's opens fail with `EACCES` until the staged name is looked up again. Sharing the parent
+   directory, binding the file and detaching the share (`umount -l`) keeps edits flowing both ways and hides the
+   siblings from the guest.
 
 ### 12.8 Testing
 
 Unit tests cover the lowering goldens (`run-ro`, `run-worktree`, `exec-tty`), the vmnet rulesets, `_session` status
-checking, `_sessions`, selfbin byte staging, staged copies, the case gate, the persisted case baseline and the scan
+checking, the seccomp filter's decisions (run in a small BPF interpreter), network create/remove/prune planning, the
+exit marker, `_sessions`, selfbin byte staging, staged copies, the case gate, the persisted case baseline and the scan
 changes. The darwin integration suite is listed in section 9. The Linux goldens are frozen; new behaviour has new
 goldens.
 
