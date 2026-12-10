@@ -32,6 +32,19 @@ On macOS, `go install` builds a binary without the embedded Linux guest binary, 
 the repository and run `make install` (or `make build` and copy `dist/agent-sandbox`): on Apple silicon it first
 builds the linux/arm64 guest binary and embeds it in the darwin binary, so there is one file to install.
 
+Tagged [releases](https://github.com/kubermatic-labs/agent-sandbox/releases) also publish a darwin/arm64 archive whose
+binary already embeds the guest binary. Once a release exists, it can be installed instead of building:
+
+```sh
+VERSION=X.Y.Z  # a published release tag, without the leading v
+curl -fsSLO "https://github.com/kubermatic-labs/agent-sandbox/releases/download/v${VERSION}/agent-sandbox_${VERSION}_darwin_arm64.tar.gz"
+tar -xzf "agent-sandbox_${VERSION}_darwin_arm64.tar.gz" agent-sandbox
+install -m 0755 agent-sandbox /usr/local/bin/  # or another directory on $PATH
+```
+
+The release binary is not notarized. `curl` does not quarantine the download, but an archive downloaded with a browser
+is, and Gatekeeper then refuses to run the binary: remove the flag with `xattr -d com.apple.quarantine agent-sandbox`.
+
 ## Development
 
 ```sh

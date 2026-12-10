@@ -16,6 +16,14 @@ version: 2
 
 project_name: agent-sandbox
 
+before:
+  hooks:
+    # The darwin build embeds the linux/arm64 guest binary (internal/selfbin/embed_darwin.go), which is
+    # gitignored. The Makefile's guest target only builds it on darwin/arm64 hosts and the release runs on
+    # Linux, so cross-build it here. It runs inside the sandbox as its init, so it is static like the release.
+    # (Global hooks take only a command line here; env sets the variables without a shell.)
+    - env CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath "-ldflags=-s -w" -o internal/selfbin/embedded/agent-sandbox-linux-arm64 ./cmd/agent-sandbox
+
 builds:
   - id: agent-sandbox
     main: ./cmd/agent-sandbox
@@ -23,12 +31,32 @@ builds:
     env:
       # The binary is copied into the container, so it must be static (same as the Makefile).
       - CGO_ENABLED=0
-    # Rootless podman on Linux is the only supported host.
+    # Linux hosts run rootless podman. macOS is the agent-sandbox-darwin build below.
     goos:
       - linux
     goarch:
       - amd64
       - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+  - id: agent-sandbox-darwin
+    main: ./cmd/agent-sandbox
+    binary: agent-sandbox
+    env:
+      # The release runs on Linux, which has no darwin C toolchain; the darwin binary needs no cgo.
+      - CGO_ENABLED=0
+    # macOS hosts run Apple container, which needs Apple silicon. asb_embed embeds the linux/arm64 guest
+    # binary that the before hook builds, so the darwin binary is the only file to install.
+    goos:
+      - darwin
+    goarch:
+      - arm64
+    tags:
+      - asb_embed
     flags:
       - -trimpath
     ldflags:
