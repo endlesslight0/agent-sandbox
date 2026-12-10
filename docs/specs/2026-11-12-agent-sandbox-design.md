@@ -829,7 +829,7 @@ and `container system status` == running. agent-sandbox never starts the service
 | Isolation | One VM per container; no user namespace, no seccomp, no no-new-privileges by default. | Sessions go through `_session`; caps are dropped at the `_init` drop. |
 | Caps | `--cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SYS_ADMIN [--cap-add DAC_OVERRIDE]` works; exec as uid 1000 gives CapEff=0 but the bounding set keeps added caps. | Without NNP a setuid-root binary could regain caps; `_session` sets NNP and verifies. |
 | Namespaces | `container exec` joins PID 1's mount and pid namespaces; the container uses the VM's root net namespace. | `_init`'s binds and nftables rules apply to every session. |
-| Bind mounts | Directories only; single files fail (`is not a directory`). `--mount type=bind,...,readonly` is enforced. | File-level read-only overlays are guest binds; read-write file mounts are refused. |
+| Bind mounts | Directories only; single files fail (`is not a directory`). `--mount type=bind,...,readonly` is enforced. | File-level read-only overlays are guest binds; a read-write file is bound from its shared, then detached, parent directory. |
 | Ownership | virtiofs files appear 0:0; writes as any uid land on the host owned by the Mac user. Named volumes are ext4. | Guest permission checks are not the boundary; worktree git needs `safe.directory=*`. |
 | In-guest binds | With SYS_ADMIN, `mount --bind F F && mount -o remount,bind,ro F` makes files read-only (EROFS). | `_init --ro-bind` / `--ro-bind-from`. |
 | Case bypass | On default APFS, writing `.ENVRC` modifies the read-only-protected `.envrc` from the host or the guest; directories are safe. | The case gate and the opt-in (12.6). |
@@ -847,7 +847,12 @@ and `container system status` == running. agent-sandbox never starts the service
 - read-only files outside every host bind (a `mounts` entry such as `~/.kube/kind.yaml`): copied to
   `<data>/staged/<container>/<n>/` and mounted read-only at `/run/asb-files/<n>`, then
   `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; the staging dir is cleared before each start;
-- read-write files: refused (`single-file read-write mounts are not supported`);
+- read-write files: the file's real parent directory is mounted read-write at `/run/asb-shares/<n>` (once per
+  directory), then `_init --bind-from=/run/asb-shares/<n>/<file>:<dst> --detach=/run/asb-shares/<n>` binds the file and
+  unmounts the share before the ready file, refusing to start if it is still mounted. Sessions see the file, not its
+  siblings; the VM keeps the share for the sandbox's lifetime. A hard-linked staging copy does not work: Apple finds
+  shared files by file ID, and macOS resolves a hard-linked file's ID to the name the host used last, so host access by
+  the real path makes the guest's opens fail with `EACCES`;
 - the staged binary's directory at `/opt/agent-sandbox/bin`, run as `/opt/agent-sandbox/bin/agent-sandbox`.
 
 Run flags: `run -d --name asb-<id>-<name> <labels> --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add

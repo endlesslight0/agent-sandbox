@@ -65,6 +65,7 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		p.Root + "/.agent-sandbox":        true,
 		p.Root + "/.envrc":                false,
 		"/Users/u/.kube/kind.yaml":        false,
+		"/Users/u/.kube/other.yaml":       false,
 		dataDir + "/bin/0123456789abcdef": true,
 	}
 	return p, applecontainer.Input{
@@ -135,12 +136,62 @@ func TestLowerFileOverlays(t *testing.T) {
 	}
 }
 
-func TestLowerRejectsRWFileMount(t *testing.T) {
+// A read-write file mount shares the file's real parent directory, which
+// _init detaches after binding the file: writes reach the host file itself,
+// as through a podman single-file bind mount, and siblings stay out of
+// sessions. Two files in one directory share it once.
+func TestLowerRWFileMount(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mounts = []config.Mount{
+		{Src: "/Users/u/.kube/kind.yaml", Dst: "/Users/u/.kube/config"},
+		{Src: "/Users/u/.kube/other.yaml", Dst: "/Users/u/.kube/other"},
+	}
+	_, in := lowerFixture(t, []string{".git"}, cfg)
+	in.Resolve = func(p string) (string, error) { return p, nil }
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args.Staged) != 0 {
+		t.Errorf("read-write files staged: %+v", args.Staged)
+	}
+	wantArgs := []string{"--mount", "type=bind,source=/Users/u/.kube,target=/run/asb-shares/0"}
+	if !containsSeq(args.Args, wantArgs) {
+		t.Errorf("run argv lacks %q:\n%q", wantArgs, args.Args)
+	}
+	if n := strings.Count(strings.Join(args.Args, " "), "/run/asb-shares/"); n != 1 {
+		t.Errorf("parent shared %d times", n)
+	}
+	want := applecontainer.GuestBinds{
+		RwFrom: []string{"/run/asb-shares/0/kind.yaml:/Users/u/.kube/config", "/run/asb-shares/0/other.yaml:/Users/u/.kube/other"},
+		Detach: []string{"/run/asb-shares/0"},
+	}
+	if diff := cmp.Diff(want, binds); diff != "" {
+		t.Errorf("binds (-want +got):\n%s", diff)
+	}
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds)
+	for _, a := range []string{"--bind-from=/run/asb-shares/0/kind.yaml:/Users/u/.kube/config", "--detach=/run/asb-shares/0"} {
+		if !slices.Contains(cmd, a) {
+			t.Errorf("init command lacks %s: %q", a, cmd)
+		}
+	}
+}
+
+// A symlinked source shares the directory of the file it points to.
+func TestLowerRWFileMountResolvesSymlinks(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Mounts = []config.Mount{{Src: "/Users/u/.kube/kind.yaml", Dst: "/Users/u/.kube/config"}}
 	_, in := lowerFixture(t, []string{".git"}, cfg)
-	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "single-file read-write") {
-		t.Errorf("rw file mount: %v", err)
+	in.Resolve = func(p string) (string, error) { return "/Users/u/dotfiles/kube/kind.yaml", nil }
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsSeq(args.Args, []string{"--mount", "type=bind,source=/Users/u/dotfiles/kube,target=/run/asb-shares/0"}) {
+		t.Errorf("run argv: %q", args.Args)
+	}
+	if diff := cmp.Diff([]string{"/run/asb-shares/0/kind.yaml:/Users/u/.kube/config"}, binds.RwFrom); diff != "" {
+		t.Errorf("RwFrom (-want +got):\n%s", diff)
 	}
 }
 

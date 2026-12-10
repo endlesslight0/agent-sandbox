@@ -93,8 +93,11 @@ Differences on macOS:
   state, and only then execs. `su` and setuid binaries cannot regain the sandbox's `NET_ADMIN`/`SYS_ADMIN`.
 - **Directories only.** Apple `container` cannot mount a single file. Read-only files inside the project (`.envrc`,
   `.claude/settings.json`, ...) are bound read-only inside the guest by `_init`; a read-only `mounts` entry for a file
-  is staged into a directory and bound the same way. A **read-write single-file** `mounts` entry is refused: mount the
-  directory instead.
+  is staged into a directory and bound the same way. A **read-write single-file** `mounts` entry works as on Linux
+  (edits flow both ways), but its whole parent directory is shared with the VM while the sandbox runs: `_init` binds
+  the file and detaches the directory before any session starts, so sessions cannot see the other files, though a
+  guest kernel exploit could. Keep such files in a small directory of their own (for example `~/.config/tool/`, not
+  `~`).
 - **The container name is the hostname.** There is no `--hostname`; `asb-<project>-<name>` is also the guest hostname.
 - **`nproc` instead of `--pids-limit`.** `resources.pids` becomes `--ulimit nproc=<pids>`; it caps processes per uid.
 - **DNS through the vmnet gateway.** Sandboxes share the vmnet `default` network (`192.168.64.0/24`); the Mac is

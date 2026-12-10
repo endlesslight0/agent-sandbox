@@ -1026,6 +1026,62 @@ func TestAppleReadOnlyFileMount(t *testing.T) {
 	}
 }
 
+// A read-write file mount behaves as podman's single-file bind mount on
+// Linux: writes in place reach the host file and back, also after the host
+// looks the file up by its own path; replacing it by rename fails, so an
+// editor's atomic save does too. Its directory is shared only until
+// _init has bound the file: sessions cannot reach the file's siblings.
+func TestAppleReadWriteFileMount(t *testing.T) {
+	srcDir, err := os.MkdirTemp(os.Getenv("HOME"), "asb-rw-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(srcDir) })
+	src := filepath.Join(srcDir, "settings.json")
+	if err := os.WriteFile(src, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sibling-secret"), []byte("s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := openAppleConfig + "mounts = [{ src = " + strconv.Quote(src) + ", dst = \"~/.tool/settings.json\" }]\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	f := os.Getenv("HOME") + "/.tool/settings.json"
+	if got := e.mustRun(e.root, "", "--", "sh", "-c", "cat "+f+" && echo guest >> "+f); got != "{}\n" {
+		t.Errorf("read-write mount content = %q", got)
+	}
+	if b, _ := os.ReadFile(src); string(b) != "{}\nguest\n" {
+		t.Errorf("host file after a guest write = %q", b)
+	}
+	for i := range 3 {
+		want := fmt.Sprintf("host%d\n", i)
+		if err := os.WriteFile(src, []byte(want), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.mustRun(e.root, "", "--", "cat", f); got != want {
+			t.Errorf("guest view after host write %d = %q", i, got)
+		}
+	}
+	probe := "ls -A /run/asb-shares/0; echo mounts=$(grep -c asb-shares /proc/self/mountinfo)"
+	got := e.mustRun(e.root, "", "--", "sh", "-c", probe)
+	if got != "mounts=0\n" {
+		t.Errorf("the shared directory is reachable from a session:\n%s", got)
+	}
+	r := e.run(e.root, "", "--", "sh", "-c", "echo new > ~/settings.tmp && mv ~/settings.tmp "+f)
+	// EACCES here (the mount point's parent is _init's, as podman's is),
+	// EBUSY where the parent is writable: either way the host file stays.
+	if r.code == 0 {
+		t.Errorf("rename over the mount succeeded: %q", r.stderr)
+	}
+	e.mustRun(e.root, "", "stop")
+	if b, err := os.ReadFile(src); err != nil || string(b) != "host2\n" {
+		t.Errorf("host file after stop = %q, %v", b, err)
+	}
+}
+
 // A sandbox that stopped (idle timeout) is replaced on the next run. Its
 // staged file mounts must be staged for the replacement, not removed with
 // the old container after being prepared for the new one.

@@ -33,3 +33,14 @@ func TestCheckReadOnlyMounts(t *testing.T) {
 		t.Errorf("mixed targets: %v", err)
 	}
 }
+
+// A read-write file's shared parent directory must be gone before any
+// session starts; still mounted, its siblings would be reachable.
+func TestCheckDetached(t *testing.T) {
+	if err := CheckDetached([]byte(mountinfoFixture), []string{"/run/asb-shares/0"}); err != nil {
+		t.Errorf("CheckDetached = %v", err)
+	}
+	if err := CheckDetached([]byte(mountinfoFixture), []string{"/Users/u/src/proj"}); err == nil {
+		t.Error("a mounted target passed")
+	}
+}

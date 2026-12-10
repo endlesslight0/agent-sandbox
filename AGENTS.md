@@ -66,6 +66,7 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   `agent-sandbox.project-id` labels. On macOS, projects must live under `$HOME`, not `$TMPDIR`: `$TMPDIR` is also the
   runtime dir and `CheckRoot` refuses a project that overlaps it.
 - Apple container specifics: there is no seccomp, user namespace or `--security-opt no-new-privileges`, so sessions
-  run through `_session`; single-file mounts are impossible, so read-only files are guest binds and read-write file
-  mounts are refused; `_init` has `CAP_DAC_OVERRIDE` while creating mount targets and loses it at the drop. Do not
-  weaken these.
+  run through `_session`; single-file mounts are impossible, so read-only files are guest binds and a read-write file
+  is bound from its shared parent directory, which `_init` detaches (fail closed) before the ready file; never stage a
+  read-write file as a copy or hard link (Apple resolves hard links by the host's last-used name); `_init` has
+  `CAP_DAC_OVERRIDE` while creating mount targets and loses it at the drop. Do not weaken these.

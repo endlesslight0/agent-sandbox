@@ -85,27 +85,33 @@ func TestValidate(t *testing.T) {
 		{Network: "allowlist", Idle: time.Minute, UID: 1000, AllowDomains: []string{"api.anthropic.com"}},
 		{Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb-my-project"},
 		{Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
+		{Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []string{"/run/asb-shares/0/cfg:/home/u/.cfg"}, Detach: []string{"/run/asb-shares/0"}},
 	} {
 		if err := ok.Validate(); err != nil {
 			t.Errorf("valid options %+v: %v", ok, err)
 		}
 	}
 	for name, o := range map[string]Options{
-		"bad allow cidr":    {Network: "restricted", Idle: time.Minute, UID: 1000, AllowCIDRs: []string{"10.0.0.0/33"}},
-		"bad host addr":     {Network: "restricted", Idle: time.Minute, UID: 1000, HostAddrs: []string{"198.51.100.7"}},
-		"proxy uid":         {Network: "allowlist", Idle: time.Minute, UID: ProxyID},
-		"unknown network":   {Network: "wide", Idle: time.Minute, UID: 1000},
-		"no idle":           {Network: "open", UID: 1000},
-		"root uid":          {Network: "open", Idle: time.Minute},
-		"nobody uid":        {Network: "open", Idle: time.Minute, UID: NobodyID},
-		"hostname space":    {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb my"},
-		"hostname dot":      {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb.example"},
-		"hostname long":     {Network: "open", Idle: time.Minute, UID: 1000, Hostname: strings.Repeat("a", 64)},
-		"hostname dash":     {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "-asb"},
-		"vmnet no gateway":  {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000},
-		"vmnet bad gateway": {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.0/24"},
-		"vmnet v6 gateway":  {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "fd00::1"},
-		"gateway on pasta":  {Network: "restricted", Profile: "pasta", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
+		"bad allow cidr":     {Network: "restricted", Idle: time.Minute, UID: 1000, AllowCIDRs: []string{"10.0.0.0/33"}},
+		"bad host addr":      {Network: "restricted", Idle: time.Minute, UID: 1000, HostAddrs: []string{"198.51.100.7"}},
+		"proxy uid":          {Network: "allowlist", Idle: time.Minute, UID: ProxyID},
+		"unknown network":    {Network: "wide", Idle: time.Minute, UID: 1000},
+		"no idle":            {Network: "open", UID: 1000},
+		"root uid":           {Network: "open", Idle: time.Minute},
+		"nobody uid":         {Network: "open", Idle: time.Minute, UID: NobodyID},
+		"hostname space":     {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb my"},
+		"hostname dot":       {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb.example"},
+		"hostname long":      {Network: "open", Idle: time.Minute, UID: 1000, Hostname: strings.Repeat("a", 64)},
+		"hostname dash":      {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "-asb"},
+		"vmnet no gateway":   {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000},
+		"vmnet bad gateway":  {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.0/24"},
+		"vmnet v6 gateway":   {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "fd00::1"},
+		"bind-from relative": {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []string{"cfg:/home/u/.cfg"}},
+		"bind-from no dst":   {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []string{"/run/asb-files/0/cfg"}},
+		"detach elsewhere":   {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/home/u"}},
+		"detach escapes":     {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/run/asb-shares/../../home"}},
+		"detach the root":    {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/run/asb-shares"}},
+		"gateway on pasta":   {Network: "restricted", Profile: "pasta", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
 	} {
 		if err := o.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)

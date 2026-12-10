@@ -10,10 +10,41 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// applyBinds makes each path read-only inside the guest and then verifies
-// the result in /proc/self/mountinfo before returning. Any failure is fatal:
-// setup must not write /run/asb/ready with a writable deny-list path.
-func applyBinds(ro, roFrom []string) error {
+// applyBinds binds the read-write file mounts (rwFrom), detaches their
+// shared parent directories (detach), then makes each
+// read-only path read-only inside the guest and verifies the result in
+// /proc/self/mountinfo before returning. Any failure is fatal: setup must
+// not write /run/asb/ready with a writable deny-list path. The read-only
+// overlays come last, so they win over a read-write file where they overlap.
+func applyBinds(ro, roFrom, rwFrom, detach []string) error {
+	for _, s := range rwFrom {
+		src, dst, err := SplitBindFrom("bind-from", s)
+		if err != nil {
+			return err
+		}
+		if err := ensureEmptyFile(dst); err != nil {
+			return err
+		}
+		if err := bind(src, dst); err != nil {
+			return err
+		}
+	}
+	if len(detach) > 0 {
+		// The binds keep the files; the shared directories go, so their
+		// other files are out of the sessions' reach (they cannot mount).
+		for _, d := range detach {
+			if err := unix.Unmount(d, unix.MNT_DETACH); err != nil {
+				return fmt.Errorf("detaching %s: %w", d, err)
+			}
+		}
+		mi, err := os.ReadFile("/proc/self/mountinfo")
+		if err != nil {
+			return err
+		}
+		if err := CheckDetached(mi, detach); err != nil {
+			return err
+		}
+	}
 	if len(ro) == 0 && len(roFrom) == 0 {
 		return nil
 	}
@@ -25,7 +56,7 @@ func applyBinds(ro, roFrom []string) error {
 		targets = append(targets, p)
 	}
 	for _, s := range roFrom {
-		src, dst, err := SplitRoBindFrom(s)
+		src, dst, err := SplitBindFrom("ro-bind-from", s)
 		if err != nil {
 			return err
 		}
@@ -44,7 +75,7 @@ func applyBinds(ro, roFrom []string) error {
 	return CheckReadOnlyMounts(mi, targets)
 }
 
-func bindRO(src, dst string) error {
+func bind(src, dst string) error {
 	if _, err := os.Lstat(src); err != nil {
 		return fmt.Errorf("bind source %s: %w", src, err)
 	}
@@ -53,6 +84,13 @@ func bindRO(src, dst string) error {
 	}
 	if err := unix.Mount(src, dst, "", unix.MS_BIND, ""); err != nil {
 		return fmt.Errorf("bind %s over %s: %w", src, dst, err)
+	}
+	return nil
+}
+
+func bindRO(src, dst string) error {
+	if err := bind(src, dst); err != nil {
+		return err
 	}
 	if err := unix.Mount("", dst, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
 		return fmt.Errorf("remount %s read-only: %w", dst, err)
@@ -68,10 +106,10 @@ func ensureEmptyFile(path string) error {
 	fi, err := os.Lstat(path)
 	if err == nil {
 		if fi.IsDir() {
-			return fmt.Errorf("read-only file bind target %s is a directory", path)
+			return fmt.Errorf("file bind target %s is a directory", path)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("read-only file bind target %s is a symlink", path)
+			return fmt.Errorf("file bind target %s is a symlink", path)
 		}
 		return nil
 	}
@@ -86,7 +124,7 @@ func ensureEmptyFile(path string) error {
 	// where this mount's parent goes. Creating a file through it would write
 	// somewhere else (possibly the project bind), so refuse.
 	if real, err := filepath.EvalSymlinks(dir); err != nil || real != dir {
-		return fmt.Errorf("read-only file bind target %s is under a symlink (%s)", path, real)
+		return fmt.Errorf("file bind target %s is under a symlink (%s)", path, real)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {

@@ -52,6 +52,13 @@ type Options struct {
 	// them after nftables and before the privilege drop (spec 3.2, 3.3).
 	RoBinds    []string // paths remounted read-only in place
 	RoBindFrom []string // "SRC:DST" staged files bound over DST
+	// BindFrom are read-write file mounts (Apple container): files in a
+	// shared parent directory bound over DST, applied before the read-only
+	// overlays so those win where they overlap. Detach are those shared
+	// directories (under SharesDir), unmounted right after the binds so
+	// sessions see the files and not their siblings.
+	BindFrom []string // "SRC:DST"
+	Detach   []string
 	// Hostname is set by _init before the privilege drop. Apple container
 	// has no --hostname, so this gives the guest the name podman's
 	// --hostname gives a Linux sandbox. Empty leaves the hostname alone.
@@ -101,8 +108,18 @@ func (o Options) Validate() error {
 		}
 	}
 	for _, s := range o.RoBindFrom {
-		if _, _, err := SplitRoBindFrom(s); err != nil {
+		if _, _, err := SplitBindFrom("ro-bind-from", s); err != nil {
 			return err
+		}
+	}
+	for _, s := range o.BindFrom {
+		if _, _, err := SplitBindFrom("bind-from", s); err != nil {
+			return err
+		}
+	}
+	for _, d := range o.Detach {
+		if filepath.Clean(d) != d || filepath.Dir(d) != SharesDir {
+			return fmt.Errorf("--detach %q: want a directory directly under %s", d, SharesDir)
 		}
 	}
 	switch {
@@ -118,6 +135,10 @@ func (o Options) Validate() error {
 	}
 	return nil
 }
+
+// SharesDir holds the shared parent directories of read-write file mounts
+// (Apple container); --detach unmounts only directories directly in it.
+const SharesDir = "/run/asb-shares"
 
 // ExitMarker starts _init's last log line on Apple container, whose CLI does
 // not report a stopped container's exit code. Only PID 1 writes the init
