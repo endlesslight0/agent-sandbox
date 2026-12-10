@@ -1026,6 +1026,40 @@ func TestAppleReadOnlyFileMount(t *testing.T) {
 	}
 }
 
+// A sandbox that stopped (idle timeout) is replaced on the next run. Its
+// staged file mounts must be staged for the replacement, not removed with
+// the old container after being prepared for the new one.
+func TestAppleFileMountsSurviveIdleRestart(t *testing.T) {
+	srcDir, err := os.MkdirTemp(os.Getenv("HOME"), "asb-kube-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(srcDir) })
+	src := filepath.Join(srcDir, "kind.yaml")
+	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := openAppleConfig + "idle_timeout = \"6s\"\n" +
+		"mounts = [{ src = " + strconv.Quote(src) + ", dst = \"~/.kube/config\", ro = true }]\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	e.mustRun(e.root, "", "--", "true")
+	deadline := time.Now().Add(40 * time.Second)
+	for {
+		cs := e.containers()
+		if len(cs) == 1 && cs[0].Status.State == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sandbox still %+v after the idle timeout", cs)
+		}
+		time.Sleep(time.Second)
+	}
+	r := e.run(e.root, "", "--", "cat", os.Getenv("HOME")+"/.kube/config")
+	if r.code != 0 || r.stdout != "apiVersion: v1\n" {
+		t.Errorf("after idle restart: exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
 func TestAppleCachesAndHomeSeed(t *testing.T) {
 	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig+"caches = [\"go\"]\n")
 	seedDir := filepath.Join(e.cfgHome, "agent-sandbox", "home")

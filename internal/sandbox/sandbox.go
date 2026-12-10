@@ -65,6 +65,12 @@ type Sandbox struct {
 	// only their names enter argv. Podman leaves this empty.
 	SessionEnv []string
 
+	// Stage, if set, prepares host files a new container mounts (Apple's
+	// staged file mounts). It runs only when a container is about to start,
+	// after any previous one and its staged files are gone, so a running
+	// container's mounts never change under it.
+	Stage func() error
+
 	ensured bool // Ensure ran; Exec does not repeat it
 }
 
@@ -192,6 +198,12 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 	}
 	if err := s.ensureVolumes(ctx); err != nil {
 		return err
+	}
+	if s.Stage != nil {
+		if err := s.Stage(); err != nil {
+			s.removeStaged()
+			return err
+		}
 	}
 	if err := s.Engine.Run(ctx, engine.RunSpec{Args: s.RunArgv}); err != nil {
 		return fmt.Errorf("starting the sandbox: %w", err)

@@ -215,6 +215,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	var guestOverlaid []string
 	var sessionEnv []string
 	var secretNames []string
+	var stage func() error
 	if runtime.GOOS == "darwin" && hasSecrets {
 		vars, err := config.ReadEnvFile(p.SecretsFile())
 		if err != nil {
@@ -254,8 +255,11 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if err := applecontainer.PrepareStaged(p.DataDir, container, lowered.Staged); err != nil {
-			return 1, fmt.Errorf("staging read-only file mounts: %w", err)
+		stage = func() error {
+			if err := applecontainer.PrepareStaged(p.DataDir, container, lowered.Staged); err != nil {
+				return fmt.Errorf("staging file mounts: %w", err)
+			}
+			return nil
 		}
 		runArgv, cfgHash = lowered.Args, lowered.Hash
 		guestOverlaid = slices.Clone(binds.Ro)
@@ -315,6 +319,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		ConfigHash:   cfgHash,
 		Replace:      o.Replace,
 		SessionEnv:   sessionEnv,
+		Stage:        stage,
 	}
 	if err := sb.Ensure(ctx); err != nil {
 		return 1, err

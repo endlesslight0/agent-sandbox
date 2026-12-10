@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -189,6 +190,51 @@ func TestExecUnknownExitPrintsLogs(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "stopped without reporting an exit code") || !strings.Contains(log.String(), "nftables") {
 		t.Errorf("logs of the stopped container not printed: %q", log.String())
+	}
+}
+
+// Staging (Apple's file mounts) happens for the container about to start:
+// after the previous one and its staged files are removed, and not at all
+// for a running container, whose mounts must not change under it.
+func TestStageRunsJustBeforeTheNewContainer(t *testing.T) {
+	for _, state := range []string{"", "exited", "running"} {
+		s, f, _ := newSandbox(t, &world{state: state})
+		staged := -1 // number of engine calls made when Stage ran
+		s.Stage = func() error {
+			staged = len(f.Calls())
+			return nil
+		}
+		if _, err := s.Exec(context.Background(), execArgv); err != nil {
+			t.Fatal(err)
+		}
+		if state == "running" {
+			if staged != -1 {
+				t.Error("staged for a running container")
+			}
+			continue
+		}
+		if staged == -1 {
+			t.Fatalf("state %q: not staged", state)
+		}
+		for i, c := range f.Calls() {
+			switch {
+			case c[0] == "rm" && i >= staged:
+				t.Errorf("state %q: removed the old container after staging", state)
+			case c[0] == "run" && c[1] == "-d" && i < staged:
+				t.Errorf("state %q: started the container before staging", state)
+			}
+		}
+	}
+}
+
+func TestStageFailureStopsTheStart(t *testing.T) {
+	s, f, _ := newSandbox(t, &world{})
+	s.Stage = func() error { return errors.New("other volume") }
+	if _, err := s.Exec(context.Background(), execArgv); err == nil || !strings.Contains(err.Error(), "other volume") {
+		t.Errorf("Exec = %v", err)
+	}
+	if n := len(f.CallsWith("run", "-d")); n != 0 {
+		t.Error("started a container after staging failed")
 	}
 }
 
