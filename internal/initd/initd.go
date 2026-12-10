@@ -56,6 +56,9 @@ type Options struct {
 	// has no --hostname, so this gives the guest the name podman's
 	// --hostname gives a Linux sandbox. Empty leaves the hostname alone.
 	Hostname string
+	// VmnetGateway is the gateway of the sandbox's own Apple container
+	// network, the vmnet profile's only DNS forwarder (required there).
+	VmnetGateway string
 
 	ReadyFile  string        // default ReadyFile
 	ProcDir    string        // default /proc
@@ -101,6 +104,14 @@ func (o Options) Validate() error {
 		if _, _, err := SplitRoBindFrom(s); err != nil {
 			return err
 		}
+	}
+	switch {
+	case o.Profile == "vmnet":
+		if a, err := netip.ParseAddr(o.VmnetGateway); err != nil || !a.Is4() {
+			return fmt.Errorf("--vmnet-gateway %q: the vmnet profile needs the network's IPv4 gateway", o.VmnetGateway)
+		}
+	case o.VmnetGateway != "":
+		return fmt.Errorf("--vmnet-gateway is only for the vmnet profile")
 	}
 	if o.Hostname != "" && !hostnameRE.MatchString(o.Hostname) {
 		return fmt.Errorf("--hostname %q: want a DNS label (lowercase letters, digits and '-', at most 63)", o.Hostname)

@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=61c95e97116a3007c3cae0676a2205dbc4197b92607e9ccc64162be5323e576d
+agent-sandbox.config=232c986d31b05ba3d8aa24aee5aaa7a66eab8db0ef8914b89c8304309d97dc72
 --label
 agent-sandbox.git-mode=ro
 --label
@@ -37,7 +37,7 @@ DAC_OVERRIDE
 --ulimit
 nproc=4096
 --network
-default
+asb-proj-1a2b3c4d-default
 --mount
 type=bind,source=/Users/u/src/proj,target=/Users/u/src/proj
 --mount
@@ -60,3 +60,4 @@ _init
 --uid=502
 --net-profile=vmnet
 --hostname=asb-proj
+--vmnet-gateway=192.168.65.1

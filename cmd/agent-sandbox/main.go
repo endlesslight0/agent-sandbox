@@ -265,6 +265,7 @@ func newPID1Cmd(code *int) *cobra.Command {
 	cmd.Flags().StringArrayVar(&o.RoBinds, "ro-bind", nil, "guest path remounted read-only before the privilege drop")
 	cmd.Flags().StringArrayVar(&o.RoBindFrom, "ro-bind-from", nil, "SRC:DST, bind a staged read-only file over DST before the privilege drop")
 	cmd.Flags().StringVar(&o.Hostname, "hostname", "", "guest hostname, set before the privilege drop (Apple container)")
+	cmd.Flags().StringVar(&o.VmnetGateway, "vmnet-gateway", "", "gateway of the sandbox's Apple container network, its only DNS forwarder")
 	return cmd
 }
 

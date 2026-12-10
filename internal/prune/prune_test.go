@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
@@ -226,5 +227,67 @@ func TestMakeIgnoresMismatchedRoot(t *testing.T) {
 	p := Make(inv, Options{Kinds: Kinds{Volumes: true}, Scope: ScopeOrphaned, Exists: exists})
 	if len(p.Remove) != 0 || len(p.Unknown) != 1 {
 		t.Errorf("plan = %+v", p)
+	}
+}
+
+func net(root, name string) engine.Network {
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	return engine.Network{Name: "asb-" + p.ID + "-" + name, Labels: labels.Network(p, name)}
+}
+
+// Apple container sandboxes each have a network named after the container.
+// It goes with its container, after it; one left without a container (a
+// crash between the two removals) goes too. A container that stays keeps
+// its network, without listing it.
+func TestMakeNetworks(t *testing.T) {
+	inv := inventory()
+	inv.Networks = []engine.Network{
+		net(liveRoot, "default"), net(liveRoot, "dev"), net(liveRoot, "old"),
+		net(goneRoot, "default"),
+		{Name: "someone-else", Labels: map[string]string{"x": "y"}},
+	}
+	for _, tc := range []struct {
+		name   string
+		opts   Options
+		remove []string
+		keep   []string
+	}{
+		{
+			name:   "project: running sandbox keeps its network",
+			opts:   Options{Kinds: Kinds{Containers: true}, ProjectID: live},
+			remove: []string{"container asb-" + live + "-dev", "network asb-" + live + "-dev", "network asb-" + live + "-old"},
+			keep:   []string{"container asb-" + live + "-default: running; --force stops it, ending its sessions"},
+		},
+		{
+			name: "project forced",
+			opts: Options{Kinds: Kinds{Containers: true}, ProjectID: live, Force: true},
+			remove: []string{
+				"container asb-" + live + "-default [stop]", "container asb-" + live + "-dev",
+				"network asb-" + live + "-default", "network asb-" + live + "-dev", "network asb-" + live + "-old",
+			},
+		},
+		{
+			name:   "orphaned",
+			opts:   Options{Kinds: Kinds{Containers: true}, Scope: ScopeOrphaned},
+			remove: []string{"container asb-" + gone + "-default", "network asb-" + gone + "-default"},
+		},
+		{
+			name:   "volumes only: networks untouched",
+			opts:   Options{Kinds: Kinds{Volumes: true}, Scope: ScopeOrphaned},
+			remove: []string{},
+			keep: []string{
+				"volume asb-" + gone + "-go-mod: a sandbox of this project still exists; prune containers too",
+				"volume asb-" + gone + "-home: a sandbox of this project still exists; prune containers too",
+			},
+		},
+	} {
+		tc.opts.Exists = exists
+		p := Make(inv, tc.opts)
+		if diff := cmp.Diff(tc.remove, render(p.Remove)); diff != "" {
+			t.Errorf("%s: remove (-want +got):\n%s", tc.name, diff)
+		}
+		if diff := cmp.Diff(append([]string{}, tc.keep...), render(p.Keep)); diff != "" {
+			t.Errorf("%s: keep (-want +got):\n%s", tc.name, diff)
+		}
 	}
 }

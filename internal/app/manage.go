@@ -184,6 +184,10 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	if len(c.Names) > 0 {
 		name = c.Names[0]
 	}
+	// Apple container: the sandbox's own network, named after it.
+	if err := e.pm.NetworkRemove(ctx, name); err != nil {
+		return err
+	}
 	return engine.RemoveStaged(e.paths.DataDir, name)
 }
 

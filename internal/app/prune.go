@@ -140,6 +140,9 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 	if inv.Volumes, err = e.pm.ListVolumes(ctx, labels.Owned()); err != nil {
 		return inv, err
 	}
+	if inv.Networks, err = e.pm.ListNetworks(ctx, labels.Owned()); err != nil {
+		return inv, err
+	}
 	if inv.Images, err = e.pm.ListImages(ctx); err != nil {
 		return inv, err
 	}
@@ -194,6 +197,8 @@ func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 			return err
 		}
 		return engine.RemoveStaged(e.paths.DataDir, it.Name)
+	case prune.Network:
+		return e.pm.NetworkRemove(ctx, it.Ref)
 	case prune.Volume:
 		return e.pm.VolumeRemoveUnused(ctx, it.Ref)
 	case prune.Image:

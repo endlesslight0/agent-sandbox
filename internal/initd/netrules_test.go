@@ -122,6 +122,7 @@ func TestAllowlistRulesGolden(t *testing.T) {
 func TestRestrictedRulesVMNetDNS(t *testing.T) {
 	in := NetInputs{
 		Profile:   "vmnet",
+		Gateway:   netip.MustParseAddr("192.168.64.1"),
 		Resolvers: addrs("192.168.64.1", "192.168.18.1", "192.168.64.1"),
 		OnLink:    mustPrefixes("192.168.64.0/24", "2001:db8:1:2::/64"),
 	}
@@ -157,6 +158,7 @@ func TestRestrictedRulesVMNetDNS(t *testing.T) {
 func vmnetInputs() NetInputs {
 	return NetInputs{
 		Profile:   "vmnet",
+		Gateway:   netip.MustParseAddr("192.168.64.1"),
 		Resolvers: addrs("192.168.64.1"),
 		OnLink: mustPrefixes(
 			"192.168.64.0/24",
@@ -189,4 +191,30 @@ func TestAllowlistRulesGoldenVMNet(t *testing.T) {
 		t.Fatal(err)
 	}
 	golden(t, "allowlist-vmnet", Render(rules))
+}
+
+// Each Apple sandbox has its own network, so the DNS forwarder is that
+// network's gateway (passed by the host), not a fixed address. The resolver
+// must be that gateway; a missing or different gateway fails closed.
+func TestRestrictedRulesVMNetOwnNetwork(t *testing.T) {
+	in := NetInputs{
+		Profile:   "vmnet",
+		Gateway:   netip.MustParseAddr("192.168.65.1"),
+		Resolvers: addrs("192.168.65.1"),
+		OnLink:    mustPrefixes("192.168.65.0/24"),
+	}
+	rules, err := RestrictedRules(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "restricted-vmnet-own-network", Render(rules))
+	for name, bad := range map[string]NetInputs{
+		"no gateway":           {Profile: "vmnet", Resolvers: addrs("192.168.65.1"), OnLink: in.OnLink},
+		"resolver not gateway": {Profile: "vmnet", Gateway: in.Gateway, Resolvers: addrs("192.168.64.1"), OnLink: in.OnLink},
+		"ipv6 gateway":         {Profile: "vmnet", Gateway: netip.MustParseAddr("fd00::1"), Resolvers: addrs("fd00::1"), OnLink: in.OnLink},
+	} {
+		if _, err := RestrictedRules(bad); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }

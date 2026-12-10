@@ -243,7 +243,13 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		in.Command = applecontainer.InitCommand(cfg, uid, hostAddrs, project.Hostname(proj.Root), binds)
+		// The sandbox's own network outlives its container (a replaced
+		// container reuses it); stop and prune remove it.
+		gateway, err := e.pm.EnsureNetwork(ctx, container, labels.Network(proj, o.Name))
+		if err != nil {
+			return 1, err
+		}
+		in.Command = applecontainer.InitCommand(cfg, uid, hostAddrs, project.Hostname(proj.Root), gateway, binds)
 		lowered, _, err := applecontainer.Lower(in)
 		if err != nil {
 			return 1, err

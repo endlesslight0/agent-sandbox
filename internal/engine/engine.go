@@ -48,6 +48,12 @@ type Runner interface {
 	Stream(ctx context.Context, stdio Stdio, args ...string) (int, error)
 }
 
+// Network is one sandbox network (Apple container only).
+type Network struct {
+	Name   string
+	Labels map[string]string
+}
+
 // ExitUnknown is a stopped container's ExitCode when the engine cannot tell
 // it: Apple container reads it from _init's last log line, which a killed
 // _init never writes. Podman always reports the code.
@@ -129,6 +135,15 @@ type Engine interface {
 	VolumeRemove(ctx context.Context, name string) error
 	VolumeRemoveUnused(ctx context.Context, name string) error
 	ListVolumes(ctx context.Context, labels map[string]string) ([]Volume, error)
+
+	// EnsureNetwork creates the sandbox's own network if it is missing and
+	// returns its IPv4 gateway. Apple container needs one network per
+	// sandbox for the isolation pasta gives each Linux sandbox; podman
+	// returns "" and creates nothing.
+	EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, error)
+	// NetworkRemove removes a sandbox network; a missing one is not an error.
+	NetworkRemove(ctx context.Context, name string) error
+	ListNetworks(ctx context.Context, labels map[string]string) ([]Network, error)
 
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
 	Run(ctx context.Context, spec RunSpec) error

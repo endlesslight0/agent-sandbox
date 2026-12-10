@@ -106,7 +106,10 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 		"--memory", in.Resources.Memory,
 		"--cpus", strconv.FormatFloat(in.Resources.CPUs, 'f', -1, 64),
 		"--ulimit", "nproc="+strconv.Itoa(in.Resources.PIDs),
-		"--network", "default",
+		// Its own network, named after the container (EnsureNetwork), as
+		// pasta gives each Linux sandbox its own namespace: sandboxes cannot
+		// reach each other or Apple's builder VM on the default network.
+		"--network", in.Container,
 	)
 	var out RunArgs
 	var binds GuestBinds
@@ -268,11 +271,12 @@ func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string
 }
 
 // InitCommand is the Apple container's PID 1: the staged binary's _init plus
-// the guest-side read-only binds (spec 3.2) and the hostname, which Apple's
-// CLI cannot set (podman's --hostname does it on Linux).
-func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname string, binds GuestBinds) []string {
+// the guest-side read-only binds (spec 3.2), the hostname, which Apple's
+// CLI cannot set (podman's --hostname does it on Linux), and the gateway of
+// the sandbox's own network, its DNS forwarder.
+func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname, gateway string, binds GuestBinds) []string {
 	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
-	cmd = append(cmd, "--net-profile=vmnet", "--hostname="+hostname)
+	cmd = append(cmd, "--net-profile=vmnet", "--hostname="+hostname, "--vmnet-gateway="+gateway)
 	for _, p := range binds.Ro {
 		cmd = append(cmd, "--ro-bind="+p)
 	}

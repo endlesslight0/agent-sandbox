@@ -351,3 +351,17 @@ func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (in
 func (c Client) ReadyArgs(container string) []string {
 	return []string{"exec", container, "test", "-s", initd.ReadyFile}
 }
+
+// EnsureNetwork implements engine.Engine. pasta gives every container its
+// own network namespace, so there is nothing to create.
+func (c Client) EnsureNetwork(context.Context, string, map[string]string) (string, error) {
+	return "", nil
+}
+
+// NetworkRemove implements engine.Engine; podman sandboxes have no network.
+func (c Client) NetworkRemove(context.Context, string) error { return nil }
+
+// ListNetworks implements engine.Engine; podman sandboxes have no network.
+func (c Client) ListNetworks(context.Context, map[string]string) ([]engine.Network, error) {
+	return nil, nil
+}

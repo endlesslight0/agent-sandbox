@@ -44,8 +44,12 @@ const (
 // NetInputs are what _init reads from the container before building rules.
 type NetInputs struct {
 	// Profile selects the DNS forwarder: "" or "pasta" on Linux (169.254/16),
-	// "vmnet" on macOS (the gateway, 192.168.64.1).
-	Profile    string
+	// "vmnet" on macOS (Gateway).
+	Profile string
+	// Gateway is the vmnet profile's DNS forwarder: the gateway (the Mac) of
+	// the sandbox's own Apple container network, passed by the host
+	// (--vmnet-gateway). Unused by other profiles.
+	Gateway    netip.Addr
 	Resolvers  []netip.Addr   // nameservers from /etc/resolv.conf
 	OnLink     []netip.Prefix // prefixes of every interface except lo
 	AllowCIDRs []netip.Prefix // allow_cidrs
@@ -100,11 +104,6 @@ var privateSet = mustPrefixes(
 
 // pastaDNS is where pasta forwards DNS; only resolvers in it are reachable.
 var pastaDNS = netip.MustParsePrefix("169.254.0.0/16")
-
-// vmnetGateway is the Mac's address on vmnet's default network; it is also
-// the DNS forwarder. Containers reach each other on 192.168.64.0/24, so only
-// port 53 to this address is accepted before the private-range rejects.
-var vmnetGateway = netip.MustParseAddr("192.168.64.1")
 
 // ndpTypes are the ICMPv6 neighbor discovery messages IPv6 needs to work.
 // Dropping ff00::/8 and fe80::/10 would otherwise block them. They cannot
@@ -170,13 +169,19 @@ func dnsForwarders(in NetInputs) ([]netip.Addr, error) {
 			return nil, fmt.Errorf("no link-local nameserver (pasta's DNS forwarder) in resolv.conf among %v", in.Resolvers)
 		}
 	case "vmnet":
+		// The gateway of the sandbox's own network is the Mac and the DNS
+		// forwarder. Only port 53 to it is accepted before the private-range
+		// rejects, which also cover the rest of the network.
+		if !in.Gateway.IsValid() || !in.Gateway.Is4() {
+			return nil, fmt.Errorf("the vmnet profile needs the network's IPv4 gateway, got %v", in.Gateway)
+		}
 		for _, r := range in.Resolvers {
-			if r == vmnetGateway && !slices.Contains(dns, r) {
+			if r == in.Gateway && !slices.Contains(dns, r) {
 				dns = append(dns, r)
 			}
 		}
 		if len(dns) == 0 {
-			return nil, fmt.Errorf("no vmnet gateway nameserver (%s) in resolv.conf among %v", vmnetGateway, in.Resolvers)
+			return nil, fmt.Errorf("no vmnet gateway nameserver (%s) in resolv.conf among %v", in.Gateway, in.Resolvers)
 		}
 	default:
 		return nil, fmt.Errorf("unknown network profile %q", in.Profile)

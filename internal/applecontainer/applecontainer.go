@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -518,4 +520,159 @@ func (c Client) SessionCount(ctx context.Context, nameOrID string) (int, error) 
 		return 0, fmt.Errorf("parsing _sessions output %q: %w", strings.TrimSpace(string(out)), err)
 	}
 	return n, nil
+}
+
+// networkTimeout bounds every `container network` call. Apple's network
+// helper can wedge (for example when vmnet's address pool is exhausted) and
+// then blocks every network operation without a timeout.
+const networkTimeout = 15 * time.Second
+
+// networkPoll and networkSettle pace the wait for a parallel create.
+var networkPoll, networkSettle = 100 * time.Millisecond, networkTimeout
+
+// vmnetPool is vmnet's automatic NAT pool. Networks created without
+// --subnet take /24s from it: 64 in all, the default network included. A
+// network beyond that does not fail; Apple's helper hangs.
+var vmnetPool = netip.MustParsePrefix("192.168.64.0/18")
+
+const vmnetPoolSize = 64
+
+type networkJSON struct {
+	ID            string `json:"id"`
+	Configuration struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"configuration"`
+	Status struct {
+		IPv4Gateway string `json:"ipv4Gateway"`
+		IPv4Subnet  string `json:"ipv4Subnet"`
+	} `json:"status"`
+}
+
+// networkOutput runs a `container network` subcommand with networkTimeout.
+func (c Client) networkOutput(ctx context.Context, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, networkTimeout)
+	defer cancel()
+	out, err := c.R.Output(ctx, append([]string{"network"}, args...)...)
+	if ctx.Err() == context.DeadlineExceeded {
+		name := args[len(args)-1]
+		return out, fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
+			"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
+			args[0], networkTimeout, os.Getuid(), name)
+	}
+	return out, err
+}
+
+// inspectNetwork returns the network, or ok=false if it does not exist.
+func (c Client) inspectNetwork(ctx context.Context, name string) (networkJSON, bool, error) {
+	out, err := c.networkOutput(ctx, "inspect", name)
+	var ee *engine.ExitError
+	if errors.As(err, &ee) && ee.Code == 1 && strings.Contains(ee.Stderr, "not found") {
+		return networkJSON{}, false, nil
+	}
+	if err != nil {
+		return networkJSON{}, false, err
+	}
+	var ns []networkJSON
+	if err := json.Unmarshal(out, &ns); err != nil {
+		return networkJSON{}, false, fmt.Errorf("parsing container network inspect output: %w", err)
+	}
+	if len(ns) != 1 {
+		return networkJSON{}, false, fmt.Errorf("container network inspect %s: %d results", name, len(ns))
+	}
+	return ns[0], true, nil
+}
+
+func (c Client) listNetworks(ctx context.Context) ([]networkJSON, error) {
+	out, err := c.networkOutput(ctx, "list", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	var ns []networkJSON
+	if err := json.Unmarshal(out, &ns); err != nil {
+		return nil, fmt.Errorf("parsing container network list output: %w", err)
+	}
+	return ns, nil
+}
+
+// EnsureNetwork implements engine.Engine.
+func (c Client) EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, error) {
+	n, ok, err := c.inspectNetwork(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		all, err := c.listNetworks(ctx)
+		if err != nil {
+			return "", err
+		}
+		inPool := 0
+		for _, n := range all {
+			if p, err := netip.ParsePrefix(n.Status.IPv4Subnet); err == nil && vmnetPool.Overlaps(p) {
+				inPool++
+			}
+		}
+		if inPool >= vmnetPoolSize {
+			return "", fmt.Errorf("the Apple container network pool is full (%d networks in %s); "+
+				"remove unused sandboxes with `agent-sandbox prune` or `agent-sandbox stop`", inPool, vmnetPool)
+		}
+		args := []string{"create"}
+		for _, k := range slices.Sorted(maps.Keys(labels)) {
+			args = append(args, "--label", k+"="+labels[k])
+		}
+		_, createErr := c.networkOutput(ctx, append(args, name)...)
+		// A parallel invocation may have created it first: then it exists.
+		// While that create is still running, ours fails with "pending
+		// operation" and inspect says "not found" for a moment longer.
+		pending := createErr != nil && strings.Contains(createErr.Error(), "has a pending operation")
+		deadline := time.Now().Add(networkSettle)
+		for {
+			if n, ok, err = c.inspectNetwork(ctx, name); err != nil {
+				return "", err
+			}
+			if ok || !pending || time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(networkPoll):
+			}
+		}
+		if !ok {
+			if createErr != nil {
+				return "", fmt.Errorf("creating network %s: %w", name, createErr)
+			}
+			return "", fmt.Errorf("network %s missing after create", name)
+		}
+	}
+	gw, err := netip.ParseAddr(n.Status.IPv4Gateway)
+	if err != nil || !gw.Is4() {
+		return "", fmt.Errorf("network %s has no IPv4 gateway (%q)", name, n.Status.IPv4Gateway)
+	}
+	return gw.String(), nil
+}
+
+// NetworkRemove implements engine.Engine. Apple's delete exits 1 both for a
+// missing network and one still in use, so existence is checked first.
+func (c Client) NetworkRemove(ctx context.Context, name string) error {
+	if _, ok, err := c.inspectNetwork(ctx, name); err != nil || !ok {
+		return err
+	}
+	_, err := c.networkOutput(ctx, "delete", name)
+	return err
+}
+
+// ListNetworks implements engine.Engine. Apple's list has no --filter.
+func (c Client) ListNetworks(ctx context.Context, want map[string]string) ([]engine.Network, error) {
+	all, err := c.listNetworks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []engine.Network
+	for _, n := range all {
+		if matches(n.Configuration.Labels, want) {
+			out = append(out, engine.Network{Name: n.ID, Labels: n.Configuration.Labels})
+		}
+	}
+	return out, nil
 }

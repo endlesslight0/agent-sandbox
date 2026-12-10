@@ -48,6 +48,7 @@ const (
 	Container Kind = "container"
 	Volume    Kind = "volume"
 	Image     Kind = "image"
+	Network   Kind = "network"   // an Apple container sandbox's own network
 	Trust     Kind = "trust"     // trust record: the approved snapshot and its hash
 	Findings  Kind = "findings"  // post-session scan findings
 	Worktrees Kind = "worktrees" // a project's worktree dir: listed, never removed
@@ -64,6 +65,7 @@ type Dir struct {
 type Inventory struct {
 	Containers []engine.Container // every container matching labels.Owned
 	Volumes    []engine.Volume    // every volume matching labels.Owned
+	Networks   []engine.Network   // every network matching labels.Owned (Apple container)
 	Images     []engine.Image     // every local image
 	Dirs       []Dir
 }
@@ -93,7 +95,7 @@ type Item struct {
 
 // Plan is the outcome of Make.
 type Plan struct {
-	Remove []Item // in removal order: containers, volumes, images, state
+	Remove []Item // in removal order: containers, networks, volumes, images, state
 	Keep   []Item // selected but staying, with a reason
 	// Unknown are project IDs whose root is not recorded on anything left
 	// of them. ScopeOrphaned cannot tell whether they still exist, so it
@@ -136,6 +138,7 @@ func Make(inv Inventory, o Options) Plan {
 	// Containers. The ones that stay keep their project's volumes, and
 	// images count as in use until every container using them is removed.
 	remaining := map[string]int{} // project ID -> containers that stay
+	staying := map[string]bool{}  // names of containers that stay
 	removedFrom := map[string]int{}
 	for _, c := range sortedBy(inv.Containers, func(c engine.Container) string { return containerName(c) }) {
 		id := c.Labels[labels.ProjectID]
@@ -147,14 +150,29 @@ func Make(inv Inventory, o Options) Plan {
 		switch {
 		case !o.Containers:
 			remaining[id]++
+			staying[containerName(c)] = true
 		case active && !o.Force:
 			it.Reason = c.State + "; --force stops it, ending its sessions"
 			p.Keep = append(p.Keep, it)
 			remaining[id]++
+			staying[containerName(c)] = true
 		default:
 			it.Stop = active
 			p.Remove = append(p.Remove, it)
 			removedFrom[imageKey(c.Labels[labels.ImageID])]++
+		}
+	}
+
+	// Networks go with their container (same name), after it, and so do
+	// networks whose container is already gone. A staying container keeps
+	// its network; that needs no listing.
+	if o.Containers {
+		for _, n := range sortedBy(inv.Networks, func(n engine.Network) string { return n.Name }) {
+			id := n.Labels[labels.ProjectID]
+			if !selected(id) || staying[n.Name] {
+				continue
+			}
+			p.Remove = append(p.Remove, item(Network, n.Name, n.Name, id))
 		}
 	}
 
@@ -268,6 +286,9 @@ func projectRoots(inv Inventory) map[string]string {
 	}
 	for _, v := range inv.Volumes {
 		add(v.Labels)
+	}
+	for _, n := range inv.Networks {
+		add(n.Labels)
 	}
 	for _, img := range inv.Images {
 		add(img.Labels)

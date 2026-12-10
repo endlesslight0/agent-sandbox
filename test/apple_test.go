@@ -99,6 +99,9 @@ func (e *appleEnv) cleanup() {
 			_ = exec.Command("container", "delete", "--force", c.ID).Run()
 		}
 	}
+	for _, n := range e.networks() {
+		_ = exec.Command("container", "network", "delete", n).Run()
+	}
 	var vs []struct {
 		Configuration struct {
 			Name   string            `json:"name"`
@@ -448,8 +451,16 @@ func hostServer(t *testing.T, bind string) (int, func()) {
 // server and returns its address.
 func peerServer(t *testing.T) string {
 	t.Helper()
+	addr, _ := peerServerOn(t, "default")
+	return addr
+}
+
+// peerServerOn is peerServer on the given network; it also returns the
+// peer's name, so a test can remove it before the network.
+func peerServerOn(t *testing.T, network string) (string, string) {
+	t.Helper()
 	name := fmt.Sprintf("asb-it-peer-%d", time.Now().UnixNano())
-	if out, err := exec.Command("container", "run", "-d", "--name", name,
+	if out, err := exec.Command("container", "run", "-d", "--name", name, "--network", network,
 		"python:3.12-slim", "python", "-m", "http.server", "8080", "--bind", "0.0.0.0").CombinedOutput(); err != nil {
 		t.Fatalf("peer container: %v\n%s", err, out)
 	}
@@ -478,13 +489,13 @@ func peerServer(t *testing.T) string {
 			probe := exec.Command("container", "exec", name, "python", "-c",
 				"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=2)")
 			if probe.Run() == nil {
-				return addr
+				return addr, name
 			}
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	t.Fatalf("peer %s never answered on %s:8080", name, addr)
-	return ""
+	return "", ""
 }
 
 // curlCode is a shell fragment printing "name=<http code>" on success and
@@ -514,7 +525,7 @@ func TestAppleRestrictedNetwork(t *testing.T) {
 	var lanIP string
 	var closeLAN func()
 	for _, p := range hostAddrs(t) {
-		if p.Addr().Is4() && !p.Addr().IsLoopback() && !p.Contains(netip.MustParseAddr("192.168.64.1")) {
+		if p.Addr().Is4() && !p.Addr().IsLoopback() && !vmnetPool.Overlaps(p) {
 			if port, closeFn, err := tryHostServer(p.Addr().String()); err == nil {
 				lanPort, lanIP, closeLAN = port, p.Addr().String(), closeFn
 				break
@@ -537,7 +548,7 @@ func TestAppleRestrictedNetwork(t *testing.T) {
 	}
 
 	script := curlCode("https", "https://example.com", "-m 15") + "\n" +
-		curlProbe("gw", fmt.Sprintf("http://192.168.64.1:%d/", gwPort), "-m 3") + "\n" +
+		curlProbe("gw", fmt.Sprintf("http://'\"$gw\"':%d/", gwPort), "-m 3") + "\n" +
 		curlCode("peer", fmt.Sprintf("http://%s:8080/", peer), "-m 5")
 	if lanPort != 0 {
 		script += "\n" + curlCode("lan", fmt.Sprintf("http://%s:%d/", lanIP, lanPort), "-m 3")
@@ -545,7 +556,7 @@ func TestAppleRestrictedNetwork(t *testing.T) {
 	if ula != "" {
 		script += "\n" + curlCode("ula", "http://"+ula+"/", "-m 3", "-g")
 	}
-	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	got := e.mustRun(e.root, "", "--", "sh", "-c", ownGateway+script)
 	if !strings.HasPrefix(got, "https=200\n") || !strings.Contains(got, "peer=blocked\n") {
 		t.Errorf("restricted network:\n%s", got)
 	}
@@ -588,13 +599,68 @@ func TestAppleOpenNetwork(t *testing.T) {
 	// the restricted-mode gateway assertion meaningful.
 	script := curlCode("https", "https://example.com", "-m 15") + "\n" +
 		curlCode("peer", fmt.Sprintf("http://%s:8080/", peer), "-m 5") + "\n" +
-		curlProbe("gw", fmt.Sprintf("http://192.168.64.1:%d/", gwPort), "-m 3")
-	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
-	if !strings.HasPrefix(got, "https=200\npeer=200\n") {
+		curlProbe("gw", fmt.Sprintf("http://'\"$gw\"':%d/", gwPort), "-m 3")
+	got := e.mustRun(e.root, "", "--", "sh", "-c", ownGateway+script)
+	// The peer is on the default network: each sandbox has its own, so even
+	// open mode cannot reach other containers, as on Linux.
+	if !strings.HasPrefix(got, "https=200\npeer=blocked\n") {
 		t.Errorf("open network:\n%s", got)
 	}
 	if !strings.Contains(got, "gw_rc=52\n") && !strings.Contains(got, "gw_rc=56\n") {
 		t.Errorf("gateway did not show vmnet's accept-then-close in open mode:\n%s", got)
+	}
+}
+
+// ownGateway sets $gw to the sandbox network's gateway (the Mac), which is
+// also its nameserver.
+const ownGateway = "gw=$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)\n"
+
+// vmnetPool is where Apple container allocates sandbox networks.
+var vmnetPool = netip.MustParsePrefix("192.168.64.0/18")
+
+// networks lists the names of this project's Apple container networks.
+func (e *appleEnv) networks() []string {
+	var ns []struct {
+		ID            string `json:"id"`
+		Configuration struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"configuration"`
+	}
+	out, _ := exec.Command("container", "network", "list", "--format", "json").Output()
+	_ = json.Unmarshal(out, &ns)
+	var mine []string
+	for _, n := range ns {
+		if n.Configuration.Labels[labels.ProjectID] == e.id {
+			mine = append(mine, n.ID)
+		}
+	}
+	return mine
+}
+
+// Each sandbox has its own network, as pasta gives each Linux sandbox its
+// own namespace. A server next to sandbox A (a stand-in for A, on A's
+// network) is reachable from A and not from sandbox B. stop removes it.
+func TestAppleSandboxesHaveTheirOwnNetworks(t *testing.T) {
+	a, b := newAppleProject(t), newAppleProject(t)
+	a.mustRun(a.root, "", "--", "true")
+	name := project.ContainerName(a.id, "default")
+	if got := a.networks(); len(got) != 1 || got[0] != name {
+		t.Fatalf("networks of A = %q, want [%s]", got, name)
+	}
+	peer, peerName := peerServerOn(t, name)
+	probe := curlCode("peer", fmt.Sprintf("http://%s:8080/", peer), "-m 5")
+	if got := a.mustRun(a.root, "", "--", "sh", "-c", probe); got != "peer=200\n" {
+		t.Errorf("from A to its own network: %q", got)
+	}
+	if got := b.mustRun(b.root, "", "--", "sh", "-c", curlCode("https", "https://example.com", "-m 15")+"\n"+probe); got != "https=200\npeer=blocked\n" {
+		t.Errorf("from B to A's network: %q", got)
+	}
+	if out, err := exec.Command("container", "delete", "--force", peerName).CombinedOutput(); err != nil {
+		t.Fatalf("removing the peer: %v\n%s", err, out)
+	}
+	a.mustRun(a.root, "", "stop")
+	if got := a.networks(); len(got) != 0 {
+		t.Errorf("stop left networks %q", got)
 	}
 }
 
@@ -835,6 +901,9 @@ func TestApplePruneProject(t *testing.T) {
 	}
 	if vs := e.volumes(); len(vs) != 0 {
 		t.Errorf("volumes after prune --force = %q", vs)
+	}
+	if ns := e.networks(); len(ns) != 0 {
+		t.Errorf("networks after prune --force = %q", ns)
 	}
 	if is := e.projectImages(); len(is) != 0 {
 		t.Errorf("project images after prune --force = %q", is)

@@ -77,6 +77,12 @@ func Lookup(projectID, name string) map[string]string {
 	return map[string]string{ProjectID: projectID, Name: name}
 }
 
+// Network returns the labels of a sandbox's own network (Apple container),
+// which is named after its container.
+func Network(p project.Project, name string) map[string]string {
+	return map[string]string{Managed: ManagedValue, Project: p.Root, ProjectID: p.ID, Name: name}
+}
+
 // Volume returns the labels of a project's volumes. The root lets
 // prune --orphaned find the volumes of deleted projects.
 func Volume(p project.Project) map[string]string {

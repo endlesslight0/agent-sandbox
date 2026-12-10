@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=3d60063c60831377d5a06a4070a01d9877eead668e6c34b16f5ad15511c10425
+agent-sandbox.config=edebba14369a808afdad0b7dda0428b9479b3927a3afed987e4e6a0005fb4002
 --label
 agent-sandbox.git-mode=worktree
 --label
@@ -37,7 +37,7 @@ DAC_OVERRIDE
 --ulimit
 nproc=4096
 --network
-default
+asb-proj-1a2b3c4d-wt
 --mount
 type=bind,source=/Users/u/.local/share/agent-sandbox/worktrees/proj-1a2b3c4d/wt,target=/Users/u/.local/share/agent-sandbox/worktrees/proj-1a2b3c4d/wt
 --mount
@@ -72,3 +72,4 @@ _init
 --uid=502
 --net-profile=vmnet
 --hostname=asb-proj
+--vmnet-gateway=192.168.65.1

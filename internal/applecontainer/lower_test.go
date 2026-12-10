@@ -73,7 +73,7 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		Resources: cfg.Resources,
 		Plan:      plan,
 		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
-		Command:   applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), applecontainer.GuestBinds{}),
+		Command:   applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", applecontainer.GuestBinds{}),
 		DataDir:   dataDir,
 		Stat: func(path string) (bool, error) {
 			isDir, ok := kinds[path]
@@ -227,7 +227,7 @@ func TestLowerWorktree(t *testing.T) {
 			return isDir, nil
 		},
 	}
-	in.Command = applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), applecontainer.GuestBinds{})
+	in.Command = applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", applecontainer.GuestBinds{})
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
 		t.Fatal(err)
@@ -277,8 +277,25 @@ func TestPrepareStaged(t *testing.T) {
 // --hostname gives a Linux sandbox (asb-<project directory>).
 func TestInitCommandSetsLinuxHostname(t *testing.T) {
 	cfg := config.Defaults()
-	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", applecontainer.GuestBinds{})
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", "192.168.65.1", applecontainer.GuestBinds{})
 	if !slices.Contains(cmd, "--hostname=asb-my-project") {
 		t.Errorf("init command lacks --hostname: %q", cmd)
+	}
+}
+
+// Every sandbox runs on its own network, named after its container, and
+// _init gets that network's gateway as its only DNS forwarder.
+func TestLowerUsesTheSandboxNetwork(t *testing.T) {
+	_, in := lowerFixture(t, []string{".git", ".agent-sandbox"}, config.Defaults())
+	args, _, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(args.Args, "--network")
+	if i < 0 || args.Args[i+1] != in.Container {
+		t.Errorf("--network = %q, want the container name %q", args.Args, in.Container)
+	}
+	if !slices.Contains(in.Command, "--vmnet-gateway=192.168.65.1") {
+		t.Errorf("init command lacks --vmnet-gateway: %q", in.Command)
 	}
 }

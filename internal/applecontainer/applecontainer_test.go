@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -411,5 +412,173 @@ func TestPrunePlanFromAppleListing(t *testing.T) {
 	}
 	if len(plan.Keep) != 0 {
 		t.Errorf("keep = %+v", plan.Keep)
+	}
+}
+
+func networkJSON(name, subnet, gw string, labels string) string {
+	return `{"id":"` + name + `","configuration":{"name":"` + name + `","mode":"nat","labels":` + labels +
+		`},"status":{"ipv4Gateway":"` + gw + `","ipv4Subnet":"` + subnet + `"}}`
+}
+
+// Each sandbox gets its own network (as each Linux sandbox gets its own
+// pasta namespace). EnsureNetwork creates it once, with labels, and returns
+// its gateway for --vmnet-gateway.
+func TestEnsureNetworkCreatesOnceAndReturnsGateway(t *testing.T) {
+	created := false
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			if !created {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", `{"k":"v"}`) + "]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: "[" + networkJSON("default", "192.168.64.0/24", "192.168.64.1", `{}`) + "]"}
+		case args[0] == "network" && args[1] == "create":
+			created = true
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	ctx := context.Background()
+	for range 2 {
+		gw, err := client(f).EnsureNetwork(ctx, "asb-p-default", map[string]string{"k": "v", "a": "b"})
+		if err != nil || gw != "192.168.65.1" {
+			t.Fatalf("EnsureNetwork = %q, %v", gw, err)
+		}
+	}
+	creates := f.CallsWith("network", "create")
+	if len(creates) != 1 {
+		t.Fatalf("network create called %d times", len(creates))
+	}
+	want := []string{"network", "create", "--label", "a=b", "--label", "k=v", "asb-p-default"}
+	if diff := cmp.Diff(want, creates[0]); diff != "" {
+		t.Errorf("create argv (-want +got):\n%s", diff)
+	}
+}
+
+// vmnet's automatic pool (192.168.64.0/18) holds 64 /24s, default included.
+// A 65th network does not fail: Apple's helper hangs. Refuse before that.
+func TestEnsureNetworkRefusesWhenPoolIsFull(t *testing.T) {
+	var nets []string
+	for i := range 64 {
+		n := strconv.Itoa(64 + i)
+		nets = append(nets, networkJSON("n"+n, "192.168."+n+".0/24", "192.168."+n+".1", `{}`))
+	}
+	nets = append(nets, networkJSON("explicit", "10.250.1.0/24", "10.250.1.1", `{}`))
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		case "list":
+			return applecontainertest.Result{Out: "[" + strings.Join(nets, ",") + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	_, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", nil)
+	if err == nil || !strings.Contains(err.Error(), "agent-sandbox prune") {
+		t.Errorf("full pool: err = %v", err)
+	}
+	if len(f.CallsWith("network", "create")) != 0 {
+		t.Error("created a network with the pool full")
+	}
+}
+
+func TestNetworkRemoveAndList(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[1] == "inspect" && args[2] == "gone":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: gone"}
+		case args[1] == "inspect":
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", `{}`) + "]"}
+		case args[1] == "list":
+			return applecontainertest.Result{Out: "[" + networkJSON("default", "192.168.64.0/24", "192.168.64.1", `{}`) + "," +
+				networkJSON("asb-p-default", "192.168.65.0/24", "192.168.65.1", `{"agent-sandbox":"1","p":"x"}`) + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	ctx := context.Background()
+	if err := client(f).NetworkRemove(ctx, "gone"); err != nil {
+		t.Errorf("removing a missing network: %v", err)
+	}
+	if err := client(f).NetworkRemove(ctx, "asb-p-default"); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([][]string{{"network", "delete", "asb-p-default"}}, f.CallsWith("network", "delete")); diff != "" {
+		t.Errorf("delete calls (-want +got):\n%s", diff)
+	}
+	ns, err := client(f).ListNetworks(ctx, map[string]string{"p": "x"})
+	if err != nil || len(ns) != 1 || ns[0].Name != "asb-p-default" || ns[0].Labels["agent-sandbox"] != "1" {
+		t.Errorf("ListNetworks = %+v, %v", ns, err)
+	}
+}
+
+// Two invocations starting the same sandbox may both create its network;
+// the one that loses the race uses the winner's.
+func TestEnsureNetworkToleratesAParallelCreate(t *testing.T) {
+	inspects := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			inspects++
+			if inspects == 1 {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", `{}`) + "]"}
+		case "list":
+			return applecontainertest.Result{Out: "[]"}
+		case "create":
+			return applecontainertest.Result{Code: 1, Out: "Error: network already exists"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	gw, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", nil)
+	if err != nil || gw != "192.168.65.1" {
+		t.Errorf("EnsureNetwork = %q, %v", gw, err)
+	}
+}
+
+// A parallel create still in flight makes Apple refuse ours with "pending
+// operation" while inspect still says "not found" (measured: ~250 ms).
+func TestEnsureNetworkWaitsForAPendingParallelCreate(t *testing.T) {
+	defer applecontainer.SetNetworkPacing(time.Millisecond, time.Second)()
+	inspects := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			inspects++
+			if inspects <= 3 {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", `{}`) + "]"}
+		case "list":
+			return applecontainertest.Result{Out: "[]"}
+		case "create":
+			return applecontainertest.Result{Code: 1, Out: "Error: network " + args[len(args)-1] + " has a pending operation"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	gw, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", nil)
+	if err != nil || gw != "192.168.65.1" {
+		t.Errorf("EnsureNetwork = %q, %v", gw, err)
+	}
+}
+
+// A pending operation that never settles is an error, not a hang.
+func TestEnsureNetworkGivesUpOnAStuckPendingCreate(t *testing.T) {
+	defer applecontainer.SetNetworkPacing(time.Millisecond, 20*time.Millisecond)()
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		case "list":
+			return applecontainertest.Result{Out: "[]"}
+		case "create":
+			return applecontainertest.Result{Code: 1, Out: "Error: network " + args[len(args)-1] + " has a pending operation"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	if _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", nil); err == nil || !strings.Contains(err.Error(), "pending operation") {
+		t.Errorf("EnsureNetwork error = %v, want the pending operation", err)
 	}
 }
