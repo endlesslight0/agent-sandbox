@@ -88,9 +88,12 @@ Differences on macOS:
 - **One VM per sandbox.** Apple `container` gives every container its own lightweight VM, so there is no shared VM
   that mounts all of `$HOME` (as podman machine would). Isolation between projects is therefore stronger than one
   shared Linux VM; inside one sandbox, the guest kernel is still shared by its sessions.
-- **No seccomp, no user namespace, no `no-new-privileges` by default.** Sessions run as your uid with no capabilities,
-  and every command goes through a small `_session` shim that sets `no_new_privs`, verifies the uid and capability
-  state, and only then execs. `su` and setuid binaries cannot regain the sandbox's `NET_ADMIN`/`SYS_ADMIN`.
+- **podman's seccomp profile, applied by agent-sandbox.** Apple `container` applies no seccomp filter and has no user
+  namespace or `no-new-privileges`. `_init` installs podman's default seccomp profile (the same file, evaluated for the
+  same capabilities as a Linux sandbox) on itself and the allowlist proxy, and every command goes through a small
+  `_session` shim that sets `no_new_privs`, installs the same filter, verifies the uid, capability and seccomp state,
+  and only then execs. Sessions run as your uid with no capabilities; `su` and setuid binaries cannot regain the
+  sandbox's `NET_ADMIN`/`SYS_ADMIN`.
 - **Directories only.** Apple `container` cannot mount a single file. Read-only files inside the project (`.envrc`,
   `.claude/settings.json`, ...) are bound read-only inside the guest by `_init`; a read-only `mounts` entry for a file
   is staged into a directory and bound the same way. A **read-write single-file** `mounts` entry works as on Linux
@@ -98,11 +101,18 @@ Differences on macOS:
   the file and detaches the directory before any session starts, so sessions cannot see the other files, though a
   guest kernel exploit could. Keep such files in a small directory of their own (for example `~/.config/tool/`, not
   `~`).
-- **The container name is the hostname.** There is no `--hostname`; `asb-<project>-<name>` is also the guest hostname.
-- **`nproc` instead of `--pids-limit`.** `resources.pids` becomes `--ulimit nproc=<pids>`; it caps processes per uid.
-- **DNS through the vmnet gateway.** Sandboxes share the vmnet `default` network (`192.168.64.0/24`); the Mac is
-  `192.168.64.1` and is the only DNS server accepted in `restricted` and `allowlist` mode. Other containers on that
-  network are reachable in `open` mode only.
+- **Same hostname as on Linux.** Apple `container` has no `--hostname`; `_init` sets `asb-<project directory>` before
+  dropping privileges.
+- **`nproc` instead of `--pids-limit`.** `resources.pids` becomes `--ulimit nproc=<pids>`. It counts processes per uid,
+  but every sandbox is its own VM and all its sessions run as your uid, so it limits the sandbox as `--pids-limit` does.
+- **One network per sandbox.** Each sandbox gets its own Apple `container` network, named after it, as pasta gives each
+  Linux sandbox its own namespace: sandboxes cannot reach each other or Apple's builder VM, in any mode. The Mac is the
+  network's gateway (`x.y.z.1`) and the only DNS server accepted in `restricted` and `allowlist` mode. `stop` and
+  `prune` remove it. Apple allocates at most 63 such networks automatically; agent-sandbox refuses to create more (run
+  `agent-sandbox prune`), because Apple's network helper hangs instead of failing.
+- **Exit codes of stopped sandboxes.** Apple `container` does not report them; `_init` logs its exit code last, so a
+  sandbox that failed is reported with its logs on the next run, as on Linux. One killed from outside is reported as
+  stopped without an exit code.
 - **No `top`.** `status` counts sessions by running `agent-sandbox _sessions` in the guest.
 - **Case-insensitive APFS.** The default macOS volume treats `.ENVRC` and `.envrc` as the same file, so a differently
   cased write can modify a read-only-protected file on the host. agent-sandbox refuses to start when the project, the
@@ -313,8 +323,10 @@ names their project IDs and keeps them, and `--all-projects` removes them.
 agent-sandbox narrows what an agent can do; it does not make running one risk-free.
 
 - Kernel and podman escapes are out of scope. The layers are rootless podman, user namespaces, seccomp and SELinux on
-  Linux; Apple `container`'s per-sandbox VM and the `_session` no-new-privileges shim on macOS (there is no seccomp or
-  user namespace there).
+  Linux; Apple `container`'s per-sandbox VM, podman's seccomp profile and the `_session` no-new-privileges shim on
+  macOS (there is no user namespace there).
+- macOS read-write single-file `mounts`: the file's whole directory is shared with the sandbox's VM (not with its
+  sessions) while it runs.
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
   a differently cased name. This is detected after the session, not prevented.
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are
