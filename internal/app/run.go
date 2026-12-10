@@ -243,7 +243,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		in.Command = applecontainer.InitCommand(cfg, uid, hostAddrs, binds)
+		in.Command = applecontainer.InitCommand(cfg, uid, hostAddrs, project.Hostname(proj.Root), binds)
 		lowered, _, err := applecontainer.Lower(in)
 		if err != nil {
 			return 1, err

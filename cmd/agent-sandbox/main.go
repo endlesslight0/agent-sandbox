@@ -264,6 +264,7 @@ func newPID1Cmd(code *int) *cobra.Command {
 	cmd.Flags().StringArrayVar(&o.HostAddrs, "host-addr", nil, "host interface address (addr/bits) to block in restricted rules")
 	cmd.Flags().StringArrayVar(&o.RoBinds, "ro-bind", nil, "guest path remounted read-only before the privilege drop")
 	cmd.Flags().StringArrayVar(&o.RoBindFrom, "ro-bind-from", nil, "SRC:DST, bind a staged read-only file over DST before the privilege drop")
+	cmd.Flags().StringVar(&o.Hostname, "hostname", "", "guest hostname, set before the privilege drop (Apple container)")
 	return cmd
 }
 

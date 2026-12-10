@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"k8c.io/agent-sandbox/internal/config"
 )
 
@@ -99,16 +101,23 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, err
 		}
 	}
-	// 3. Guest-side read-only overlays. Apple container cannot bind single
+	// 3. The hostname, which Apple container cannot set (podman's --hostname
+	// does it on Linux). Needs CAP_SYS_ADMIN, so it runs before the drop.
+	if o.Hostname != "" {
+		if err := unix.Sethostname([]byte(o.Hostname)); err != nil {
+			return 0, fmt.Errorf("setting the hostname: %w", err)
+		}
+	}
+	// 4. Guest-side read-only overlays. Apple container cannot bind single
 	// files from the host; these run while PID 1 still has CAP_SYS_ADMIN.
 	if err := applyBinds(o.RoBinds, o.RoBindFrom); err != nil {
 		return 0, fmt.Errorf("applying read-only binds: %w", err)
 	}
-	// 4. Drop privileges for good.
+	// 5. Drop privileges for good.
 	if err := DropPrivileges(NobodyID, NobodyID); err != nil {
 		return 0, fmt.Errorf("dropping privileges: %w", err)
 	}
-	// 5. Ready, last.
+	// 6. Ready, last.
 	if err := markReady(ready); err != nil {
 		return 0, fmt.Errorf("writing %s: %w", o.ReadyFile, err)
 	}

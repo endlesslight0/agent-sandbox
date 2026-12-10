@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"k8c.io/agent-sandbox/internal/config"
@@ -49,6 +50,10 @@ type Options struct {
 	// them after nftables and before the privilege drop (spec 3.2, 3.3).
 	RoBinds    []string // paths remounted read-only in place
 	RoBindFrom []string // "SRC:DST" staged files bound over DST
+	// Hostname is set by _init before the privilege drop. Apple container
+	// has no --hostname, so this gives the guest the name podman's
+	// --hostname gives a Linux sandbox. Empty leaves the hostname alone.
+	Hostname string
 
 	ReadyFile  string        // default ReadyFile
 	ProcDir    string        // default /proc
@@ -95,5 +100,11 @@ func (o Options) Validate() error {
 			return err
 		}
 	}
+	if o.Hostname != "" && !hostnameRE.MatchString(o.Hostname) {
+		return fmt.Errorf("--hostname %q: want a DNS label (lowercase letters, digits and '-', at most 63)", o.Hostname)
+	}
 	return nil
 }
+
+// hostnameRE matches what project.Hostname produces: one DNS label.
+var hostnameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)

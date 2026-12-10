@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=1673232987169aa363ce27f97996136c406732bbd2b1c2c26d857ebae0f842d5
+agent-sandbox.config=61c95e97116a3007c3cae0676a2205dbc4197b92607e9ccc64162be5323e576d
 --label
 agent-sandbox.git-mode=ro
 --label
@@ -59,3 +59,4 @@ _init
 --idle=10m0s
 --uid=502
 --net-profile=vmnet
+--hostname=asb-proj

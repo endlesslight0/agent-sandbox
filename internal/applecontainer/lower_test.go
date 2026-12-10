@@ -73,7 +73,7 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		Resources: cfg.Resources,
 		Plan:      plan,
 		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
-		Command:   applecontainer.InitCommand(cfg, 502, nil, applecontainer.GuestBinds{}),
+		Command:   applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), applecontainer.GuestBinds{}),
 		DataDir:   dataDir,
 		Stat: func(path string) (bool, error) {
 			isDir, ok := kinds[path]
@@ -227,7 +227,7 @@ func TestLowerWorktree(t *testing.T) {
 			return isDir, nil
 		},
 	}
-	in.Command = applecontainer.InitCommand(cfg, 502, nil, applecontainer.GuestBinds{})
+	in.Command = applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), applecontainer.GuestBinds{})
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
 		t.Fatal(err)
@@ -270,5 +270,15 @@ func TestPrepareStaged(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Error("stale staging file survived")
+	}
+}
+
+// Apple container has no --hostname; _init sets the same hostname podman's
+// --hostname gives a Linux sandbox (asb-<project directory>).
+func TestInitCommandSetsLinuxHostname(t *testing.T) {
+	cfg := config.Defaults()
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", applecontainer.GuestBinds{})
+	if !slices.Contains(cmd, "--hostname=asb-my-project") {
+		t.Errorf("init command lacks --hostname: %q", cmd)
 	}
 }

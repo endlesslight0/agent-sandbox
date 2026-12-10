@@ -170,6 +170,17 @@ func TestAppleFirstSession(t *testing.T) {
 	}
 }
 
+// The guest hostname matches what podman's --hostname gives a Linux sandbox,
+// and a session cannot change it.
+func TestAppleHostnameMatchesLinux(t *testing.T) {
+	e := newAppleProject(t)
+	got := e.mustRun(e.root, "", "--", "sh", "-c",
+		"cat /proc/sys/kernel/hostname; echo x > /proc/sys/kernel/hostname 2>/dev/null && echo changed || echo refused")
+	if want := project.Hostname(e.root) + "\nrefused\n"; got != want {
+		t.Errorf("hostname output = %q, want %q", got, want)
+	}
+}
+
 func TestAppleExitCodePassthrough(t *testing.T) {
 	e := newAppleProject(t)
 	if r := e.run(e.root, "", "--", "sh", "-c", "exit 7"); r.code != 7 {

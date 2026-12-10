@@ -83,6 +83,7 @@ func TestValidate(t *testing.T) {
 		{Network: "restricted", Idle: time.Minute, UID: 1000, AllowCIDRs: []string{"10.0.0.1", "fd00::/8"}},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, HostAddrs: []string{"198.51.100.7/24", "2001:db8::5/64"}},
 		{Network: "allowlist", Idle: time.Minute, UID: 1000, AllowDomains: []string{"api.anthropic.com"}},
+		{Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb-my-project"},
 	} {
 		if err := ok.Validate(); err != nil {
 			t.Errorf("valid options %+v: %v", ok, err)
@@ -96,6 +97,10 @@ func TestValidate(t *testing.T) {
 		"no idle":         {Network: "open", UID: 1000},
 		"root uid":        {Network: "open", Idle: time.Minute},
 		"nobody uid":      {Network: "open", Idle: time.Minute, UID: NobodyID},
+		"hostname space":  {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb my"},
+		"hostname dot":    {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb.example"},
+		"hostname long":   {Network: "open", Idle: time.Minute, UID: 1000, Hostname: strings.Repeat("a", 64)},
+		"hostname dash":   {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "-asb"},
 	} {
 		if err := o.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)

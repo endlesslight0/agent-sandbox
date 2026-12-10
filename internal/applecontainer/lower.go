@@ -268,10 +268,11 @@ func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string
 }
 
 // InitCommand is the Apple container's PID 1: the staged binary's _init plus
-// the guest-side read-only binds (spec 3.2).
-func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, binds GuestBinds) []string {
+// the guest-side read-only binds (spec 3.2) and the hostname, which Apple's
+// CLI cannot set (podman's --hostname does it on Linux).
+func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname string, binds GuestBinds) []string {
 	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
-	cmd = append(cmd, "--net-profile=vmnet")
+	cmd = append(cmd, "--net-profile=vmnet", "--hostname="+hostname)
 	for _, p := range binds.Ro {
 		cmd = append(cmd, "--ro-bind="+p)
 	}
