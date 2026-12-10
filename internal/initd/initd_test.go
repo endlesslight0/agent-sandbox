@@ -133,3 +133,23 @@ func TestSessionsMain(t *testing.T) {
 		t.Errorf("missing proc dir reported success: %q", out.String())
 	}
 }
+
+func TestParseExit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		logs string
+		code int
+		ok   bool
+	}{
+		"last marker wins":  {"x\n" + FormatExit(0) + "\n" + FormatExit(3) + "\n", 3, true},
+		"no trailing nl":    {"rules\n" + FormatExit(7), 7, true},
+		"no marker":         {"agent-sandbox _init: network rules:\n", 0, false},
+		"empty":             {"", 0, false},
+		"not at line start": {"echo " + FormatExit(9) + "\n", 0, false},
+		"garbage code":      {ExitMarker + "x\n", 0, false},
+	} {
+		code, ok := ParseExit([]byte(tc.logs))
+		if code != tc.code || ok != tc.ok {
+			t.Errorf("%s: ParseExit = %d, %v; want %d, %v", name, code, ok, tc.code, tc.ok)
+		}
+	}
+}

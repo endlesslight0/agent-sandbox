@@ -14,6 +14,7 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/prune"
 )
@@ -114,6 +115,40 @@ func TestListContainersFiltersLabels(t *testing.T) {
 	all, err := client(f).ListContainers(ctx, nil)
 	if err != nil || len(all) != 2 {
 		t.Errorf("unfiltered = %d, %v; want 2", len(all), err)
+	}
+}
+
+// Apple's list has no exit code for a stopped container. _init reports it as
+// its last log line; without that line the code is unknown, never 0.
+func TestListContainersReadsExitFromInitLogs(t *testing.T) {
+	list := `[{"id":"done","configuration":{"labels":{"k":"v"}},"status":{"state":"stopped"}},
+		{"id":"killed","configuration":{"labels":{"k":"v"}},"status":{"state":"stopped"}},
+		{"id":"live","configuration":{"labels":{"k":"v"}},"status":{"state":"running"}}]`
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: list}
+		case args[0] == "logs" && args[len(args)-1] == "done":
+			return applecontainertest.Result{Out: "agent-sandbox _init: network rules:\n" + initd.FormatExit(3) + "\n"}
+		case args[0] == "logs":
+			return applecontainertest.Result{Out: "agent-sandbox _init: network rules:\n"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	cs, err := client(f).ListContainers(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, c := range cs {
+		got[c.ID] = c.ExitCode
+	}
+	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "live": 0}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("exit codes (-want +got):\n%s", diff)
+	}
+	if n := len(f.CallsWith("logs", "live")); n != 0 {
+		t.Errorf("logs read for a running container")
 	}
 }
 

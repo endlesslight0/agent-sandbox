@@ -729,6 +729,33 @@ func TestAppleIdleTimeoutStopsContainer(t *testing.T) {
 	}
 }
 
+// Apple's CLI has no exit code for a stopped container. A sandbox killed
+// from outside (its _init never logged the exit marker) is reported with its
+// logs on the next run, as Linux reports a non-zero exit, not dropped silently.
+func TestAppleKilledSandboxIsReported(t *testing.T) {
+	e := newAppleProject(t)
+	e.mustRun(e.root, "", "--", "true")
+	name := project.ContainerName(e.id, "default")
+	if out, err := exec.Command("container", "kill", "--signal", "KILL", name).CombinedOutput(); err != nil {
+		t.Fatalf("container kill: %v: %s", err, out)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		cs := e.containers()
+		if len(cs) == 1 && cs[0].Status.State == "stopped" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("sandbox still %+v after kill", cs)
+		}
+		time.Sleep(time.Second)
+	}
+	r := e.run(e.root, "", "--", "true")
+	if r.code != 0 || !strings.Contains(r.stderr, "stopped without reporting an exit code; its logs:") {
+		t.Errorf("run after kill: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
 func TestAppleParallelInvocationsShareOneContainer(t *testing.T) {
 	e := newAppleProject(t)
 	var wg sync.WaitGroup

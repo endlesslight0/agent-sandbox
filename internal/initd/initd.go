@@ -17,6 +17,8 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"k8c.io/agent-sandbox/internal/config"
@@ -104,6 +106,28 @@ func (o Options) Validate() error {
 		return fmt.Errorf("--hostname %q: want a DNS label (lowercase letters, digits and '-', at most 63)", o.Hostname)
 	}
 	return nil
+}
+
+// ExitMarker starts _init's last log line on Apple container, whose CLI does
+// not report a stopped container's exit code. Only PID 1 writes the init
+// log; sessions cannot, so the line cannot be forged from inside.
+const ExitMarker = "agent-sandbox _init: exit status "
+
+// FormatExit is _init's last log line for exit code code.
+func FormatExit(code int) string { return ExitMarker + strconv.Itoa(code) }
+
+// ParseExit returns the exit code from the last marker line in an init log.
+func ParseExit(logs []byte) (int, bool) {
+	lines := strings.Split(strings.TrimRight(string(logs), "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		rest, ok := strings.CutPrefix(lines[i], ExitMarker)
+		if !ok {
+			continue
+		}
+		code, err := strconv.Atoi(rest)
+		return code, err == nil
+	}
+	return 0, false
 }
 
 // hostnameRE matches what project.Hostname produces: one DNS label.

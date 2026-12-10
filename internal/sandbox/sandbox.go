@@ -175,8 +175,12 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 		break
 	}
 	for _, c := range cs {
-		if c.ExitCode != 0 {
+		if c.ExitCode == engine.ExitUnknown {
+			fmt.Fprintf(s.Log, "agent-sandbox: the previous sandbox stopped without reporting an exit code; its logs:\n")
+		} else if c.ExitCode != 0 {
 			fmt.Fprintf(s.Log, "agent-sandbox: the previous sandbox exited with code %d; its logs:\n", c.ExitCode)
+		}
+		if c.ExitCode != 0 {
 			if err := s.Engine.Logs(ctx, c.ID, s.Log); err != nil {
 				fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
 			}

@@ -36,6 +36,17 @@ func (o *Options) defaults() {
 // Main runs PID 1 and returns its exit code. Messages go to log, which ends
 // up in the engine's logs.
 func Main(o Options, log io.Writer) int {
+	code := run(o, log)
+	if o.Profile == "vmnet" {
+		// Apple container's CLI does not report the exit code; this last
+		// line does (ExitMarker). Podman reports it, so Linux logs are
+		// unchanged.
+		fmt.Fprintln(log, FormatExit(code))
+	}
+	return code
+}
+
+func run(o Options, log io.Writer) int {
 	o.defaults()
 	if os.Getpid() != 1 {
 		fmt.Fprintln(log, "agent-sandbox _init: must run as PID 1 of a sandbox container")

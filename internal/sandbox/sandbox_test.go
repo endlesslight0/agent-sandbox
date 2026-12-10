@@ -179,6 +179,19 @@ func TestExecReplacesExitedContainerAndPrintsLogs(t *testing.T) {
 	}
 }
 
+// An engine that cannot tell the exit code (Apple container, when _init was
+// killed before reporting it) gets the logs too, not silence.
+func TestExecUnknownExitPrintsLogs(t *testing.T) {
+	w := &world{state: "exited", exitCode: engine.ExitUnknown}
+	s, _, log := newSandbox(t, w)
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "stopped without reporting an exit code") || !strings.Contains(log.String(), "nftables") {
+		t.Errorf("logs of the stopped container not printed: %q", log.String())
+	}
+}
+
 func TestExecCleanExitPrintsNoLogs(t *testing.T) {
 	w := &world{state: "exited", exitCode: 0}
 	s, f, log := newSandbox(t, w)

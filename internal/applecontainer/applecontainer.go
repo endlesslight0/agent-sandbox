@@ -252,9 +252,27 @@ func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]e
 		if !matches(cj.Configuration.Labels, want) {
 			continue
 		}
-		out = append(out, cj.engineContainer())
+		ec := cj.engineContainer()
+		if ec.State == "stopped" && cj.Status.ExitCode == nil {
+			ec.ExitCode = c.exitFromLogs(ctx, cj.ID)
+		}
+		out = append(out, ec)
 	}
 	return out, nil
+}
+
+// exitFromLogs reads a stopped container's exit code from _init's last log
+// line (initd.ExitMarker): Apple's CLI does not report it. Without the line
+// (_init was killed) or the logs, the code is engine.ExitUnknown.
+func (c Client) exitFromLogs(ctx context.Context, id string) int {
+	logs, err := c.R.Output(ctx, "logs", id)
+	if err != nil {
+		return engine.ExitUnknown
+	}
+	if code, ok := initd.ParseExit(logs); ok {
+		return code
+	}
+	return engine.ExitUnknown
 }
 
 // ImageExists implements engine.Engine.

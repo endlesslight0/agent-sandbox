@@ -48,12 +48,17 @@ type Runner interface {
 	Stream(ctx context.Context, stdio Stdio, args ...string) (int, error)
 }
 
+// ExitUnknown is a stopped container's ExitCode when the engine cannot tell
+// it: Apple container reads it from _init's last log line, which a killed
+// _init never writes. Podman always reports the code.
+const ExitUnknown = -1
+
 // Container is one sandbox container as the wrapper sees it.
 type Container struct {
 	ID        string            `json:"Id"`
 	Names     []string          `json:"Names"`
 	State     string            `json:"State"`
-	ExitCode  int               `json:"ExitCode"` // 0 when the engine does not report it
+	ExitCode  int               `json:"ExitCode"` // ExitUnknown when the engine cannot tell
 	Labels    map[string]string `json:"Labels"`
 	StartedAt int64             `json:"StartedAt"` // unix seconds
 }
