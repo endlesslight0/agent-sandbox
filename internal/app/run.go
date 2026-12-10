@@ -43,6 +43,10 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err := project.ValidateName(o.Name); err != nil {
 		return 1, err
 	}
+	// Before the image build: a cgo binary would only fail later, in _init.
+	if err := selfbin.CheckStatic(); err != nil {
+		return 1, err
+	}
 	e, err := resolve()
 	if err != nil {
 		return 1, err

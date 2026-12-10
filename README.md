@@ -19,8 +19,11 @@ LAN by default, and optionally no exfiltration. The design and its reasoning are
 For now it's "install from main it's always safe and stable".
 
 ```sh
-go install k8c.io/agent-sandbox/cmd/agent-sandbox@main
+CGO_ENABLED=0 go install k8c.io/agent-sandbox/cmd/agent-sandbox@main
 ```
+
+`CGO_ENABLED=0` is required: the binary runs inside the sandbox as its init and must be static. Plain `go install`
+enables cgo whenever a C compiler is installed, and agent-sandbox refuses to start a sandbox from such a build.
 
 ## Development
 

@@ -389,7 +389,9 @@ podman run -d
   execute a `user_home_t` binary (it dies with SIGSEGV, verified), and relabeling the original in place would fail
   for root-owned installs such as `/usr/local/bin`. The copy is content-addressed, so a running sandbox keeps the
   binary it started with; copies of other versions older than a day are pruned. It must be built with
-  `CGO_ENABLED=0`.
+  `CGO_ENABLED=0`: a cgo build is dynamically linked, and `syscall.AllThreadsSyscall` (used for the privilege drop)
+  always fails with `ENOTSUP` in it. The host wrapper reads the running binary's build info and refuses to start a
+  sandbox from a cgo build.
 - SELinux stays enforcing. The project or worktree, the main `.git` in worktree mode, and extra `mounts` get `:z`
   (a one-time relabel to `container_file_t`). Read-only overlay mounts of paths already under a `:z` mount do not need
   their own relabel. Section 3.1 lists the refused mount sources.
