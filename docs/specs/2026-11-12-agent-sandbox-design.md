@@ -829,7 +829,7 @@ and `container system status` == running. agent-sandbox never starts the service
 | Caps | `--cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SYS_ADMIN [--cap-add DAC_OVERRIDE]` works; exec as uid 1000 gives CapEff=0 but the bounding set keeps added caps. | Without NNP a setuid-root binary could regain caps; `_session` sets NNP and verifies. |
 | Namespaces | `container exec` joins PID 1's mount and pid namespaces; the container uses the VM's root net namespace. | `_init`'s binds and nftables rules apply to every session. |
 | Bind mounts | Directories only; single files fail (`is not a directory`). `--mount type=bind,...,readonly` is enforced. | File-level read-only overlays are guest binds; a read-write file is bound from its shared, then detached, parent directory. |
-| Ownership | virtiofs files appear 0:0; writes as any uid land on the host owned by the Mac user. Named volumes are ext4. | Guest permission checks are not the boundary; worktree git needs `safe.directory=*`. |
+| Ownership | virtiofs shows every shared file and directory as owned by the uid:gid of the process looking at it (root sees 0:0, uid 502 sees 502:20), except the mount's root, which is always 0:0 755; any guest uid can read and write what is shared, and writes land on the host owned by the Mac user. Named volumes are ext4. | Guest permission checks are not the boundary: what is mounted, and read-only binds, are; sessions run as the host uid, so ownership matches on both sides; worktree git needs `safe.directory=*`. |
 | In-guest binds | With SYS_ADMIN, `mount --bind F F && mount -o remount,bind,ro F` makes files read-only (EROFS). | `_init --ro-bind` / `--ro-bind-from`. |
 | Case bypass | On default APFS, writing `.ENVRC` modifies the read-only-protected `.envrc` from the host or the guest; directories are safe. | The case gate and the opt-in (12.6). |
 | Network | vmnet `default` = 192.168.64.0/24, gateway/DNS 192.168.64.1; containers on one network reach each other. `network create` gives a /24 from 192.168.64.0/18 with its own bridge, gateway and DNS forwarder (`x.y.z.1`); separate networks cannot reach each other, even from a root guest that readdresses itself. | One network per sandbox; the `vmnet` nftables profile with that network's gateway. |
@@ -868,7 +868,7 @@ It does not survive into sessions.
 Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <env> <c> /opt/agent-sandbox/bin/agent-sandbox _session --
 CMD`. The secret values are in the exec CLI process environment only; the argv carries their names. A retry reuses
 the same in-memory values; no file is created. `HOME` is passed explicitly (Apple exec has no passwd entry for the host uid); in worktree mode
-`safe.directory=*` is added because virtiofs files appear root-owned. The home volume is initialized by a one-shot
+`safe.directory=*` is added because the root of a virtiofs mount appears root-owned (0:0). The home volume is initialized by a one-shot
 container running as root with `CAP_CHOWN`: the marker is written before `chown -R U:G /v`, because a fresh volume is
 root-owned and the session uid cannot write it. (The plan's `--uid U` one-shot cannot work; verified.)
 
