@@ -849,7 +849,9 @@ and `container system status` == running. agent-sandbox never starts the service
 - read-write files: the file's real parent directory is mounted read-write at `/run/asb-shares/<n>` (once per
   directory), then `_init --bind-from=/run/asb-shares/<n>/<file>:<dst> --detach=/run/asb-shares/<n>` binds the file and
   unmounts the share before the ready file, refusing to start if it is still mounted. Sessions see the file, not its
-  siblings; the VM keeps the share for the sandbox's lifetime. A hard-linked staging copy does not work: Apple finds
+  siblings; the VM keeps the share for the sandbox's lifetime, so config validation (`checkShare`) accepts the file
+  only if its folder passes as a read-write directory mount and contains neither `$HOME` nor any protected path
+  (`~/todo.txt` is refused). A hard-linked staging copy does not work: Apple finds
   shared files by file ID, and macOS resolves a hard-linked file's ID to the name the host used last, so host access by
   the real path makes the guest's opens fail with `EACCES`;
 - the staged binary's directory at `/opt/agent-sandbox/bin`, run as `/opt/agent-sandbox/bin/agent-sandbox`.

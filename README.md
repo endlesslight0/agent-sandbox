@@ -97,10 +97,11 @@ Differences on macOS:
 - **Directories only.** Apple `container` cannot mount a single file. Read-only files inside the project (`.envrc`,
   `.claude/settings.json`, ...) are bound read-only inside the guest by `_init`; a read-only `mounts` entry for a file
   is staged into a directory and bound the same way. A **read-write single-file** `mounts` entry works as on Linux
-  (edits flow both ways), but its whole parent directory is shared with the VM while the sandbox runs: `_init` binds
-  the file and detaches the directory before any session starts, so sessions cannot see the other files, though a
-  guest kernel exploit could. Keep such files in a small directory of their own (for example `~/.config/tool/`, not
-  `~`).
+  (edits flow both ways), but only if the file's folder could itself be mounted read-write: that whole folder is
+  shared with the sandbox's VM while it runs (`_init` binds the file and detaches the folder before any session
+  starts, so sessions see only the file). A folder that is `$HOME`, protected (`~/.ssh`, `~/.config`, `~/Library`,
+  ...) or contains anything protected is refused, so `~/todo.txt` or `~/.gitconfig` cannot be mounted read-write;
+  move such a file into a folder of its own (for example `~/notes/todo.txt`) and mount it from there.
 - **Same hostname as on Linux.** Apple `container` has no `--hostname`; `_init` sets `asb-<project directory>` before
   dropping privileges.
 - **`nproc` instead of `--pids-limit`.** `resources.pids` becomes `--ulimit nproc=<pids>`. It counts processes per uid,
@@ -325,8 +326,8 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
 - Kernel and podman escapes are out of scope. The layers are rootless podman, user namespaces, seccomp and SELinux on
   Linux; Apple `container`'s per-sandbox VM, podman's seccomp profile and the `_session` no-new-privileges shim on
   macOS (there is no user namespace there).
-- macOS read-write single-file `mounts`: the file's whole directory is shared with the sandbox's VM (not with its
-  sessions) while it runs.
+- macOS read-write single-file `mounts`: the file's whole folder is shared with the sandbox's VM (not with its
+  sessions) while it runs; only folders that could be mounted read-write themselves are accepted.
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
   a differently cased name. This is detected after the session, not prevented.
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are

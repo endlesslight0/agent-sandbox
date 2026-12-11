@@ -362,7 +362,9 @@ func PrepareStaged(dataDir, container string, staged []Staged) error {
 // finds a hard-linked file by whichever name the host used last), so the
 // file's real parent directory is shared read-write at /run/asb-shares/<n>.
 // _init binds the file over its destination and then detaches the share,
-// before any session starts: sessions see the file, not its siblings.
+// before any session starts: sessions see the file, not its siblings. The VM
+// keeps the share, so config validation only accepts a folder that would pass
+// as a read-write directory mount and contains nothing protected.
 func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, args *[]string, binds *GuestBinds) (string, error) {
 	src := m.Src
 	if in.Resolve != nil {
