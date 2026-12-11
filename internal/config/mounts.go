@@ -42,6 +42,14 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	if err := checkSrc(real, !m.RO, env); err != nil {
 		return Mount{}, fmt.Errorf("src %q (resolves to %s): %w", m.Src, real, err)
 	}
+	if !m.RO && runtime.GOOS == "darwin" {
+		if fi, err := os.Stat(real); err == nil && !fi.IsDir() {
+			dir := filepath.Dir(real)
+			if err := checkShare(dir, env); err != nil {
+				return Mount{}, fmt.Errorf("src %q: Apple container shares whole directories, so a read-write file mount shares its folder %s with the sandbox's VM, and that folder cannot be shared: %w; move the file into a folder of its own and mount it from there", m.Src, dir, err)
+			}
+		}
+	}
 	dst, err := expandHome(m.Dst, env.Home)
 	if err != nil {
 		return Mount{}, fmt.Errorf("dst %w", err)
@@ -80,22 +88,7 @@ func checkSrc(real string, rw bool, env Env) error {
 			return errors.New("$TMPDIR is protected")
 		}
 	}
-	denied := append(slices.Clone(deniedSystemDirs),
-		env.XDGRuntime,
-		filepath.Join(env.Home, ".ssh"),
-		filepath.Join(env.Home, ".gnupg"),
-		filepath.Join(env.Home, ".config"),
-		env.ConfigHome,
-		filepath.Join(env.Home, ".local", "share", "containers"),
-		filepath.Join(env.DataHome, "containers"),
-		env.DataDir,
-	)
-	if runtime.GOOS == "darwin" {
-		// Keychains, cookies and Apple container's volume images (under
-		// Library/Application Support/com.apple.container).
-		denied = append(denied, filepath.Join(env.Home, "Library"))
-	}
-	for _, d := range denied {
+	for _, d := range deniedPaths(env) {
 		if !filepath.IsAbs(d) {
 			continue
 		}
@@ -126,6 +119,46 @@ func checkSrc(real string, rw bool, env Env) error {
 		}
 	}
 	return nil
+}
+
+// checkShare decides whether dir may be shared read-write with an Apple
+// container VM for a read-write file mount (security-critical): it must pass
+// as a read-write directory mount, and it must not contain $HOME or any
+// protected path either, since the VM sees the whole folder.
+func checkShare(dir string, env Env) error {
+	if err := checkSrc(dir, true, env); err != nil {
+		return err
+	}
+	contained := append(deniedPaths(env), env.Home)
+	if runtime.GOOS == "darwin" {
+		contained = append(contained, os.TempDir())
+	}
+	for _, d := range contained {
+		if filepath.IsAbs(d) && fspath.Within(fspath.Real(d), dir) {
+			return fmt.Errorf("it contains %s", d)
+		}
+	}
+	return nil
+}
+
+// deniedPaths are the host paths no mount may reach.
+func deniedPaths(env Env) []string {
+	denied := append(slices.Clone(deniedSystemDirs),
+		env.XDGRuntime,
+		filepath.Join(env.Home, ".ssh"),
+		filepath.Join(env.Home, ".gnupg"),
+		filepath.Join(env.Home, ".config"),
+		env.ConfigHome,
+		filepath.Join(env.Home, ".local", "share", "containers"),
+		filepath.Join(env.DataHome, "containers"),
+		env.DataDir,
+	)
+	if runtime.GOOS == "darwin" {
+		// Keychains, cookies and Apple container's volume images (under
+		// Library/Application Support/com.apple.container).
+		denied = append(denied, filepath.Join(env.Home, "Library"))
+	}
+	return denied
 }
 
 func checkDst(dst string, env Env) error {

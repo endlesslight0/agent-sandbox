@@ -70,6 +70,7 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   embedded unmodified; `seccomp.SandboxCaps` must equal podman's `--cap-add`) and sessions run through `_session`;
   every sandbox has its own network, never `default`, created before the run and removed by stop and prune;
   single-file mounts are impossible, so read-only files are guest binds and a read-write file
-  is bound from its shared parent directory, which `_init` detaches (fail closed) before the ready file; never stage a
+  is bound from its shared parent directory, which `_init` detaches (fail closed) before the ready file; that directory
+  must pass `config.checkShare` (a valid read-write directory mount containing nothing protected); never stage a
   read-write file as a copy or hard link (Apple resolves hard links by the host's last-used name); `_init` has
   `CAP_DAC_OVERRIDE` while creating mount targets and loses it at the drop. Do not weaken these.
