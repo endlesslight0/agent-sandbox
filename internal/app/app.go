@@ -22,6 +22,7 @@ import (
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/worktree"
 )
 
 // env is the resolved host context shared by the commands.
@@ -57,6 +58,14 @@ func resolve() (*env, error) {
 	}
 	proj := project.Resolve(cwd)
 	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(p.Home, ".ssh"), filepath.Join(p.Home, ".gnupg")}
+	// Worktrees on the project's volume (spec 5.3).
+	vb, err := worktree.VolumeBase(p.DataDir, proj.Root, worktree.HostVolumes)
+	if err != nil {
+		return nil, err
+	}
+	if vb != "" {
+		protected = append(protected, vb)
+	}
 	if err := project.CheckRoot(proj.Root, fspath.Real(p.Home), protected); err != nil {
 		return nil, err
 	}
@@ -143,6 +152,7 @@ func (e *env) loadConfig(state trust.State) (config.Config, error) {
 		DataDir:     p.DataDir,
 		ProjectRoot: e.proj.Root,
 		PathDirs:    filepath.SplitList(os.Getenv("PATH")),
+		MountPoint:  fspath.MountPoint,
 	})
 }
 

@@ -72,3 +72,33 @@ func swapCase(s string) string {
 		return r
 	}, s)
 }
+
+// MountPoint returns the mount point of the volume p lies on. p must exist.
+func MountPoint(p string) (string, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(p, &st); err != nil {
+		return "", err
+	}
+	return unix.ByteSliceToString(st.Mntonname[:]), nil
+}
+
+// LocalMountPoints returns the mount points of local volumes: a network
+// volume could hang a later read.
+func LocalMountPoints() ([]string, error) {
+	n, err := unix.Getfsstat(nil, unix.MNT_NOWAIT)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]unix.Statfs_t, n)
+	n, err = unix.Getfsstat(buf, unix.MNT_NOWAIT)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, n)
+	for _, st := range buf[:n] {
+		if st.Flags&unix.MNT_LOCAL != 0 {
+			out = append(out, unix.ByteSliceToString(st.Mntonname[:]))
+		}
+	}
+	return out, nil
+}

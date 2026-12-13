@@ -14,6 +14,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
@@ -154,14 +155,24 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 // worktree dirs are left out: there is nothing to warn about.
 func pruneDirs(dataDir string) ([]prune.Dir, error) {
 	var dirs []prune.Dir
-	for _, src := range []struct {
+	type source struct {
 		kind prune.Kind
 		dir  string
-	}{
+	}
+	sources := []source{
 		{prune.Trust, trust.StoresDir(dataDir)},
 		{prune.Findings, scan.StatesDir(dataDir)},
 		{prune.Worktrees, worktree.ProjectsDir(dataDir)},
-	} {
+	}
+	// Worktrees on projects' own volumes (spec 5.3).
+	mps, err := fspath.LocalMountPoints()
+	if err != nil {
+		return nil, err
+	}
+	for _, mp := range mps {
+		sources = append(sources, source{prune.Worktrees, filepath.Join(mp, worktree.VolumeDirName)})
+	}
+	for _, src := range sources {
 		entries, err := os.ReadDir(src.dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

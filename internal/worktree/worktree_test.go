@@ -46,7 +46,7 @@ func input(t *testing.T, root string) Input {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Input{Root: root, ProjectID: "p-1", Name: "default", DataDir: data, Home: t.TempDir(), Log: &bytes.Buffer{}}
+	return Input{Root: root, ProjectID: "p-1", Name: "default", Dir: filepath.Join(data, "worktrees", "p-1"), Home: t.TempDir(), Log: &bytes.Buffer{}}
 }
 
 func TestEnsureCreatesAndResumes(t *testing.T) {
@@ -64,7 +64,7 @@ func TestEnsureCreatesAndResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !w.Created || w.Path != Path(in.DataDir, "p-1", "default") || w.Branch != "asb/default" {
+	if !w.Created || w.Path != filepath.Join(in.Dir, "default") || w.Branch != "asb/default" {
 		t.Errorf("worktree = %+v", w)
 	}
 	if got := gitCmd(t, w.Path, "rev-parse", "--abbrev-ref", "HEAD"); got != "asb/default" {
@@ -112,7 +112,7 @@ func TestEnsureReusesExistingBranch(t *testing.T) {
 func TestEnsureMismatchDeletesNothing(t *testing.T) {
 	root := newRepo(t)
 	in := input(t, root)
-	stray := Path(in.DataDir, "p-1", "default")
+	stray := filepath.Join(in.Dir, "default")
 	if err := os.MkdirAll(stray, 0o755); err != nil {
 		t.Fatal(err)
 	}

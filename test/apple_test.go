@@ -406,6 +406,16 @@ func TestAppleCaseInsensitiveStrictAcceptsAfterReview(t *testing.T) {
 // image, which is what the macOS docs recommend.
 func caseSensitiveProject(t *testing.T) *appleEnv {
 	t.Helper()
+	proj := filepath.Join(caseSensitiveVolume(t), "proj")
+	if err := os.Mkdir(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return newAppleProjectAt(t, proj, openAppleConfigNoOptIn)
+}
+
+// caseSensitiveVolume mounts a case-sensitive APFS disk image for the test.
+func caseSensitiveVolume(t *testing.T) string {
+	t.Helper()
 	mnt, err := os.MkdirTemp(os.Getenv("HOME"), ".asb-cs-")
 	if err != nil {
 		t.Fatal(err)
@@ -425,11 +435,7 @@ func caseSensitiveProject(t *testing.T) *appleEnv {
 		_ = exec.Command("hdiutil", "detach", mnt).Run()
 		_ = os.RemoveAll(mnt)
 	})
-	proj := filepath.Join(mnt, "proj")
-	if err := os.Mkdir(proj, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return newAppleProjectAt(t, proj, openAppleConfigNoOptIn)
+	return mnt
 }
 
 func TestAppleProtectedFilesOnCaseSensitiveVolume(t *testing.T) {
@@ -938,6 +944,15 @@ func newAppleWorktreeProject(t *testing.T) *appleEnv {
 	t.Helper()
 	cfg := "network = \"open\"\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
 	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	e.commitReadme()
+	return e
+}
+
+// commitReadme gives the project a git identity and a first commit, which a
+// worktree branches from.
+func (e *appleEnv) commitReadme() {
+	t := e.t
+	t.Helper()
 	for _, args := range [][]string{
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "Test"},
@@ -957,7 +972,6 @@ func newAppleWorktreeProject(t *testing.T) *appleEnv {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
-	return e
 }
 
 func (e *appleEnv) worktreePath() string {
@@ -994,6 +1008,72 @@ func TestAppleWorktreeCommitsAndProtectedRefs(t *testing.T) {
 	// The worktree's .git file is read-only.
 	if r := e.wt("sh", "-c", "echo x >> .git"); r.code == 0 {
 		t.Error("writing the worktree .git file succeeded")
+	}
+}
+
+// The data dir is on the case-insensitive home disk; worktrees of a project
+// on a case-sensitive volume go to that volume, so worktree mode works there
+// without the allow_case_insensitive_fs opt-in.
+func TestAppleWorktreeOnCaseSensitiveVolume(t *testing.T) {
+	e := caseSensitiveProject(t)
+	e.commitReadme()
+	want := filepath.Join(filepath.Dir(e.root), ".agent-sandbox-worktrees", e.id, "wt")
+	out := e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",
+		"git rev-parse --abbrev-ref HEAD; pwd; echo x > f && git add f && git commit -qm work")
+	if out != "asb/wt\n"+want+"\n" {
+		t.Fatalf("worktree session = %q, want branch asb/wt in %s", out, want)
+	}
+	if out, err := exec.Command("git", "-C", want, "log", "-1", "--format=%s").Output(); err != nil || string(out) != "work\n" {
+		t.Errorf("host sees commit = %q, %v", out, err)
+	}
+	if list := e.mustRun(e.root, "", "worktree", "list"); !strings.Contains(list, want) {
+		t.Errorf("worktree list = %q, want %s", list, want)
+	}
+	// The volume's worktree folder is protected like the data dir.
+	if r := e.run(filepath.Dir(want), "", "--", "true"); r.code == 0 || !strings.Contains(r.stderr, "protected") {
+		t.Errorf("running inside the worktree folder: code %d, stderr %q", r.code, r.stderr)
+	}
+	e.mustRun(e.root, "", "stop", "-n", "wt")
+	e.mustRun(e.root, "", "worktree", "rm", "wt")
+	if _, err := os.Stat(want); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("after worktree rm, %s: %v", want, err)
+	}
+}
+
+// A worktree made in the data dir before worktrees moved to the project's
+// volume is not moved: the run says how to replace it.
+func TestAppleOldWorktreeInDataDirIsExplained(t *testing.T) {
+	e := caseSensitiveProject(t)
+	e.commitReadme()
+	old := e.worktreePath()
+	if out, err := exec.Command("git", "-C", e.root, "worktree", "add", "-q", "-b", "asb/wt", old, "HEAD").CombinedOutput(); err != nil {
+		t.Fatalf("git worktree add: %v\n%s", err, out)
+	}
+	r := e.wt("true")
+	if r.code == 0 {
+		t.Fatal("a session in the old worktree started")
+	}
+	for _, want := range []string{old, "agent-sandbox worktree rm wt", ".agent-sandbox-worktrees"} {
+		if !strings.Contains(r.stderr, want) {
+			t.Errorf("stderr %q does not contain %q", r.stderr, want)
+		}
+	}
+	if list := e.mustRun(e.root, "", "worktree", "list"); !strings.Contains(list, old) {
+		t.Errorf("worktree list = %q, want %s", list, old)
+	}
+	e.mustRun(e.root, "", "worktree", "rm", "wt")
+	if _, err := os.Stat(old); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("after worktree rm, %s: %v", old, err)
+	}
+}
+
+// Worktrees of projects on a case-sensitive volume go to its root, so a
+// project at the root would contain them: it is refused in any git mode.
+func TestAppleProjectAtVolumeRootRefused(t *testing.T) {
+	e := newAppleProjectAt(t, caseSensitiveVolume(t), openAppleConfigNoOptIn)
+	r := e.run(e.root, "", "--", "true")
+	if r.code == 0 || !strings.Contains(r.stderr, "folder on the volume") {
+		t.Errorf("code %d, stderr %q", r.code, r.stderr)
 	}
 }
 

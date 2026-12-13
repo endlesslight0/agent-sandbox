@@ -48,7 +48,7 @@ func newPruneWorld(t *testing.T, states ...string) *pruneWorld {
 	for _, f := range []string{
 		filepath.Join(trust.NewStore(data, id).Dir(), "hash"),
 		scan.StatePath(data, id),
-		filepath.Join(worktree.Path(data, id, "dev"), "file"),
+		filepath.Join(filepath.Join(worktree.ProjectsDir(data), id, "dev"), "file"),
 	} {
 		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
 			t.Fatal(err)
@@ -126,7 +126,7 @@ func TestPruneRemovesAfterConfirmation(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(scan.StatePath(data, id))); !os.IsNotExist(err) {
 		t.Errorf("findings still exist: %v", err)
 	}
-	if _, err := os.Stat(worktree.Path(data, id, "dev")); err != nil {
+	if _, err := os.Stat(filepath.Join(worktree.ProjectsDir(data), id, "dev")); err != nil {
 		t.Errorf("worktree removed: %v", err)
 	}
 	for _, s := range []string{"agent state and history", "worktrees are never pruned", "removed volume asb-" + id + "-home"} {
@@ -207,7 +207,7 @@ func TestPruneForceStopsRunning(t *testing.T) {
 
 func TestPruneDirs(t *testing.T) {
 	data := t.TempDir()
-	for _, d := range []string{trust.NewStore(data, "a-1").Dir(), filepath.Dir(scan.StatePath(data, "b-2")), filepath.Dir(worktree.Path(data, "c-3", "x"))} {
+	for _, d := range []string{trust.NewStore(data, "a-1").Dir(), filepath.Dir(scan.StatePath(data, "b-2")), filepath.Join(worktree.ProjectsDir(data), "c-3")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}

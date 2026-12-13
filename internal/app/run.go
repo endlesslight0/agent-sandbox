@@ -517,11 +517,20 @@ func (e *env) ensureWorktree(ctx context.Context, o RunOptions, cfg config.Confi
 			return worktree.Worktree{}, fmt.Errorf("git gc: %w", err)
 		}
 	}
+	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, worktree.HostVolumes)
+	if err != nil {
+		return worktree.Worktree{}, err
+	}
+	dir := filepath.Dir(worktree.Find(dirs, o.Name))
+	if dir != dirs[0] && !cfg.AllowCaseInsensitiveFS {
+		// Dirs has a second entry only when the data dir is case-insensitive.
+		return worktree.Worktree{}, fmt.Errorf("worktree %s is on a case-insensitive disk: it was created before agent-sandbox put worktrees on the project's volume. Commit its work, remove it with 'agent-sandbox worktree rm %s' (branch %s stays), and run again: the new worktree goes into %s", filepath.Join(dir, o.Name), o.Name, worktree.Branch(o.Name), dirs[0])
+	}
 	wt, err := worktree.Ensure(ctx, git, worktree.Input{
 		Root:      e.proj.Root,
 		ProjectID: e.proj.ID,
 		Name:      o.Name,
-		DataDir:   e.paths.DataDir,
+		Dir:       dir,
 		Home:      e.paths.Home,
 		Copy:      cfg.WorktreeCopy,
 		Log:       os.Stderr,

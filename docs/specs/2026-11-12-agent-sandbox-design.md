@@ -171,7 +171,8 @@ Rules:
 - Nothing a container uses is removed: images whose podman container count (minus containers removed in the same
   run) is non-zero are kept, `volume rm` and `rmi` run without `--force` (`volume rm --force` would also remove the
   containers using the volume), and podman's refusal is reported as a failure.
-- Worktrees (`worktrees/<id>/`) are never removed, since they may hold uncommitted work; they are listed as kept.
+- Worktrees (`worktrees/<id>/` in the data dir, and `.agent-sandbox-worktrees/<id>/` at the root of every mounted local
+  volume, section 5.3) are never removed, since they may hold uncommitted work; they are listed as kept.
 - The plan is a pure function of the listing (`internal/prune`), so `--dry-run` shows exactly what would go.
 - `prune` lists the plan and asks `[y/N]`; without a terminal it refuses unless `--yes` (or `--dry-run`) is given.
   Home volumes are marked as holding the agents' state and history.
@@ -236,6 +237,8 @@ Validation:
     socket there is a full host escape, and `ro` does not stop `connect()` on a socket), `~/.ssh`, `~/.gnupg`,
     `~/.config`, `~/.local/share/containers` or the agent-sandbox data dir `~/.local/share/agent-sandbox`; on macOS
     also `~/Library`, `~/.config/container`, `$TMPDIR`, and `/Volumes` itself (section 12);
+  - on macOS, it overlaps `.agent-sandbox-worktrees` at the root of its own volume, where worktrees may live (section
+    5.3), whether that folder exists yet or not;
   - it is an **ancestor** of the project root or of the data dir (mounting `~/src` read-write would bypass the `.git`
     and deny-list overlays), or lies **inside** the project root (mounting `<root>/.git` separately would do the
     same);
@@ -243,7 +246,8 @@ Validation:
     (`~/.bashrc`, `~/.profile`, `~/.local/bin`, ...), or overlaps a directory on the host `$PATH` (`~/bin`);
   - it contains `:` or `,`.
 - `mounts[].dst` must be absolute after `~` expansion. It must not be `/` or `$HOME` (the home volume), must not lie
-  inside the project root or the agent-sandbox data dir (worktrees are mounted from there), and must neither lie inside
+  inside the project root, the agent-sandbox data dir or a `.agent-sandbox-worktrees` folder (worktrees are mounted
+  from there), and must neither lie inside
   nor contain `/usr/local/bin/agent-sandbox`, `/cache`, `/run/asb`, `/proc`, `/sys` or `/dev`: a mount on `/run`
   could hold a stale `/run/asb/ready` and let a session start before the network rules are applied.
 - `env` must not set reserved keys: `HOME`, `PATH`, `USER`, `GIT_CONFIG_*`, `HTTP_PROXY`, `HTTPS_PROXY`,
@@ -585,9 +589,16 @@ that exists but was not overlaid, so creation is at least detected. Document the
 
 0. Refuse worktree mode if `<root>/.git/config` sets `extensions.refStorage=reftable` (parsed in Go). With reftable,
    refs live in `.git/reftable/` and the per-path openings below cannot confine the agent to `asb/*`.
-1. `git -C <root> worktree add <data>/worktrees/<project-id>/<name> -b asb/<name> HEAD`, run hardened (section 5.4).
-   `<data>` is `~/.local/share/agent-sandbox`. If branch `asb/<name>` already exists, check it out instead of
-   creating it.
+1. `git -C <root> worktree add <dir>/<name> -b asb/<name> HEAD`, run hardened (section 5.4). `<dir>` is
+   `<data>/worktrees/<project-id>`, where `<data>` is `~/.local/share/agent-sandbox`, except when `<data>` is on a
+   case-insensitive volume and `<root>` is not (macOS, section 12.6): then a worktree in `<data>` would fail the case
+   gate, and `<dir>` is `<mount point of root's volume>/.agent-sandbox-worktrees/<project-id>`, on the project's own
+   volume. That folder is then a protected directory like `<data>` for every project on the volume, whether it exists
+   yet or not: no project root may overlap it, so a project at the root of such a volume is refused in any git mode
+   (it would contain other projects' worktrees), and a symlink in its place is refused. A worktree made in
+   `<data>` before that rule is not moved: running it is refused with how to remove and recreate it, and
+   `worktree list` and `worktree rm` look in both places. If branch `asb/<name>` already exists, check it out instead
+   of creating it.
 2. Copy each `worktree_copy` entry from `<root>` into the worktree. Skip missing entries with a warning, and never
    follow symlinks out of the root. The destination side gets the same rule: an existing `asb/<name>` branch may hold
    symlinks the agent committed, so an entry whose destination is or lies under a symlink in the checkout is refused
@@ -928,7 +939,8 @@ records that; deleting the findings file after reviewing is the user's acceptanc
 current files as the new baseline. A change made after a clean session (by a background process, another session or
 the host) is still reported. `fspath.CaseSensitive` uses `pathconf(_PC_CASE_SENSITIVE)` (no cgo; the constant is 11) and
 falls back to a read-only case-swapped name probe. The README documents `diskutil apfs addVolume … "Case-sensitive
-APFS" Code` and the residual risk.
+APFS" Code` and the residual risk. The data dir stays on the home volume, so worktrees of a project on a case-sensitive
+volume go to that volume instead (section 5.3); the mount point comes from `statfs`.
 
 ### 12.7 Spike results
 

@@ -117,7 +117,9 @@ Differences on macOS:
 - **No `top`.** `status` counts sessions by running `agent-sandbox _sessions` in the guest.
 - **Case-insensitive APFS.** The default macOS volume treats `.ENVRC` and `.envrc` as the same file, so a differently
   cased write can modify a read-only-protected file on the host. agent-sandbox refuses to start when the project, the
-  worktree, the main `.git` or a read-write `mounts` source is on such a volume. Either keep projects on a case-sensitive volume:
+  worktree, the main `.git` or a read-write `mounts` source is on such a volume. Either keep projects on a case-sensitive
+  volume (worktree mode then puts worktrees in `.agent-sandbox-worktrees` at that volume's root, since the data dir is
+  on the home volume; so keep each project in a folder on the volume, not at its root):
 
   ```sh
   diskutil apfs addVolume <container-disk> "Case-sensitive APFS" Code
@@ -273,7 +275,8 @@ has no capabilities and cannot change them.
 
 - **ro** (default): the project is writable, `.git` is read-only. The agent edits files; you stage and commit on the
   host.
-- **worktree**: the sandbox works in its own worktree (`~/.local/share/agent-sandbox/worktrees/...`) on branch
+- **worktree**: the sandbox works in its own worktree (`~/.local/share/agent-sandbox/worktrees/...`; on macOS, for a
+  project on a case-sensitive volume, `.agent-sandbox-worktrees/...` at the root of that volume) on branch
   `asb/<name>`, which you can see and review on the host at once. The agent can commit, amend, rebase and reset there,
   and create `asb/*` branches. It cannot move other branches, create tags, stash, change the repository config or
   hooks, or touch packed history. Not supported for reftable repositories.

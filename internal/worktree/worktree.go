@@ -26,15 +26,6 @@ type Worktree struct {
 	Created        bool   // created by this call
 }
 
-// ProjectsDir holds one directory of worktrees per project, named by
-// project ID.
-func ProjectsDir(dataDir string) string { return filepath.Join(dataDir, "worktrees") }
-
-// Path returns where a sandbox's worktree lives.
-func Path(dataDir, projectID, name string) string {
-	return filepath.Join(ProjectsDir(dataDir), projectID, name)
-}
-
 // Branch returns the branch a sandbox works on.
 func Branch(name string) string { return "asb/" + name }
 
@@ -43,7 +34,7 @@ type Input struct {
 	Root      string // the main checkout, a real path
 	ProjectID string
 	Name      string
-	DataDir   string
+	Dir       string // the directory holding the worktree: one of Dirs
 	Home      string
 	Copy      []string  // worktree_copy entries, root-relative
 	Log       io.Writer // warnings
@@ -66,9 +57,9 @@ func Ensure(ctx context.Context, git hostgit.Runner, in Input) (Worktree, error)
 	}
 
 	w := Worktree{Branch: Branch(in.Name), GitDir: gitDir}
-	path := Path(in.DataDir, in.ProjectID, in.Name)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return Worktree{}, err
+	path := filepath.Join(in.Dir, in.Name)
+	if err := os.MkdirAll(in.Dir, 0o700); err != nil {
+		return Worktree{}, fmt.Errorf("creating the worktree directory: %w", err)
 	}
 	path = fspath.Real(path)
 

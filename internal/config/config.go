@@ -79,6 +79,9 @@ type Env struct {
 	DataDir     string   // agent-sandbox data dir
 	ProjectRoot string   // real path of the project root
 	PathDirs    []string // host $PATH entries
+	// MountPoint finds a path's volume, to keep mounts off the worktrees at
+	// its root (spec 5.3); nil skips that check.
+	MountPoint func(string) (string, error)
 }
 
 // Load reads the global and project config files (either may be missing),
