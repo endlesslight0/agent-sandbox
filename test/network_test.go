@@ -3,6 +3,7 @@
 package test
 
 import (
+	"encoding/hex"
 	"net"
 	"net/netip"
 	"os"
@@ -10,28 +11,38 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 // hostListener accepts TCP connections on every host address and returns
 // its port. Connections are closed immediately.
 func hostListener(t *testing.T) string {
+	port, _ := countingHostListener(t)
+	return port
+}
+
+// countingHostListener is hostListener that also reports how many
+// connections reached it.
+func countingHostListener(t *testing.T) (string, *atomic.Int64) {
 	t.Helper()
 	l, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
+	var accepted atomic.Int64
 	go func() {
 		for {
 			c, err := l.Accept()
 			if err != nil {
 				return
 			}
+			accepted.Add(1)
 			_ = c.Close()
 		}
 	}()
-	return strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+	return strconv.Itoa(l.Addr().(*net.TCPAddr).Port), &accepted
 }
 
 // connect tries a TCP connection from inside the sandbox and returns the
@@ -163,9 +174,16 @@ func TestRestrictedRulesAreLogged(t *testing.T) {
 // Pasta connects from the host, so the host's own addresses on interfaces
 // pasta did not copy (a second NIC, an alias, a VPN) would reach host
 // services. Every one of them must be blocked, not only the private ones.
+//
+// The addresses pasta did copy (by default those of the host's default-route
+// interface) are the sandbox's own: a connection to them is delivered locally
+// over lo inside the sandbox and never leaves it, so it is refused by the
+// sandbox's kernel instead of rejected by the rules. For those the test
+// checks that the host listener saw nothing.
 func TestRestrictedBlocksEveryHostAddress(t *testing.T) {
 	e := newProject(t, "")
-	port := hostListener(t)
+	port, accepted := countingHostListener(t)
+	own := e.sandboxAddrs()
 	ifs, err := net.Interfaces()
 	if err != nil {
 		t.Fatal(err)
@@ -188,11 +206,61 @@ func TestRestrictedBlocksEveryHostAddress(t *testing.T) {
 			if !ok || ip.Unmap().IsLinkLocalUnicast() { // needs a zone; rejected by fe80::/10 anyway
 				continue
 			}
-			e.mustBeBlocked(ip.Unmap().String(), port)
+			ip = ip.Unmap()
 			checked++
+			if !own[ip] {
+				e.mustBeBlocked(ip.String(), port)
+				continue
+			}
+			before := accepted.Load()
+			out, ok := e.connect(ip.String(), port)
+			if ok || !strings.Contains(out, "Connection refused") || accepted.Load() != before {
+				t.Errorf("%s:%s is the sandbox's own address: want a local refusal and no host connection, got ok=%v, host accepts %d: %q",
+					ip, port, ok, accepted.Load()-before, out)
+			}
 		}
 	}
 	if checked == 0 {
 		t.Skip("the host has no non-loopback addresses")
 	}
+}
+
+// sandboxAddrs returns the addresses configured inside the sandbox's network
+// namespace (pasta copies the host's), read from procfs because the image
+// has no ip(8).
+func (e *sandboxEnv) sandboxAddrs() map[netip.Addr]bool {
+	e.t.Helper()
+	out := e.mustRun(e.root, "", "--", "sh", "-c", "cat /proc/net/fib_trie; echo ---; cat /proc/net/if_inet6 2>/dev/null || true")
+	v4, v6, _ := strings.Cut(out, "---\n")
+	own := map[netip.Addr]bool{}
+	// fib_trie lists "|-- 192.0.2.7" followed by "/32 host LOCAL" for each
+	// local IPv4 address.
+	var last netip.Addr
+	for _, line := range strings.Split(v4, "\n") {
+		line = strings.TrimSpace(line)
+		if a, ok := strings.CutPrefix(line, "|-- "); ok {
+			last, _ = netip.ParseAddr(a)
+		} else if strings.HasPrefix(line, "/32 host LOCAL") && last.IsValid() {
+			own[last] = true
+		}
+	}
+	// if_inet6: the address as 32 hex digits, then index, prefix length,
+	// scope, flags and interface name.
+	for _, line := range strings.Split(v6, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || len(f[0]) != 32 {
+			continue
+		}
+		b, err := hex.DecodeString(f[0])
+		if err != nil {
+			continue
+		}
+		if a, ok := netip.AddrFromSlice(b); ok {
+			own[a] = true
+		}
+	}
+	if len(own) == 0 {
+		e.t.Fatalf("no addresses found in the sandbox:\n%s", out)
+	}
+	return own
 }
