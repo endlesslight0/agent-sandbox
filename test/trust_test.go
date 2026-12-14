@@ -104,7 +104,12 @@ func TestTrustLifecycle(t *testing.T) {
 		!strings.Contains(out, `allow_cidrs = ["10.0.0.1"]`) {
 		t.Errorf("change prompt:\n%s", out)
 	}
-	e.mustRun(e.root, "", "--", "true")
+	// The sandbox still runs with the old allow_cidrs: reusing it would not
+	// enforce the approved config, so it is refused until replaced.
+	if r := e.run(e.root, "", "--", "true"); r.code != 1 || !strings.Contains(r.stderr, "different configuration") {
+		t.Errorf("config drift must be refused: exit %d, %q", r.code, r.stderr)
+	}
+	e.mustRun(e.root, "", "--replace", "--", "true")
 }
 
 func TestProjectImageAndStaleWarning(t *testing.T) {
