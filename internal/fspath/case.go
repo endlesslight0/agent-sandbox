@@ -1,10 +1,6 @@
 package fspath
 
-import (
-	"errors"
-	"fmt"
-	"strings"
-)
+import "fmt"
 
 // CheckCaseSensitive refuses dir when it lies on a case-insensitive volume
 // and allow is false. On such a volume a write to ".ENVRC" modifies the
@@ -26,13 +22,4 @@ func CheckCaseSensitive(dirs []string, allow bool, detect func(string) (bool, er
 		return fmt.Errorf("%s is on a case-insensitive filesystem: writing .ENVRC can modify the read-only-protected .envrc on the host, and the agent can plant code the host later runs. Move the project to a case-sensitive volume (diskutil apfs addVolume <container-disk> \"Case-sensitive APFS\" Code) or set allow_case_insensitive_fs = true in the global config to detect such changes after each session instead of preventing them", dir)
 	}
 	return nil
-}
-
-// errNoLetter means no path component could be used for the probe.
-var errNoLetter = errors.New("no path component contains a letter")
-
-func hasLetter(s string) bool {
-	return strings.IndexFunc(s, func(r rune) bool {
-		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-	}) >= 0
 }

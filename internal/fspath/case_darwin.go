@@ -102,3 +102,12 @@ func LocalMountPoints() ([]string, error) {
 	}
 	return out, nil
 }
+
+// errNoLetter means no path component could be used for the probe.
+var errNoLetter = errors.New("no path component contains a letter")
+
+func hasLetter(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+	}) >= 0
+}
