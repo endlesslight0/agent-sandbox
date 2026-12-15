@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=232c986d31b05ba3d8aa24aee5aaa7a66eab8db0ef8914b89c8304309d97dc72
+agent-sandbox.config=7b33de8d8f8ce4cfe18bbb5df94ec2b2e212f71e309d4210d01289a1ff2484aa
 --label
 agent-sandbox.git-mode=ro
 --label

@@ -34,14 +34,26 @@ type RunInput struct {
 // Wi-Fi), and a running sandbox cannot learn new ones anyway (spec 4.4).
 const hostAddrFlag = "--host-addr="
 
+// hashBinarySrc replaces the content-addressed staged binary path in
+// ConfigHash: a new binary is stale (the binary label), not a configuration
+// change (spec 2.4).
+const hashBinarySrc = "/agent-sandbox-binary/agent-sandbox"
+
 // ConfigHash identifies everything a running sandbox enforces: the podman
-// run argv without the labels, the image and the host addresses (network mode, allowed CIDRs and
-// domains, idle timeout, mounts and deny-list overlays, resources, env
-// file). A running sandbox with another hash was started under another
-// policy and must not be reused (spec 2.4). Image and binary changes are
-// only stale, see the image-id and binary labels.
+// run argv without the labels, the image, the staged binary's path and the
+// host addresses (network mode, allowed CIDRs and domains, idle timeout,
+// mounts and deny-list overlays, resources, env file). A running sandbox with
+// another hash was started under another policy and must not be reused (spec
+// 2.4). Image and binary changes are only stale, see the image-id and binary
+// labels.
 func ConfigHash(in RunInput) string {
 	in.Image = ""
+	in.Mounts = slices.Clone(in.Mounts)
+	for i := range in.Mounts {
+		if !in.Mounts[i].Volume && in.Mounts[i].Dst == mounts.BinaryPath {
+			in.Mounts[i].Src = hashBinarySrc
+		}
+	}
 	h := sha256.New()
 	for _, a := range runArgs(in, nil) {
 		if strings.HasPrefix(a, hostAddrFlag) {

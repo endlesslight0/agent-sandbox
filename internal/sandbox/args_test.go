@@ -181,6 +181,14 @@ func TestConfigHash(t *testing.T) {
 	same := map[string]func(*RunInput){
 		"image":  func(in *RunInput) { in.Image = "img:2" },
 		"labels": func(in *RunInput) { in.Labels = labels.Container(p, "default", "ro", "cafe", "f00d") },
+		"staged binary path": func(in *RunInput) {
+			in.Mounts = slices.Clone(in.Mounts)
+			for i := range in.Mounts {
+				if in.Mounts[i].Dst == mounts.BinaryPath {
+					in.Mounts[i].Src = "/home/u/.local/share/agent-sandbox/bin/fedcba9876543210/agent-sandbox"
+				}
+			}
+		},
 	}
 	for name, mod := range same {
 		in := base

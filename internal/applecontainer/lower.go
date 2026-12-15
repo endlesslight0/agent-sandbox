@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -235,13 +236,24 @@ func checkMountPath(src, dst string) error {
 	return nil
 }
 
+// hashBinarySrc replaces the content-addressed staged binary path in
+// ConfigHash: a new binary is stale (the binary label), not a configuration
+// change (spec 2.4).
+const hashBinarySrc = "/agent-sandbox-binary/agent-sandbox"
+
 // ConfigHash identifies everything an Apple sandbox enforces: the lowered
-// run argv without labels, image and host addresses (which change too often
-// to be policy; spec 2.4, 4.4). A running sandbox with another hash was
-// started under another policy and must not be reused.
+// run argv without labels, image, staged binary path and host addresses
+// (which change too often to be policy; spec 2.4, 4.4). A running sandbox
+// with another hash was started under another policy and must not be reused.
 func ConfigHash(in Input) (string, error) {
 	in.Labels = nil
 	in.Image = ""
+	in.Plan.Mounts = slices.Clone(in.Plan.Mounts)
+	for i := range in.Plan.Mounts {
+		if !in.Plan.Mounts[i].Volume && in.Plan.Mounts[i].Dst == mounts.BinaryPath {
+			in.Plan.Mounts[i].Src = hashBinarySrc
+		}
+	}
 	lowered, _, err := lower(in)
 	if err != nil {
 		return "", err
