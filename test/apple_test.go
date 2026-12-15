@@ -1259,6 +1259,29 @@ func TestAppleReadOnlyFileInsideAnotherMount(t *testing.T) {
 	}
 }
 
+// The directories _init creates for a file mount belong to the session user
+// (the owner of the home volume), not to root: a tool must be able to write
+// next to ~/.kube/config.
+func TestAppleSessionCanWriteNextToFileMount(t *testing.T) {
+	srcDir, err := os.MkdirTemp(os.Getenv("HOME"), "asb-kube-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(srcDir) })
+	src := filepath.Join(srcDir, "kind.yaml")
+	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := openAppleConfig + "mounts = [{ src = " + strconv.Quote(src) + ", dst = \"~/.kube/config\", ro = true }]\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	got := e.mustRun(e.root, "", "--", "sh", "-c",
+		"mkdir ~/.kube/cache && echo x > ~/.kube/cache/entry && cat ~/.kube/cache/entry; stat -c %u ~/.kube; id -u")
+	uid := strconv.Itoa(os.Getuid())
+	if want := "x\n" + uid + "\n" + uid + "\n"; got != want {
+		t.Errorf("session next to the mount = %q, want %q", got, want)
+	}
+}
+
 // A read-write file mount behaves as podman's single-file bind mount on
 // Linux: writes in place reach the host file and back, also after the host
 // looks the file up by its own path; replacing it by rename fails, so an

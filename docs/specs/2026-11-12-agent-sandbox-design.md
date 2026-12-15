@@ -882,9 +882,14 @@ SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit n
 mounts are staged only when a container is about to start (`Sandbox.Stage`), after a previous one and its staged
 files are removed.
 
-`DAC_OVERRIDE` is kept only until the drop: `_init` must create the parent of a read-only file mount in the
-session-owned home volume (for example `~/.kube`) as root, and root without it is subject to the volume's permissions.
-It does not survive into sessions.
+`DAC_OVERRIDE` is kept only until the drop: `_init` creates the missing components of a file mount's destination, and
+root without it is subject to the permissions of the directories above. It does not survive into sessions. Before
+creating anything `_init` walks the destination without following symlinks and refuses a symlink in any existing
+component (also for a file that exists), then creates the missing components one at a time with the filesystem uid and
+gid of the owner of the nearest existing ancestor (`setfsuid`/`setfsgid` on a locked thread, verified, then restored;
+while the fsuid is not 0 the kernel also drops `DAC_OVERRIDE` for that work). So `~/.kube` in the session-owned home
+volume belongs to the session user, who can write `~/.kube/cache`, and the container still needs no `CAP_CHOWN`;
+below a root-owned directory the new components stay root's.
 
 Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <env> <c> /opt/agent-sandbox/bin/agent-sandbox _session --
 CMD`. The secret values are in the exec CLI process environment only; the argv carries their names. A retry reuses
