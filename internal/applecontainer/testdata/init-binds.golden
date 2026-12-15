@@ -1,0 +1,12 @@
+/opt/agent-sandbox/bin/agent-sandbox
+_init
+--network=restricted
+--idle=10m0s
+--uid=502
+--net-profile=vmnet
+--hostname=asb-proj
+--vmnet-gateway=192.168.65.1
+--ro-bind=/Users/u/src/proj/.envrc
+--ro-bind-from=/run/asb-files/0/kind.yaml:/Users/u/.kube/config
+--bind-from=/run/asb-shares/0/settings.json:/Users/u/.config/x/settings.json
+--detach=/run/asb-shares/0

@@ -17,6 +17,10 @@ import (
 	"k8c.io/agent-sandbox/internal/mounts"
 )
 
+// errReusedGone reports that a reused running container stopped or vanished
+// before its ready probe completed; ensure falls through to starting fresh.
+var errReusedGone = errors.New("reused container stopped before ready")
+
 // Sandbox is one named sandbox of one project, fully resolved.
 type Sandbox struct {
 	Engine engine.Engine
@@ -145,6 +149,7 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+reuse:
 	for i, c := range cs {
 		if c.State != "running" {
 			continue
@@ -168,20 +173,39 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 			if !s.Replace {
 				// Used anyway: an older image or binary enforces the same policy.
 				fmt.Fprintf(s.Log, "agent-sandbox: the sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n %s' or --replace to pick up the new one\n", c.Labels[labels.Name])
-				return s.waitReady(ctx)
+				if err := s.waitReady(ctx, false); errors.Is(err, errReusedGone) {
+					fmt.Fprintln(s.Log, "agent-sandbox: the reused sandbox stopped before it was ready; starting it again")
+					cs, err = s.Engine.ListContainers(ctx, s.Lookup)
+					if err != nil {
+						return err
+					}
+					break reuse
+				} else {
+					return err
+				}
 			}
 			reason = "it runs an older image or agent-sandbox binary"
 		default:
 			// The container may still be starting: a previous invocation can
 			// have been interrupted before _init finished its setup. Never
 			// reuse it until the ready check proves setup completed.
-			return s.waitReady(ctx)
+			if err := s.waitReady(ctx, false); errors.Is(err, errReusedGone) {
+				fmt.Fprintln(s.Log, "agent-sandbox: the reused sandbox stopped before it was ready; starting it again")
+				cs, err = s.Engine.ListContainers(ctx, s.Lookup)
+				if err != nil {
+					return err
+				}
+				break reuse
+			} else {
+				return err
+			}
 		}
 		fmt.Fprintf(s.Log, "agent-sandbox: replacing the running sandbox (%s); its sessions end\n", reason)
 		if err := s.Engine.Stop(ctx, c.ID, 10); err != nil {
 			return fmt.Errorf("stopping the old sandbox: %w", err)
 		}
 		if err := s.Engine.Remove(ctx, c.ID); err != nil {
+			s.removeStaged()
 			return fmt.Errorf("removing the old sandbox: %w", err)
 		}
 		s.removeStaged()
@@ -200,6 +224,7 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 			}
 		}
 		if err := s.Engine.Remove(ctx, c.ID); err != nil {
+			s.removeStaged()
 			return err
 		}
 		s.removeStaged()
@@ -215,17 +240,25 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 	}
 	if err := s.Engine.Run(ctx, engine.RunSpec{Args: s.RunArgv}); err != nil {
 		// Staged copies can hold config mounts (a kubeconfig); a failed start
-		// must not leave them behind.
+		// must not leave them behind. If the context was cancelled (Ctrl-C),
+		// also remove a container the runtime may already have created.
 		s.removeStaged()
+		if ctx.Err() != nil {
+			if rerr := s.Engine.Remove(context.WithoutCancel(ctx), s.Container); rerr != nil {
+				fmt.Fprintf(s.Log, "agent-sandbox: removing the cancelled start: %v\n", rerr)
+			}
+		}
 		return fmt.Errorf("starting the sandbox: %w", err)
 	}
-	return s.waitReady(ctx)
+	return s.waitReady(ctx, true)
 }
 
-// waitReady polls for _init's ready file. If the container exits first or
-// the file does not appear in time, it prints the logs and removes the
-// container: a sandbox whose setup failed is never used.
-func (s *Sandbox) waitReady(ctx context.Context) error {
+// waitReady polls for _init's ready file. For a freshly started container,
+// exit before ready or timeout prints the logs and removes the container: a
+// sandbox whose setup failed is never used. For a reused running container,
+// a stop before ready returns errReusedGone so ensure can start fresh, and a
+// timeout keeps a sandbox with live sessions instead of killing them.
+func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 	timeout, poll := s.ReadyTimeout, s.ReadyPoll
 	if timeout == 0 {
 		timeout = 10 * time.Second
@@ -233,12 +266,31 @@ func (s *Sandbox) waitReady(ctx context.Context) error {
 	if poll == 0 {
 		poll = 100 * time.Millisecond
 	}
+	// cancelCleanup ends a cancelled wait. A fresh start is removed and its
+	// staged copies deleted; a reused running sandbox is left alone, since
+	// its sessions and mounts may still need it.
+	cancelCleanup := func() error {
+		if fresh {
+			cleanupCtx := context.WithoutCancel(ctx)
+			if err := s.Engine.Remove(cleanupCtx, s.Container); err != nil {
+				fmt.Fprintf(s.Log, "agent-sandbox: removing the cancelled start: %v\n", err)
+			}
+			s.removeStaged()
+		}
+		return ctx.Err()
+	}
 	deadline := time.Now().Add(timeout)
 	for {
+		if ctx.Err() != nil {
+			return cancelCleanup()
+		}
 		// Non-empty, not just present: _init creates it empty at the start of
 		// setup and writes it after the privilege drop.
 		code, err := s.Engine.ProbeReady(ctx, s.Container)
 		if err != nil {
+			if ctx.Err() != nil {
+				return cancelCleanup()
+			}
 			return err
 		}
 		if code == 0 {
@@ -247,18 +299,30 @@ func (s *Sandbox) waitReady(ctx context.Context) error {
 		if code != 1 { // not just "no file yet": is the container still there?
 			running, err := s.running(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return cancelCleanup()
+				}
 				return err
 			}
 			if !running {
+				if !fresh {
+					return errReusedGone
+				}
 				return s.failStart(ctx, "the sandbox exited during startup")
 			}
 		}
 		if time.Now().After(deadline) {
+			if !fresh {
+				if n, err := s.Engine.SessionCount(ctx, s.Container); err == nil && n > 0 {
+					fmt.Fprintf(s.Log, "agent-sandbox: the running sandbox has %d active session(s) but did not become ready within %v; not removing it\n", n, timeout)
+					return fmt.Errorf("the sandbox did not become ready within %v", timeout)
+				}
+			}
 			return s.failStart(ctx, fmt.Sprintf("the sandbox did not become ready within %v", timeout))
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return cancelCleanup()
 		case <-time.After(poll):
 		}
 	}
@@ -310,9 +374,10 @@ func (s *Sandbox) running(ctx context.Context) (bool, error) {
 
 // ensureVolumes creates missing volumes and makes sure every volume is
 // initialized, recovering an interrupted earlier init (leftover one-shot
-// init container, or an existing volume without the marker). A failed init
-// removes the volume again, so it is retried next time. A per-volume lock
-// serializes sandboxes of one project, which share its volumes.
+// init or migration helper, or an existing volume without the marker). A
+// failed init removes only a volume created by this start, so it is retried
+// next time; an existing volume is kept. A per-volume lock serializes
+// sandboxes of one project, which share its volumes.
 func (s *Sandbox) ensureVolumes(ctx context.Context) error {
 	for _, v := range s.Volumes {
 		if v.Dir != "" {
@@ -338,42 +403,77 @@ func (s *Sandbox) ensureRuntimeVolume(ctx context.Context, v mounts.Volume) erro
 	if err != nil {
 		return err
 	}
+	created := false
 	if !ok {
 		if err := s.Engine.VolumeCreate(ctx, v.Name, s.VolumeLabels); err != nil {
 			return err
 		}
-	} else if err := s.removeInitContainers(ctx, v.Name); err != nil {
-		// A leftover one-shot init container from an interrupted earlier
-		// start can still hold an existing volume.
-		return err
+		created = true
+	}
+	// A leftover one-shot helper (init or migration) from an interrupted
+	// earlier start can still hold a volume, whether or not the volume was
+	// just created.
+	if err := s.removeVolumeHelpers(ctx, v.Name); err != nil {
+		return s.failedVolumeInit(ctx, v.Name, created, err)
 	}
 	if err := s.initVolume(ctx, v); err != nil {
-		_ = s.removeInitContainers(ctx, v.Name)
-		_ = s.Engine.VolumeRemove(ctx, v.Name)
-		return fmt.Errorf("initializing volume %s: %w", v.Name, err)
+		return s.failedVolumeInit(ctx, v.Name, created, err)
 	}
 	return nil
 }
 
-// removeInitContainers force-removes one-shot init containers left behind
-// by an interrupted initialization of volume. The caller holds the volume
-// lock, so any such container is stale and may still be holding the volume.
-func (s *Sandbox) removeInitContainers(ctx context.Context, volume string) error {
+// failedVolumeInit cleans up a failed initialization. Only a volume created
+// by this invocation is removed, and without --force; a pre-existing volume
+// is left intact so state (and other running sandboxes using it) survives.
+func (s *Sandbox) failedVolumeInit(ctx context.Context, volume string, created bool, cause error) error {
+	problems := []error{cause}
+	if err := s.removeVolumeHelpers(ctx, volume); err != nil {
+		problems = append(problems, err)
+	}
+	if created {
+		if err := s.Engine.VolumeRemoveUnused(ctx, volume); err != nil {
+			problems = append(problems, err)
+		}
+	}
+	return fmt.Errorf("initializing volume %s: %w", volume, errors.Join(problems...))
+}
+
+// removeVolumeHelpers force-removes one-shot helper containers (init or
+// migration) left behind by an interrupted initialization of volume. The
+// caller holds the volume lock, so any such container is stale and may still
+// be holding the volume.
+func (s *Sandbox) removeVolumeHelpers(ctx context.Context, volume string) error {
 	cs, err := s.Engine.ListContainers(ctx, labels.VolumeInit(volume, s.VolumeLabels))
 	if err != nil {
 		return err
 	}
 	for _, c := range cs {
 		if err := s.Engine.Remove(ctx, c.ID); err != nil {
-			return fmt.Errorf("removing leftover init container for volume %s: %w", volume, err)
+			return fmt.Errorf("removing leftover volume helper for %s: %w", volume, err)
 		}
 	}
 	return nil
 }
 
+// volumeMarkerChecker is implemented by engines that can check the init
+// marker host-side, so an initialized volume neither stages the seed nor
+// starts a one-shot container.
+type volumeMarkerChecker interface {
+	VolumeInitialized(ctx context.Context, volume string) (bool, error)
+}
+
 func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 	seed := ""
 	if v.Home {
+		if mc, ok := s.Engine.(volumeMarkerChecker); ok {
+			initialized, err := mc.VolumeInitialized(ctx, v.Name)
+			if err != nil {
+				return err
+			}
+			if initialized {
+				return nil
+			}
+		}
 		dir, cleanup, err := stageSeed(s.SeedDir, s.TmpDir)
 		if err != nil {
 			return err

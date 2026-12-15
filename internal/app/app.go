@@ -42,12 +42,32 @@ func newEngine() engine.Engine {
 	return podman.Client{R: podman.CLI{}}
 }
 
+// canonicalHostPath resolves symlinks and the on-disk case/firmlink spelling
+// of p, keeping missing trailing components.
+func canonicalHostPath(p string) string {
+	return fspath.Canonical(fspath.Real(p))
+}
+
+// canonicalPaths canonicalizes every host directory in p so one on-disk
+// spelling is used for project IDs, trust, baselines, volumes and mounts.
+func canonicalPaths(p paths.Paths) paths.Paths {
+	p.Home = canonicalHostPath(p.Home)
+	p.ConfigHome = canonicalHostPath(p.ConfigHome)
+	p.DataHome = canonicalHostPath(p.DataHome)
+	p.XDGRuntime = canonicalHostPath(p.XDGRuntime)
+	p.ConfigDir = canonicalHostPath(p.ConfigDir)
+	p.DataDir = canonicalHostPath(p.DataDir)
+	p.RuntimeDir = canonicalHostPath(p.RuntimeDir)
+	return p
+}
+
 // resolve finds the paths and the project for the current directory.
 func resolve() (*env, error) {
 	p, err := paths.FromEnv(os.Getenv)
 	if err != nil {
 		return nil, err
 	}
+	p = canonicalPaths(p)
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, err
@@ -56,8 +76,15 @@ func resolve() (*env, error) {
 	if err != nil {
 		return nil, err
 	}
+	cwd = canonicalHostPath(cwd)
 	proj := project.Resolve(cwd)
+	proj.Root = canonicalHostPath(proj.Root)
+	proj.ID = project.ComputeID(proj.Root)
 	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(p.Home, ".ssh"), filepath.Join(p.Home, ".gnupg")}
+	if runtime.GOOS == "darwin" {
+		// $TMPDIR is protected even when XDG_RUNTIME_DIR points elsewhere.
+		protected = append(protected, os.TempDir())
+	}
 	// Worktrees on the project's volume (spec 5.3).
 	vb, err := worktree.VolumeBase(p.DataDir, proj.Root, worktree.HostVolumes)
 	if err != nil {
@@ -66,7 +93,7 @@ func resolve() (*env, error) {
 	if vb != "" {
 		protected = append(protected, vb)
 	}
-	if err := project.CheckRoot(proj.Root, fspath.Real(p.Home), protected); err != nil {
+	if err := project.CheckRoot(proj.Root, p.Home, protected); err != nil {
 		return nil, err
 	}
 	return &env{paths: p, cwd: cwd, proj: proj, pm: newEngine()}, nil

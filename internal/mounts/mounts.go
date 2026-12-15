@@ -6,9 +6,11 @@ package mounts
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/volstore"
 )
 
@@ -48,6 +50,24 @@ type Volume struct {
 
 // BinaryPath is where the agent-sandbox binary is mounted in the container.
 const BinaryPath = "/usr/local/bin/agent-sandbox"
+
+// HashBinarySrc replaces the content-addressed staged binary path in a policy
+// hash: a new binary is stale (the binary label), not a configuration change
+// (spec 2.4). The podman and Apple lowerings share it so their hashes cannot
+// drift.
+const HashBinarySrc = "/agent-sandbox-binary/agent-sandbox"
+
+// NormalizeForHash returns a copy of mounts with the binary mount's source
+// replaced by HashBinarySrc, for policy hashing.
+func NormalizeForHash(ms []Mount) []Mount {
+	out := slices.Clone(ms)
+	for i := range out {
+		if !out[i].Volume && out[i].Dst == BinaryPath {
+			out[i].Src = HashBinarySrc
+		}
+	}
+	return out
+}
 
 // Input is everything the plan depends on.
 type Input struct {
@@ -145,6 +165,35 @@ func Build(in Input) (Plan, error) {
 		}
 	}
 	return p, nil
+}
+
+// ProvidedInPlace reports whether the guest path m.Dst is served by a host
+// bind of m.Src itself. The mount that provides a guest path is the deepest
+// one covering it, volumes included: a volume in between shadows an outer
+// bind, and a bind of another directory shows that directory's file, not
+// m.Src. Only when the provider is a host bind that maps the path to exactly
+// m.Src can _init remount the file read-only in place (Apple mounts nested
+// destinations by depth, not argv order; verified); everything else is
+// staged, which is always safe. Equal destinations are ambiguous and staged.
+// skip is the index of m in ms.
+func ProvidedInPlace(m Mount, ms []Mount, skip int) bool {
+	best := -1
+	for i, o := range ms {
+		if i == skip || o.Dst == BinaryPath || o.Dst == m.Dst || !fspath.Within(m.Dst, o.Dst) {
+			continue
+		}
+		if best < 0 || len(o.Dst) > len(ms[best].Dst) {
+			best = i
+		} else if len(o.Dst) == len(ms[best].Dst) {
+			return false
+		}
+	}
+	if best < 0 || ms[best].Volume || ms[best].HostVolume {
+		return false
+	}
+	p := ms[best]
+	rel := strings.TrimPrefix(strings.TrimPrefix(m.Dst, p.Dst), "/")
+	return filepath.Join(p.Src, rel) == m.Src
 }
 
 // gitMounts mounts the main .git read-only with narrow writable openings

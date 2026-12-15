@@ -361,3 +361,45 @@ func TestInitVolumeChecksMarker(t *testing.T) {
 		t.Errorf("init ran again on an initialized volume")
 	}
 }
+
+// A marker that is a directory or a symlink does not prove initialization.
+func TestVolumeInitializedRequiresRegularNonSymlinkMarker(t *testing.T) {
+	dir := t.TempDir()
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		return podmantest.Result{Out: dir + "\n"}
+	}}
+	c := podman.Client{R: f}
+	ctx := context.Background()
+	marker := filepath.Join(dir, engine.VolumeMarker)
+	if ok, err := c.VolumeInitialized(ctx, "vol"); ok || err != nil {
+		t.Errorf("missing marker = %v, %v", ok, err)
+	}
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := c.VolumeInitialized(ctx, "vol"); ok || err != nil {
+		t.Errorf("marker directory = %v, %v; want uninitialized", ok, err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, marker); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := c.VolumeInitialized(ctx, "vol"); ok || err != nil {
+		t.Errorf("marker symlink = %v, %v; want uninitialized", ok, err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := c.VolumeInitialized(ctx, "vol"); !ok || err != nil {
+		t.Errorf("regular marker = %v, %v; want initialized", ok, err)
+	}
+}

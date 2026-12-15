@@ -333,7 +333,7 @@ func TestInspectErrorsAreNotMissing(t *testing.T) {
 		}
 	}
 	missing := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
-		return applecontainertest.Result{Code: 1, Out: "Error: image not found"}
+		return applecontainertest.Result{Code: 1, Out: "Error: " + args[0] + " not found"}
 	}}
 	if ok, err := client(missing).ImageExists(context.Background(), "img"); ok || err != nil {
 		t.Errorf("missing image = %v, %v", ok, err)
@@ -343,12 +343,60 @@ func TestInspectErrorsAreNotMissing(t *testing.T) {
 	}
 }
 
+// Only exit 1 with a diagnostic naming the requested object kind counts as
+// missing; another exit code or an unrelated "not found" is an error.
+func TestNotFoundRequiresExitOneAndTargetKind(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		out  string
+	}{
+		{2, "Error: image not found"},
+		{125, "Error: volume not found"},
+		{1, "Error: config file not found"},
+		{1, "Error: helper not found"},
+	} {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			if args[0] == "image" || args[0] == "volume" {
+				return applecontainertest.Result{Code: tc.code, Out: tc.out}
+			}
+			return applecontainertest.Result{Code: tc.code, Out: tc.out}
+		}}
+		c := client(f)
+		if ok, err := c.ImageExists(context.Background(), "img"); ok || err == nil {
+			t.Errorf("code %d %q: ImageExists = %v, %v; want error", tc.code, tc.out, ok, err)
+		}
+		if ok, err := c.VolumeExists(context.Background(), "vol"); ok || err == nil {
+			t.Errorf("code %d %q: VolumeExists = %v, %v; want error", tc.code, tc.out, ok, err)
+		}
+		if err := c.Stop(context.Background(), "c", 10); err == nil {
+			t.Errorf("code %d %q: Stop treated as missing", tc.code, tc.out)
+		}
+		if err := c.Remove(context.Background(), "c"); err == nil {
+			t.Errorf("code %d %q: Remove treated as missing", tc.code, tc.out)
+		}
+		if err := c.NetworkRemove(context.Background(), "net"); err == nil {
+			t.Errorf("code %d %q: NetworkRemove treated as missing", tc.code, tc.out)
+		}
+	}
+	// Exit 1 with the target's diagnostic is missing/successful cleanup.
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: "Error: container c not found"}
+	}}
+	c := client(f)
+	if err := c.Remove(context.Background(), "c"); err != nil {
+		t.Errorf("missing container remove: %v", err)
+	}
+	if err := c.Stop(context.Background(), "c", 10); err != nil {
+		t.Errorf("missing container stop: %v", err)
+	}
+}
+
 func TestImages(t *testing.T) {
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
 		case args[0] == "image" && args[1] == "inspect":
 			if args[len(args)-1] == "missing" {
-				return applecontainertest.Result{Code: 1, Out: "not found"}
+				return applecontainertest.Result{Code: 1, Out: "Error: image not found"}
 			}
 			return applecontainertest.Result{Out: imageJSON}
 		case args[0] == "image" && args[1] == "list":
@@ -384,7 +432,9 @@ func TestImages(t *testing.T) {
 	if is[0].ID != "aaa" || is[0].RepoTags[0] != "localhost/asb-p-1:one" || is[0].Labels[labels.Kind] != "project" {
 		t.Errorf("image[0] = %+v", is[0])
 	}
-	if is[0].Containers != 1 || is[1].Containers != 1 || is[2].Containers != 0 {
+	// c1 references :one and c2 references :two, both tags of image aaa:
+	// each tag entry counts both containers of the image.
+	if is[0].Containers != 2 || is[1].Containers != 2 || is[2].Containers != 0 {
 		t.Errorf("container counts = %d, %d, %d", is[0].Containers, is[1].Containers, is[2].Containers)
 	}
 }
@@ -400,7 +450,7 @@ func TestVolumesAndMounts(t *testing.T) {
 			return applecontainertest.Result{Out: volumes}
 		case args[0] == "volume" && args[1] == "inspect":
 			if args[2] == "missing" {
-				return applecontainertest.Result{Code: 1, Out: "not found"}
+				return applecontainertest.Result{Code: 1, Out: "Error: volume not found"}
 			}
 		case args[0] == "inspect":
 			return applecontainertest.Result{Out: `[{"id":"c1","configuration":{"mounts":[{"destination":"/p"},{"destination":"/p/.git"}]}}]`}
@@ -454,6 +504,13 @@ func TestAppleSandboxRecoversLeftoverVolumeInit(t *testing.T) {
 	copies := 0
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
+		case args[0] == "volume" && args[1] == "list":
+			if oldVolume {
+				l, _ := json.Marshal(labels.Volume(proj))
+				return applecontainertest.Result{Out: fmt.Sprintf(
+					`[{"id":%q,"configuration":{"name":%q,"labels":%s}}]`, vol, vol, l)}
+			}
+			return applecontainertest.Result{Out: "[]"}
 		case args[0] == "volume" && args[1] == "inspect":
 			if oldVolume {
 				return applecontainertest.Result{Out: "[]"}
@@ -824,6 +881,7 @@ func TestProbeReadyTellsAGoneContainerFromAMissingFile(t *testing.T) {
 		"":                                  1,
 		"Error: container c is not running": 125,
 		"Error: get failed: container c not found": 125,
+		"Error: config file not found":             1,
 	} {
 		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 			if out == "" {
@@ -838,5 +896,29 @@ func TestProbeReadyTellsAGoneContainerFromAMissingFile(t *testing.T) {
 	ok := &applecontainertest.Fake{}
 	if got, err := client(ok).ProbeReady(context.Background(), "c"); err != nil || got != 0 {
 		t.Errorf("ready: %d, %v", got, err)
+	}
+}
+
+// A container without agent-sandbox labels using another tag of the same
+// image ID still makes ImageRemove refuse any tag of that image.
+func TestImageRemoveRefusesForeignContainerAnotherTag(t *testing.T) {
+	const foreign = `[
+	  {"id":"c1","configuration":{"labels":{},"image":{"reference":"localhost/asb-p-1:two"}},"status":{"state":"running"}}
+	]`
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: imageJSON}
+		case args[0] == "list":
+			return applecontainertest.Result{Out: foreign}
+		}
+		return applecontainertest.Result{}
+	}}
+	c := client(f)
+	if err := c.ImageRemove(context.Background(), "localhost/asb-p-1:one"); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("ImageRemove(:one) = %v, want in-use refusal for container on :two", err)
+	}
+	if n := len(f.CallsWith("image", "delete")); n != 0 {
+		t.Errorf("delete called %d times for an image in use", n)
 	}
 }

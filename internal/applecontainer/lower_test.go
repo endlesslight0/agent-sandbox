@@ -176,6 +176,94 @@ func TestLowerGoldenRO(t *testing.T) {
 	golden(t, "run-ro", args.Args)
 }
 
+// Lower evaluates Stat once per mount, so the returned argv, binds, staged
+// copies and policy hash cannot describe different filesystems. A path that
+// flips between directory and file on successive calls must not drop its
+// read-only overlay or hash a different argv.
+func TestLowerEvaluatesStatOncePerMount(t *testing.T) {
+	root := "/Users/u/src/proj"
+	envrc := root + "/.envrc"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: envrc, Dst: envrc, RO: true},
+	}}
+	calls := map[string]int{}
+	in.Stat = func(p string) (bool, error) {
+		calls[p]++
+		if p == envrc && calls[p] == 1 {
+			return true, nil // first evaluation sees a directory
+		}
+		if p == envrc {
+			return false, nil // later evaluations see a file
+		}
+		return true, nil
+	}
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls[root] != 1 || calls[envrc] != 1 {
+		t.Errorf("Stat calls = %v, want one per mount", calls)
+	}
+	// The first (and only) evaluation said directory: the argv must carry
+	// the read-only directory bind, not a guest bind from a second pass.
+	wantMount := []string{"--mount", "type=bind,source=" + envrc + ",target=" + envrc + ",readonly"}
+	if !containsSeq(args.Args, wantMount) {
+		t.Errorf("argv lacks the read-only overlay decided by the single Stat: %q", args.Args)
+	}
+	if len(binds.Ro) != 0 {
+		t.Errorf("binds.Ro = %q, want none for a directory", binds.Ro)
+	}
+	stable := in
+	stable.Stat = func(p string) (bool, error) { return true, nil }
+	if h, err := applecontainer.ConfigHash(stable); err != nil || h != args.Hash {
+		t.Errorf("ConfigHash = %q, %v; Lower.Hash = %q", h, err, args.Hash)
+	}
+}
+
+// CommandWithBinds builds PID 1 from the lowered binds in the same lowering
+// pass, and the policy hash covers the command that is returned.
+func TestLowerCommandWithBindsUsesOnePass(t *testing.T) {
+	root := "/Users/u/src/proj"
+	envrc := root + "/.envrc"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: envrc, Dst: envrc, RO: true},
+	}}
+	in.Stat = func(p string) (bool, error) { return p == root, nil }
+	in.Command = nil
+	calls := 0
+	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
+		calls++
+		return []string{"_init", "--ro-bind=" + strings.Join(b.Ro, ",")}
+	}
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Errorf("CommandWithBinds called %d times, want 1", calls)
+	}
+	if diff := cmp.Diff([]string{envrc}, binds.Ro); diff != "" {
+		t.Errorf("Ro (-want +got):\n%s", diff)
+	}
+	if got := args.Args[len(args.Args)-2:]; !slices.Equal(got, []string{"_init", "--ro-bind=" + envrc}) {
+		t.Errorf("PID 1 command = %q", got)
+	}
+	// Changing the command changes the hash, since it is part of the argv.
+	in2 := in
+	in2.CommandWithBinds = func(applecontainer.GuestBinds) []string { return []string{"_init", "--other"} }
+	args2, _, err := applecontainer.Lower(in2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args2.Hash == args.Hash {
+		t.Error("different PID 1 flags produced the same policy hash")
+	}
+}
+
 func TestLowerFileOverlays(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Mounts = []config.Mount{{Src: "/Users/u/.kube/kind.yaml", Dst: "/Users/u/.kube/config", RO: true}}
@@ -549,6 +637,19 @@ func TestPrepareStaged(t *testing.T) {
 
 // Apple container has no --hostname; _init sets the same hostname podman's
 // --hostname gives a Linux sandbox (asb-<project directory>).
+// The actual PID 1 argv with every guest bind kind is covered by a golden
+// too, not only by the separate bind assertions.
+func TestInitCommandGoldenBinds(t *testing.T) {
+	cfg := config.Defaults()
+	binds := applecontainer.GuestBinds{
+		Ro:     []string{"/Users/u/src/proj/.envrc"},
+		RoFrom: []string{"/run/asb-files/0/kind.yaml:/Users/u/.kube/config"},
+		RwFrom: []string{"/run/asb-shares/0/settings.json:/Users/u/.config/x/settings.json"},
+		Detach: []string{"/run/asb-shares/0"},
+	}
+	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds))
+}
+
 func TestInitCommandSetsLinuxHostname(t *testing.T) {
 	cfg := config.Defaults()
 	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", "192.168.65.1", applecontainer.GuestBinds{})

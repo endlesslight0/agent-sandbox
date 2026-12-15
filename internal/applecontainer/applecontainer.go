@@ -284,7 +284,7 @@ func (c Client) ImageExists(ctx context.Context, ref string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	if isNotFound(err) {
+	if isNotFound(err, "image") {
 		return false, nil
 	}
 	return false, err
@@ -337,7 +337,8 @@ func (c Client) ImageTags(ctx context.Context, id string) ([]string, error) {
 
 // ListImages implements engine.Engine. The CLI lists one entry per tag, so
 // an image with several tags appears several times; Containers counts the
-// containers using that tag (or carrying this image's ID label).
+// containers using the image, any state: a container may reference another
+// tag of the same image ID, or carry the image ID label.
 func (c Client) ListImages(ctx context.Context) ([]engine.Image, error) {
 	var ims []imageJSON
 	if err := c.listJSON(ctx, []string{"image", "list", "--format", "json"}, &ims); err != nil {
@@ -347,16 +348,44 @@ func (c Client) ListImages(ctx context.Context) ([]engine.Image, error) {
 	if err := c.listJSON(ctx, []string{"list", "--all", "--format", "json"}, &cs); err != nil {
 		return nil, err
 	}
-	out := make([]engine.Image, len(ims))
-	for i, im := range ims {
-		ei := engine.Image{ID: im.ID, RepoTags: []string{im.Configuration.Name}, Labels: im.labels()}
-		for _, cj := range cs {
-			if cj.Configuration.Image.Reference == im.Configuration.Name ||
-				cj.Configuration.Labels[labels.ImageID] == im.ID {
-				ei.Containers++
+	refsByID := map[string]map[string]bool{}
+	ids := map[string]bool{}
+	for _, im := range ims {
+		ids[im.ID] = true
+		if refsByID[im.ID] == nil {
+			refsByID[im.ID] = map[string]bool{}
+		}
+		if im.Configuration.Name != "" {
+			refsByID[im.ID][im.Configuration.Name] = true
+		}
+	}
+	counts := map[string]int{}
+	for _, cj := range cs {
+		used := map[string]bool{}
+		if id := cj.Configuration.Labels[labels.ImageID]; id != "" {
+			if ids[id] {
+				used[id] = true
 			}
 		}
-		out[i] = ei
+		ref := cj.Configuration.Image.Reference
+		if ids[ref] {
+			used[ref] = true
+		}
+		for id, refs := range refsByID {
+			if refs[ref] {
+				used[id] = true
+			}
+		}
+		for id := range used {
+			counts[id]++
+		}
+	}
+	out := make([]engine.Image, len(ims))
+	for i, im := range ims {
+		out[i] = engine.Image{
+			ID: im.ID, RepoTags: []string{im.Configuration.Name},
+			Labels: im.labels(), Containers: counts[im.ID],
+		}
 	}
 	return out, nil
 }
@@ -422,7 +451,7 @@ func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {
 	if err == nil {
 		return true, nil
 	}
-	if isNotFound(err) {
+	if isNotFound(err, "volume") {
 		return false, nil
 	}
 	return false, err
@@ -442,7 +471,7 @@ func (c Client) VolumeCreate(ctx context.Context, name string, l map[string]stri
 // --force: a volume a container uses is refused.
 func (c Client) VolumeRemove(ctx context.Context, name string) error {
 	_, err := c.R.Output(ctx, "volume", "delete", name)
-	return ignoreNotFound(err)
+	return ignoreNotFound(err, "volume")
 }
 
 // VolumeRemoveUnused implements engine.Engine.
@@ -495,7 +524,8 @@ func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 		var ee *engine.ExitError
 		if errors.As(err, &ee) {
 			low := strings.ToLower(ee.Stderr)
-			if strings.Contains(low, "is not running") || strings.Contains(low, "not found") {
+			if strings.Contains(low, "container") &&
+				(strings.Contains(low, "is not running") || strings.Contains(low, "not found")) {
 				return 125, nil
 			}
 		}
@@ -506,28 +536,40 @@ func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 // Stop implements engine.Engine. A missing container is not an error.
 func (c Client) Stop(ctx context.Context, nameOrID string, timeout int) error {
 	_, err := c.R.Output(ctx, "stop", "--time", strconv.Itoa(timeout), nameOrID)
-	return ignoreNotFound(err)
+	return ignoreNotFound(err, "container")
 }
 
 // Remove implements engine.Engine. A missing container is not an error.
 func (c Client) Remove(ctx context.Context, nameOrID string) error {
 	_, err := c.R.Output(ctx, "delete", "--force", nameOrID)
-	return ignoreNotFound(err)
+	return ignoreNotFound(err, "container")
 }
 
-// ignoreNotFound treats the CLI's "not found" diagnostics as success, so
-// cleanup is idempotent like podman's --ignore.
-func ignoreNotFound(err error) error {
-	if isNotFound(err) {
+// ignoreNotFound treats the CLI's "not found" diagnostic for the given
+// object kind as success, so cleanup is idempotent like podman's --ignore.
+func ignoreNotFound(err error, kind string) error {
+	if isNotFound(err, kind) {
 		return nil
 	}
 	return err
 }
 
-// isNotFound reports whether err is the CLI's "not found" diagnostic.
-func isNotFound(err error) bool {
+// isNotFound reports whether err is the CLI's exit-1 "not found" diagnostic
+// for the given object kind ("image", "volume", "network" or "container").
+// Other exit codes, or unrelated "not found" messages (a missing config file,
+// helper or wrapper error), are not a missing object.
+func isNotFound(err error, kind string) bool {
 	var ee *engine.ExitError
-	return errors.As(err, &ee) && strings.Contains(strings.ToLower(ee.Stderr), "not found")
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		return false
+	}
+	low := strings.ToLower(ee.Stderr)
+	i := strings.Index(low, kind+" ")
+	if i < 0 {
+		return false
+	}
+	j := strings.Index(low, "not found")
+	return j > i
 }
 
 // Logs implements engine.Engine.
@@ -624,7 +666,7 @@ func networkTimeoutError(args []string) error {
 // inspectNetwork returns the network, or ok=false if it does not exist.
 func (c Client) inspectNetwork(ctx context.Context, name string) (networkJSON, bool, error) {
 	out, err := c.networkOutput(ctx, "inspect", name)
-	if isNotFound(err) {
+	if isNotFound(err, "network") {
 		return networkJSON{}, false, nil
 	}
 	if err != nil {

@@ -13,8 +13,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/project"
 )
 
@@ -34,6 +36,17 @@ type Entry struct {
 	Project   string // absolute project root, from the project metadata
 	Suffix    string // home, go-mod, ...
 	Path      string // host directory
+	Home      bool
+}
+
+// Stale is one incomplete volume directory, staging directory, temporary
+// marker or metadata-only project directory inside the host volume store.
+// Path is always a direct child of the validated project directory.
+type Stale struct {
+	ProjectID string
+	Project   string // absolute project root, from the project metadata
+	Suffix    string // known volume suffix; "" for metadata-only entries
+	Path      string // absolute path under the project directory
 	Home      bool
 }
 
@@ -264,7 +277,8 @@ func ResetIncomplete(projectDir, suffix string) error {
 	return nil
 }
 
-// CleanStaging removes stale staging directories for suffix in projectDir.
+// CleanStaging removes stale staging directories and temporary ready markers
+// for suffix in projectDir. Symlinks and unexpected types are left alone.
 func CleanStaging(projectDir, suffix string) error {
 	if !validComponent(suffix) {
 		return fmt.Errorf("unsafe volume suffix %q", suffix)
@@ -276,15 +290,321 @@ func CleanStaging(projectDir, suffix string) error {
 	if err != nil {
 		return err
 	}
-	prefix := "." + suffix + tmpPrefix
+	tmp := "." + suffix + tmpPrefix
+	readyTmp := "." + suffix + readyTail + "-"
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), prefix) {
+		name := e.Name()
+		p := filepath.Join(projectDir, name)
+		switch {
+		case strings.HasPrefix(name, tmp) && len(name) > len(tmp):
+			fi, err := os.Lstat(p)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				continue
+			}
+			if err := os.RemoveAll(p); err != nil {
+				return err
+			}
+		case strings.HasPrefix(name, readyTmp) && len(name) > len(readyTmp):
+			fi, err := os.Lstat(p)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				return err
+			}
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				continue
+			}
+			if err := os.Remove(p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// ListStale returns incomplete volume directories, staging directories,
+// temporary ready markers and metadata-only project directories under
+// volumesRoot whose project metadata is valid. Unknown directories, symlinks
+// and projects with corrupt or missing metadata are skipped. Progress temp
+// entries are not complete volumes; complete volumes are returned by List.
+func ListStale(volumesRoot string) ([]Stale, error) {
+	if !filepath.IsAbs(volumesRoot) {
+		return nil, fmt.Errorf("volumes root %q is not absolute", volumesRoot)
+	}
+	ents, err := os.ReadDir(volumesRoot)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Stale
+	for _, ent := range ents {
+		name := ent.Name()
+		if !validComponent(name) || !ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		p := filepath.Join(projectDir, e.Name())
-		if err := os.RemoveAll(p); err != nil {
+		projectDir := filepath.Join(volumesRoot, name)
+		root, ok := readMetadata(projectDir, name)
+		if !ok {
+			continue
+		}
+		st, err := listProjectStale(projectDir, name, root)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st...)
+	}
+	slices.SortFunc(out, func(a, b Stale) int {
+		if c := strings.Compare(a.ProjectID, b.ProjectID); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out, nil
+}
+
+func listProjectStale(projectDir, projectID, root string) ([]Stale, error) {
+	entries, err := os.ReadDir(projectDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	suffixes := config.VolumeSuffixes()
+	var out []Stale
+	add := func(suffix, path string) {
+		out = append(out, Stale{
+			ProjectID: projectID, Project: root, Suffix: suffix,
+			Path: path, Home: suffix == "home",
+		})
+	}
+	for _, suffix := range suffixes {
+		complete, err := Complete(projectDir, suffix)
+		if err != nil || complete {
+			continue
+		}
+		dir := filepath.Join(projectDir, suffix)
+		if fi, err := os.Lstat(dir); err == nil {
+			if fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+				add(suffix, dir)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		ready := ReadyPath(projectDir, suffix)
+		if fi, err := os.Lstat(ready); err == nil {
+			if fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+				add(suffix, ready)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == metaFile || name == "." || name == ".." {
+			continue
+		}
+		p := filepath.Join(projectDir, name)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(name, ".project-") && len(name) > len(".project-") && fi.Mode().IsRegular():
+			add("", p)
+		default:
+			for _, suffix := range suffixes {
+				tmp := "." + suffix + tmpPrefix
+				readyTmp := "." + suffix + readyTail + "-"
+				switch {
+				case strings.HasPrefix(name, tmp) && len(name) > len(tmp) && fi.IsDir():
+					add(suffix, p)
+				case strings.HasPrefix(name, readyTmp) && len(name) > len(readyTmp) && fi.Mode().IsRegular():
+					add(suffix, p)
+				}
+			}
+		}
+	}
+	if len(entries) == 1 && entries[0].Name() == metaFile {
+		add("", MetaPath(projectDir))
+	}
+	return out, nil
+}
+
+// RemoveStale removes one validated stale entry. It refuses paths or names
+// that are not exact expected stale entries, complete volumes, symlinks and
+// invalid project metadata; after removing the entry it removes the project
+// directory and metadata if nothing else remains.
+func RemoveStale(volumesRoot string, st Stale) error {
+	projectDir, err := ProjectDir(volumesRoot, st.ProjectID)
+	if err != nil {
+		return err
+	}
+	root, ok := readMetadata(projectDir, st.ProjectID)
+	if !ok {
+		return fmt.Errorf("refusing to remove stale host state %s: invalid project metadata", st.Path)
+	}
+	if st.Project != "" && st.Project != root {
+		return fmt.Errorf("refusing to remove stale host state %s: project root %q does not match metadata %q", st.Path, st.Project, root)
+	}
+	path := filepath.Clean(st.Path)
+	if filepath.Dir(path) != filepath.Clean(projectDir) {
+		return fmt.Errorf("refusing to remove stale host state %s: not under %s", st.Path, projectDir)
+	}
+	base := filepath.Base(path)
+	suffixes := config.VolumeSuffixes()
+	readySuffix := func(name string) (string, bool) {
+		for _, s := range suffixes {
+			if name == "."+s+readyTail {
+				return s, true
+			}
+		}
+		return "", false
+	}
+	isSuffix := func(name string) bool { return slices.Contains(suffixes, name) }
+	switch {
+	case base == metaFile:
+		fi, err := os.Lstat(path)
+		if err != nil {
 			return err
 		}
+		if !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to remove metadata %s: not a regular file", path)
+		}
+		entries, err := os.ReadDir(projectDir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.Name() != metaFile {
+				return fmt.Errorf("refusing to remove metadata %s: %s still exists", path, e.Name())
+			}
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err := os.Remove(projectDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	case isSuffix(base):
+		complete, err := Complete(projectDir, base)
+		if err != nil {
+			return err
+		}
+		if complete {
+			return fmt.Errorf("refusing to remove complete volume %s as stale", path)
+		}
+		if err := ResetIncomplete(projectDir, base); err != nil {
+			return err
+		}
+	case func() bool { _, ok := readySuffix(base); return ok }():
+		suffix, _ := readySuffix(base)
+		complete, err := Complete(projectDir, suffix)
+		if err != nil {
+			return err
+		}
+		if complete {
+			return fmt.Errorf("refusing to remove ready marker %s of a complete volume", path)
+		}
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to remove ready marker %s: not a regular file", path)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	case strings.HasPrefix(base, ".project-") && len(base) > len(".project-"):
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to remove metadata temp %s: not a regular file", path)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	default:
+		matched := false
+		for _, suffix := range suffixes {
+			tmp := "." + suffix + tmpPrefix
+			readyTmp := "." + suffix + readyTail + "-"
+			switch {
+			case strings.HasPrefix(base, tmp) && len(base) > len(tmp):
+				fi, err := os.Lstat(path)
+				if err != nil {
+					return err
+				}
+				if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+					return fmt.Errorf("refusing to remove staging entry %s: not a directory", path)
+				}
+				if err := os.RemoveAll(path); err != nil {
+					return err
+				}
+				matched = true
+			case strings.HasPrefix(base, readyTmp) && len(base) > len(readyTmp):
+				fi, err := os.Lstat(path)
+				if err != nil {
+					return err
+				}
+				if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+					return fmt.Errorf("refusing to remove ready temp %s: not a regular file", path)
+				}
+				if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				matched = true
+			}
+			if matched {
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("refusing to remove unrecognized stale path %s", path)
+		}
+	}
+	return removeMetaIfEmpty(projectDir, st.ProjectID)
+}
+
+func removeMetaIfEmpty(projectDir, projectID string) error {
+	entries, err := os.ReadDir(projectDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(entries) != 1 || entries[0].Name() != metaFile {
+		return nil
+	}
+	if _, ok := readMetadata(projectDir, projectID); !ok {
+		return fmt.Errorf("refusing to remove project metadata in %s: invalid metadata", projectDir)
+	}
+	if err := os.Remove(MetaPath(projectDir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(projectDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 	return nil
 }
@@ -378,24 +698,12 @@ func RemoveVolume(volumesRoot string, e Entry) error {
 	if err := os.Remove(ready); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	entries, err := os.ReadDir(projectDir)
-	if err == nil {
-		remaining := 0
-		for _, ent := range entries {
-			if ent.Name() != metaFile {
-				remaining++
-			}
-		}
-		if remaining == 0 {
-			if err := os.Remove(MetaPath(projectDir)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			if err := os.Remove(projectDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		}
+	// A volume's staging directories and temporary ready markers belong to
+	// it even when an earlier removal was interrupted; clean them too.
+	if err := CleanStaging(projectDir, e.Suffix); err != nil {
+		return err
 	}
-	return nil
+	return removeMetaIfEmpty(projectDir, e.ProjectID)
 }
 
 // CopyTree copies the contents of directory src into the existing directory

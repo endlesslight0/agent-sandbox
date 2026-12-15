@@ -59,7 +59,10 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 		if !exists {
 			return nil
 		}
-		if err := s.removeInitContainers(ctx, v.Name); err != nil {
+		if err := s.verifyOldVolume(ctx, v.Name, projectID, projectRoot); err != nil {
+			return err
+		}
+		if err := s.removeVolumeHelpers(ctx, v.Name); err != nil {
 			return err
 		}
 		if err := s.Engine.VolumeRemoveUnused(ctx, v.Name); err != nil {
@@ -67,7 +70,7 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 		}
 		return nil
 	}
-	if err := s.removeInitContainers(ctx, v.Name); err != nil {
+	if err := s.removeVolumeHelpers(ctx, v.Name); err != nil {
 		return err
 	}
 	if err := volstore.ResetIncomplete(projectDir, suffix); err != nil {
@@ -90,6 +93,11 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 	oldExists, err := s.Engine.VolumeExists(ctx, v.Name)
 	if err != nil {
 		return err
+	}
+	if oldExists {
+		if err := s.verifyOldVolume(ctx, v.Name, projectID, projectRoot); err != nil {
+			return err
+		}
 	}
 	migrated := false
 	if oldExists {
@@ -155,6 +163,28 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 		}
 	}
 	return nil
+}
+
+// verifyOldVolume refuses a same-named volume that is not an agent-sandbox
+// volume of this project (owned label, matching project ID, and root when
+// present), so an unlabelled user volume is never migrated or removed.
+func (s *Sandbox) verifyOldVolume(ctx context.Context, name, projectID, projectRoot string) error {
+	vs, err := s.Engine.ListVolumes(ctx, nil)
+	if err != nil {
+		return err
+	}
+	for _, v := range vs {
+		if v.Name != name {
+			continue
+		}
+		l := v.Labels
+		if !labels.IsOwned(l) || l[labels.ProjectID] != projectID ||
+			(l[labels.Project] != "" && l[labels.Project] != projectRoot) {
+			return fmt.Errorf("volume %s exists but is not an agent-sandbox volume of project %s; refusing to migrate or remove it", name, projectRoot)
+		}
+		return nil
+	}
+	return fmt.Errorf("volume %s exists but is not listed; refusing to migrate or remove it", name)
 }
 
 // copyHostSeed copies the trusted home seed into a fresh staging directory,

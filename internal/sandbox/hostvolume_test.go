@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ type hostEngine struct {
 
 	mu                sync.Mutex
 	oldVolumes        map[string]bool
+	oldLabels         map[string]map[string]string
 	initialized       map[string]bool
 	oldData           map[string]string
 	copyFails         bool
@@ -37,6 +39,7 @@ type hostEngine struct {
 func newHostEngine() *hostEngine {
 	return &hostEngine{
 		oldVolumes:  map[string]bool{},
+		oldLabels:   map[string]map[string]string{},
 		initialized: map[string]bool{},
 		oldData:     map[string]string{},
 	}
@@ -76,6 +79,25 @@ func (h *hostEngine) VolumeExists(_ context.Context, name string) (bool, error) 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.oldVolumes[name], nil
+}
+
+func (h *hostEngine) ListVolumes(_ context.Context, want map[string]string) ([]engine.Volume, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []engine.Volume
+	for name := range h.oldVolumes {
+		l := h.oldLabels[name]
+		ok := true
+		for k, v := range want {
+			if l[k] != v {
+				ok = false
+			}
+		}
+		if ok {
+			out = append(out, engine.Volume{Name: name, Labels: l})
+		}
+	}
+	return out, nil
 }
 
 func (h *hostEngine) CopyVolumeToDir(_ context.Context, volume, dir, _ string, _ map[string]string) error {
@@ -280,6 +302,7 @@ func TestHostVolumeMigratesOldNamedVolume(t *testing.T) {
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
 	e.initialized[home.Name] = true
 	e.oldData[home.Name] = "from-old-volume"
 	seed := t.TempDir()
@@ -321,6 +344,7 @@ func TestHostVolumeMigrationFailureRetries(t *testing.T) {
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
 	e.initialized[home.Name] = true
 	e.oldData[home.Name] = "important"
 	e.copyFails = true
@@ -383,6 +407,7 @@ func TestHostVolumeMigrationRefusesWhileOldSandboxRuns(t *testing.T) {
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
 	e.initialized[home.Name] = true
 	e.oldData[home.Name] = "live"
 	e.projectContainers = []engine.Container{{
@@ -414,6 +439,7 @@ func TestHostVolumeConcurrentMigration(t *testing.T) {
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
 	e.initialized[home.Name] = true
 	e.oldData[home.Name] = "shared-migration"
 	var wg sync.WaitGroup
@@ -449,6 +475,7 @@ func TestHostVolumeSkipsUninitializedOldVolume(t *testing.T) {
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
 	e.initialized[home.Name] = false
 	seed := t.TempDir()
 	if err := os.WriteFile(filepath.Join(seed, "seed.txt"), []byte("fresh\n"), 0o600); err != nil {
@@ -476,6 +503,7 @@ func TestHostVolumeMigrationRemovalFailureIsRetried(t *testing.T) {
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
 	e.initialized[home.Name] = true
 	e.oldData[home.Name] = "data"
 	e.removeOldFail = true
@@ -495,5 +523,55 @@ func TestHostVolumeMigrationRemovalFailureIsRetried(t *testing.T) {
 	}
 	if e.copyCalls != 1 {
 		t.Errorf("copy calls = %d, want 1 (already migrated)", e.copyCalls)
+	}
+}
+
+// A same-named volume that is not labelled as this project's agent-sandbox
+// volume is a user collision: never migrate, copy or remove it.
+func TestHostVolumeRefusesUnlabelledOldVolume(t *testing.T) {
+	for _, withComplete := range []bool{false, true} {
+		p := hostProject(t)
+		dataDir := t.TempDir()
+		home, mod := hostVolumes(t, dataDir, p, true, true)
+		if withComplete {
+			projectDir, err := volstore.EnsureProject(volstore.Root(dataDir), p.ID, p.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(home.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(home.Dir, "keep"), []byte("mine"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := volstore.MarkReady(projectDir, "home"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e := newHostEngine()
+		e.oldVolumes[home.Name] = true
+		if withComplete {
+			e.oldLabels[home.Name] = map[string]string{"user": "volume"}
+		} else {
+			e.oldLabels[home.Name] = nil // unlabelled
+		}
+		e.initialized[home.Name] = true
+		s := newHostSandbox(t, e, dataDir, t.TempDir(), p, home, mod)
+		if err := s.ensureVolumes(context.Background()); err == nil || !strings.Contains(err.Error(), "not an agent-sandbox volume") {
+			t.Fatalf("complete=%v: err = %v, want a collision refusal", withComplete, err)
+		}
+		if e.copyCalls != 0 {
+			t.Errorf("complete=%v: copied from an unlabelled volume", withComplete)
+		}
+		if !e.oldVolumes[home.Name] || len(e.removedOld) != 0 {
+			t.Errorf("complete=%v: unlabelled volume was removed: %q", withComplete, e.removedOld)
+		}
+		if withComplete {
+			if b, err := os.ReadFile(filepath.Join(home.Dir, "keep")); err != nil || string(b) != "mine" {
+				t.Errorf("complete host dir changed: %q, %v", b, err)
+			}
+		} else if _, err := os.Stat(home.Dir); !os.IsNotExist(err) {
+			t.Errorf("collision published a host volume dir: %v", err)
+		}
 	}
 }

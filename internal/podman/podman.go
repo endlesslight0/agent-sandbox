@@ -117,7 +117,7 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 // A volume whose marker exists is already initialized and is left alone;
 // this also covers interrupted starts from before the marker was checked.
 func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string) error {
-	initialized, err := c.volumeInitialized(ctx, volume)
+	initialized, err := c.VolumeInitialized(ctx, volume)
 	if err != nil {
 		return err
 	}
@@ -127,10 +127,12 @@ func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, ima
 	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, l)})
 }
 
-// volumeInitialized reports whether the volume holds the init marker. The
+// VolumeInitialized reports whether the volume holds the init marker. The
 // rootless volume's mountpoint is accessible to the host user; checking it
-// avoids starting (and attaching) a container for every existing volume.
-func (c Client) volumeInitialized(ctx context.Context, volume string) (bool, error) {
+// avoids starting (and attaching) a container for every existing volume and
+// lets the caller skip staging the home seed for an initialized volume. The
+// marker must be a regular, non-symlink file.
+func (c Client) VolumeInitialized(ctx context.Context, volume string) (bool, error) {
 	out, err := c.R.Output(ctx, "volume", "inspect", "--format", "{{.Mountpoint}}", volume)
 	if err != nil {
 		return false, err
@@ -141,10 +143,10 @@ func (c Client) volumeInitialized(ctx context.Context, volume string) (bool, err
 		// initialize it (the next run can check the marker once it exists).
 		return false, nil
 	}
-	_, err = os.Stat(filepath.Join(mp, engine.VolumeMarker))
+	fi, err := os.Lstat(filepath.Join(mp, engine.VolumeMarker))
 	switch {
 	case err == nil:
-		return true, nil
+		return fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0, nil
 	case errors.Is(err, fs.ErrNotExist):
 		return false, nil
 	default:

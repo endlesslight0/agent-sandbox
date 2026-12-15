@@ -131,9 +131,11 @@ type Engine interface {
 	// InitVolume makes sure a volume is initialized for the session user:
 	// the marker is written last, after the seed (if seedDir is not "") is
 	// copied and ownership fixed. An already-initialized volume (marker
-	// present) is left untouched and no container runs. Any one-shot init
+	// present) is left untouched: podman checks the marker on the host
+	// mountpoint and starts no container; Apple container's one-shot script
+	// starts, checks the marker first and exits 0. Any one-shot init
 	// container gets labels, so leftovers from an interrupted init can be
-	// found and removed (spec 2.1, 3.5).
+	// found and removed (spec 2.1, 3.5, 12.3).
 	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string) error
 	// CopyVolumeToDir copies an initialized named volume's contents into the
 	// host directory dir (bind-mounted read-write by the one-shot helper) so

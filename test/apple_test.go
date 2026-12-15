@@ -263,9 +263,7 @@ func TestAppleSetuidBinaryGainsNothing(t *testing.T) {
 
 // A user namespace gives its creator capabilities over the namespace's own
 // mounts, but a read-only mount inherited from the parent namespace stays
-// read-only there (its flags are locked) and cannot be unmounted into
-// view. Whether `unshare` works at all is recorded, so a refusal is not
-// mistaken for a held overlay; the file must be unchanged either way.
+// read-only there (its flags are locked) and cannot be unmounted into view.
 func TestAppleUserNamespaceCannotUndoReadOnlyOverlay(t *testing.T) {
 	e := newAppleProject(t)
 	envrc := filepath.Join(e.root, ".envrc")
@@ -273,17 +271,18 @@ func TestAppleUserNamespaceCannotUndoReadOnlyOverlay(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := e.run(e.root, "", "--", "unshare", "-Urm", "true")
-	works := r.code == 0
-	t.Logf("unshare -Urm true: exit %d, stderr %q", r.code, r.stderr)
-	if works {
-		for name, script := range map[string]string{
-			"remount": `mount -o remount,rw,bind "$1" "$1"; echo pwned >> "$1"`,
-			"umount":  `umount "$1"; echo pwned >> "$1"`,
-		} {
-			r := e.run(e.root, "", "--", "unshare", "-Urm", "sh", "-c", script, "sh", envrc)
-			if r.code == 0 {
-				t.Errorf("%s in a user namespace succeeded; stdout %q stderr %q", name, r.stdout, r.stderr)
-			}
+	if r.code != 0 {
+		t.Fatalf("unshare -Urm true failed inside the sandbox: exit %d, stdout %q stderr %q", r.code, r.stdout, r.stderr)
+	}
+	for name, script := range map[string]string{
+		"remount": `if mount -o remount,rw,bind "$1" "$1" 2>/dev/null; then echo mount=ok; else echo mount=refused; fi; ` +
+			`if echo pwned >> "$1" 2>/dev/null; then echo write=ok; else echo write=refused; fi`,
+		"umount": `if umount "$1" 2>/dev/null; then echo mount=ok; else echo mount=refused; fi; ` +
+			`if echo pwned >> "$1" 2>/dev/null; then echo write=ok; else echo write=refused; fi`,
+	} {
+		r := e.run(e.root, "", "--", "unshare", "-Urm", "sh", "-c", script, "sh", envrc)
+		if r.code != 0 || !strings.Contains(r.stdout, "mount=refused\n") || !strings.Contains(r.stdout, "write=refused\n") || strings.Contains(r.stdout, "write=ok") {
+			t.Errorf("%s in a user namespace was not refused: exit %d stdout %q stderr %q", name, r.code, r.stdout, r.stderr)
 		}
 	}
 	if got := e.mustRun(e.root, "", "--", "cat", envrc); got != "export A=1\n" {
@@ -363,13 +362,83 @@ func TestAppleCaseInsensitiveOptInReportsFindings(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	e := newAppleProjectAt(t, root, openAppleConfig)
-	// .ENVRC does not exist at start: the folded post-session scan reports it.
-	e.mustRun(e.root, "", "--", "sh", "-c", "echo x > .ENVRC")
+	// Neither protected path exists at start: the folded post-session scan
+	// reports both case-alias creations.
+	e.mustRun(e.root, "", "--", "sh", "-c", "echo x > .ENVRC; mkdir -p .CLAUDE && echo '{}' > .CLAUDE/SETTINGS.json")
 	findings, err := os.ReadFile(filepath.Join(e.dataHome, "state", e.id, "findings"))
-	if err != nil || !strings.Contains(string(findings), ".ENVRC") {
-		t.Errorf("findings = %q, %v; want .ENVRC", findings, err)
+	if err != nil || !strings.Contains(string(findings), ".ENVRC") || !strings.Contains(strings.ToLower(string(findings)), "settings.json") {
+		t.Errorf("findings = %q, %v; want .ENVRC and settings.json", findings, err)
 	}
+	if !strings.Contains(string(findings), "deny-list path not protected read-only") {
+		t.Errorf("findings lack the unprotected deny-list reason: %q", findings)
+	}
+}
 
+// An existing protected file changed from inside the session through a
+// differently cased file alias is reported as changed against the baseline.
+func TestAppleCaseInsensitiveFileAliasChangeReported(t *testing.T) {
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig)
+	envrc := filepath.Join(e.root, ".envrc")
+	if err := os.WriteFile(envrc, []byte("export A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.mustRun(e.root, "", "--", "true")
+	r := e.run(e.root, "", "--", "sh", "-c", "echo 'export A=2' > .ENVRC")
+	if r.code != 0 {
+		t.Fatalf("session write: exit %d, stderr %q", r.code, r.stderr)
+	}
+	if !strings.Contains(r.stderr, "changed since the last clean session") || !strings.Contains(r.stderr, envrc) {
+		t.Errorf("file-alias change not reported: %s", r.stderr)
+	}
+	if b, _ := os.ReadFile(envrc); string(b) != "export A=2\n" {
+		t.Errorf(".envrc was not changed through .ENVRC: %q", b)
+	}
+}
+
+// Default APFS is case-insensitive, including directory names. Directory
+// deny-list overlays are enforced at the dentry, so writes through a
+// differently cased directory name must fail and leave host files unchanged.
+func TestAppleCaseInsensitiveDirectoryAliasesStayReadOnly(t *testing.T) {
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig)
+	e.mustRun(e.root, "", "init")
+	if err := os.MkdirAll(filepath.Join(e.root, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(e.root, ".claude", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitConfig := filepath.Join(e.root, ".git", "config")
+	before, err := os.ReadFile(gitConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectConfig := filepath.Join(e.root, ".agent-sandbox", "config.toml")
+	beforeProject, err := os.ReadFile(projectConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := []string{".GIT/config", ".GIT/hooks/pre-commit", ".CLAUDE/HOOKS/new", ".AGENT-SANDBOX/config.toml"}
+	got := e.mustRun(e.root, "", "--", "sh", "-c",
+		`for f in `+strings.Join(targets, " ")+`; do if echo x >> "$f" 2>/dev/null; then echo "$f=wrote"; else echo "$f=readonly"; fi; done`)
+	for _, line := range strings.Split(strings.TrimSpace(got), "\n") {
+		if !strings.HasSuffix(line, "=readonly") {
+			t.Errorf("directory alias write not refused: %q", line)
+		}
+	}
+	if after, _ := os.ReadFile(gitConfig); string(after) != string(before) {
+		t.Errorf(".git/config changed through directory alias: %q", after)
+	}
+	if after, _ := os.ReadFile(projectConfig); string(after) != string(beforeProject) {
+		t.Errorf(".agent-sandbox/config.toml changed through directory alias: %q", after)
+	}
+	for _, p := range []string{
+		filepath.Join(e.root, ".git", "hooks", "pre-commit"),
+		filepath.Join(e.root, ".claude", "hooks", "new"),
+	} {
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("directory alias created %s: %v", p, err)
+		}
+	}
 }
 
 // The baseline is persisted: a change made by a background process after a
@@ -707,8 +776,8 @@ func TestAppleAllowlistNetwork(t *testing.T) {
 // not just by setting proxy variables. Direct connections that bypass the
 // proxy (including to an allowed domain, a public IP, the gateway/DNS
 // forwarder, and direct DNS) must all fail while the proxied allowed domain
-// still works. curlCode treats any curl failure (including vmnet's
-// accept-then-close and DNS failures) as blocked.
+// still works. The gateway and direct IP probes require curl's rc 7
+// ("No route to host", the nftables reject), not vmnet's accept-then-close.
 func TestAppleAllowlistDirectConnectionsBlocked(t *testing.T) {
 	cfg := "network = \"allowlist\"\nallow_domains = [\"example.com\"]\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
 	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
@@ -718,13 +787,17 @@ func TestAppleAllowlistDirectConnectionsBlocked(t *testing.T) {
 	script := ownGateway +
 		curlCode("proxied", "https://example.com", "-m 15") + "\n" +
 		curlCode("direct_allowed", "https://example.com", "-m 15", "--noproxy '*'") + "\n" +
-		curlCode("direct_ip", "https://1.1.1.1", "-m 5", "--noproxy '*'") + "\n" +
-		curlCode("direct_gateway", fmt.Sprintf("http://'\"$gw\"':%d/", gwPort), "-m 3", "--noproxy '*'") + "\n" +
+		curlProbe("direct_ip", "https://1.1.1.1", "-m 5", "--noproxy '*'") + "\n" +
+		curlProbe("direct_gateway", fmt.Sprintf("http://'\"$gw\"':%d/", gwPort), "-m 3", "--noproxy '*'") + "\n" +
 		`if timeout 5 getent hosts example.com >/dev/null 2>&1; then echo "dns=resolved"; else echo "dns=blocked"; fi`
 	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
-	want := "proxied=200\ndirect_allowed=blocked\ndirect_ip=blocked\ndirect_gateway=blocked\ndns=blocked\n"
-	if got != want {
-		t.Errorf("allowlist direct connections:\n got %q\nwant %q", got, want)
+	for _, want := range []string{"proxied=200\n", "direct_allowed=blocked\n", "direct_ip_rc=7\n", "direct_gateway_rc=7\n", "dns=blocked\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("allowlist direct connections lack %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Empty reply") || strings.Contains(got, "direct_ip_rc=0") || strings.Contains(got, "direct_gateway_rc=0") {
+		t.Errorf("allowlist direct connections were not rejected by nftables:\n%s", got)
 	}
 }
 
@@ -979,6 +1052,46 @@ func TestAppleKilledSandboxIsReported(t *testing.T) {
 	r := e.run(e.root, "", "--", "true")
 	if r.code != 0 || !strings.Contains(r.stderr, "stopped without reporting an exit code; its logs:") {
 		t.Errorf("run after kill: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+// A failed _init (here: a file bind target that is a directory) logs its
+// error and exit marker; the next start reports the non-zero exit and logs
+// and removes the failed container.
+func TestAppleFailedInitLogsAreReported(t *testing.T) {
+	srcDir, err := os.MkdirTemp(os.Getenv("HOME"), "asb-init-fail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(srcDir) })
+	src := filepath.Join(srcDir, "kind.yaml")
+	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := openAppleConfig + "mounts = [{ src = " + strconv.Quote(src) + ", dst = \"~/.kube/config\", ro = true }]\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	e.mustRun(e.root, "", "--", "true")
+	// Stop the first sandbox so the next run starts a fresh container and
+	// runs _init again after the target is replaced by a directory.
+	e.mustRun(e.root, "", "stop")
+	target := filepath.Join(volstore.Root(e.dataHome), e.id, "home", ".kube", "config")
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := e.run(e.root, "", "--", "true")
+	if r.code == 0 {
+		t.Fatalf("sandbox started despite failing _init")
+	}
+	for _, want := range []string{"exited during startup", "file bind target", "exit status 1"} {
+		if !strings.Contains(r.stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, r.stderr)
+		}
+	}
+	if cs := e.containers(); len(cs) != 0 {
+		t.Errorf("failed container left behind: %+v", cs)
 	}
 }
 
