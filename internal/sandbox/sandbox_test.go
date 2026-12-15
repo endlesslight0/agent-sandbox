@@ -34,6 +34,7 @@ type world struct {
 	vanish     bool  // the first exec finds the container gone
 	initFails  bool
 	readyAfter int  // ready probes that fail before the ready file appears
+	readyCode  int  // their exit code (default 1: no file yet)
 	dieOnStart bool // _init fails: the container exits before ready
 	labels     map[string]string
 }
@@ -87,6 +88,9 @@ func (w *world) handle(args []string) podmantest.Result {
 		}
 		if w.readyAfter > 0 {
 			w.readyAfter--
+			if w.readyCode != 0 {
+				return podmantest.Result{Code: w.readyCode}
+			}
 			return podmantest.Result{Code: 1}
 		}
 		return podmantest.Result{}
@@ -384,6 +388,61 @@ func TestReadyWaitPolls(t *testing.T) {
 	}
 	if n := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready")); n != 4 {
 		t.Errorf("ready probes = %d, want 4", n)
+	}
+}
+
+// An engine failure code while the container still runs is not fatal: the
+// probe goes on until the file appears.
+func TestReadyWaitSurvivesEngineFailureWhileRunning(t *testing.T) {
+	w := &world{readyAfter: 2, readyCode: 125}
+	s, f, _ := newSandbox(t, w)
+	s.ReadyPoll = time.Millisecond
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready")); n != 3 {
+		t.Errorf("ready probes = %d, want 3", n)
+	}
+}
+
+// hangingProbe blocks the ready probe like a slow `container exec` until its
+// context ends, then fails as a killed child does.
+type hangingProbe struct {
+	*podmantest.Fake
+	started chan struct{}
+}
+
+func (h hangingProbe) Output(ctx context.Context, args ...string) ([]byte, error) {
+	if len(args) > 2 && args[0] == "exec" && args[2] == "test" {
+		h.started <- struct{}{}
+		<-ctx.Done()
+		return nil, &engine.ExitError{Command: "podman", Args: args, Code: -1}
+	}
+	return h.Fake.Output(ctx, args...)
+}
+
+// Ctrl-C during startup must end the wait: a cancelled context is the
+// error, not "not ready yet" and not "the sandbox exited".
+func TestReadyWaitStopsWithContext(t *testing.T) {
+	w := &world{}
+	s, f, _ := newSandbox(t, w)
+	h := hangingProbe{Fake: f, started: make(chan struct{}, 1)}
+	s.Engine = podman.Client{R: h}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := s.Exec(ctx, execArgv); done <- err }()
+	<-h.started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitReady did not stop with its context")
+	}
+	if len(f.CallsWith("rm")) != 0 {
+		t.Error("a cancelled start was reported as an exited sandbox")
 	}
 }
 

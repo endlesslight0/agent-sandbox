@@ -148,8 +148,11 @@ type Engine interface {
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
 	Run(ctx context.Context, spec RunSpec) error
 	Exec(ctx context.Context, stdio Stdio, spec ExecSpec) (int, error)
-	// ReadyArgs returns the argv that probes the non-empty ready file.
-	ReadyArgs(container string) []string
+	// ProbeReady runs `test -s` on the ready file in the container and
+	// returns its exit code (0: ready, 1: not yet; the engine's own failure
+	// codes mean the container may be gone). It must stop with ctx, which
+	// is returned as the error.
+	ProbeReady(ctx context.Context, container string) (int, error)
 	Stop(ctx context.Context, nameOrID string, timeout int) error
 	Remove(ctx context.Context, nameOrID string) error
 	Logs(ctx context.Context, nameOrID string, w io.Writer) error

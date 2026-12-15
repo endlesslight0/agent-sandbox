@@ -143,7 +143,8 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
 8. After the exec returns, run the post-session scan (section 7) and exit with the command's exit code.
 
 If the container vanishes between step 6 and the exec (the idle race), retry steps 5–7 exactly once, again under a
-shared prune lock.
+shared prune lock. This relies on podman's exit 125 for its own failures; on Apple container there is no such retry
+(section 12.3).
 
 ### 2.5 Prune
 
@@ -447,6 +448,8 @@ If any of steps 1 to 4 fails, exit non-zero before writing `ready`. **Never run 
 
 The wrapper waits for ready by polling `podman exec <c> test -s /run/asb/ready` (non-empty, not just present) for up
 to 10 s. On timeout, or if the container exits first, it prints `podman logs`, then stops and removes the container.
+The probe runs through the engine's `Output` (not the interactive `Stream`), so Ctrl-C during startup ends the wait:
+a cancelled context is returned as the error, never read as "not ready yet" or "the container is gone".
 
 ### 4.3 Sessions
 
@@ -882,6 +885,16 @@ SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit n
 mounts are staged only when a container is about to start (`Sandbox.Stage`), after a previous one and its staged
 files are removed. `stop` removes the staged copies first and then the network, and reports both errors if both
 fail: a network that cannot be removed must not keep a copy of a kubeconfig on disk.
+
+Apple's CLI differs from podman's in two verified ways (container 1.7.1) that the code accounts for:
+`container exec` on a stopped or missing container exits 1 (`Error: container X is not running`, `... not found`),
+never 125, and a command's own exit code passes through unchanged. The idle-race retry of section 2.4 therefore never
+fires: retrying on 1 could not be told from the command's own exit 1 and might run it twice, so a lost race is
+reported as the CLI's error and the user runs the command again. The ready probe (`test -s`) also exits 1 for a dead
+container, so `ProbeReady` maps those diagnostics to 125, which makes the wait check the container at once and report
+an early `_init` failure with its logs instead of polling to the timeout. And `container image delete` removes an
+image a container uses, so `ImageRemove` refuses any image a container in any state uses, which keeps `prune` and
+the project-image cleanup from removing it.
 
 `DAC_OVERRIDE` is kept only until the drop: `_init` creates the missing components of a file mount's destination, and
 root without it is subject to the permissions of the directories above. It does not survive into sessions. Before

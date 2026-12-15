@@ -347,9 +347,11 @@ func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (in
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
-// ReadyArgs implements engine.Engine.
-func (c Client) ReadyArgs(container string) []string {
-	return []string{"exec", container, "test", "-s", initd.ReadyFile}
+// ProbeReady implements engine.Engine. It runs through Output, which stops
+// with ctx, unlike the interactive Stream.
+func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
+	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
+	return engine.ExitCode(ctx, err)
 }
 
 // EnsureNetwork implements engine.Engine. pasta gives every container its

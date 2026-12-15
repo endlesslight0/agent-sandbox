@@ -106,7 +106,12 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 	if err != nil || code != 125 {
 		return code, err
 	}
-	// 125 is the engine's own failure code. Retry only if the container is gone.
+	// 125 is podman's own failure code. Retry only if the container is gone.
+	// Apple's CLI never uses it for this: exec on a stopped or missing
+	// container exits 1 (verified on 1.7.1), which cannot be told from the
+	// command's own exit 1, and retrying that could run the command twice.
+	// So on Apple a lost idle race surfaces as the CLI's error and the user
+	// runs the command again (spec 2.4, 12.3).
 	running, err := s.running(ctx)
 	if err != nil || running {
 		return code, nil
@@ -226,7 +231,7 @@ func (s *Sandbox) waitReady(ctx context.Context) error {
 	for {
 		// Non-empty, not just present: _init creates it empty at the start of
 		// setup and writes it after the privilege drop.
-		code, err := s.Engine.Exec(ctx, engine.Stdio{}, engine.ExecSpec{Args: s.Engine.ReadyArgs(s.Container)})
+		code, err := s.Engine.ProbeReady(ctx, s.Container)
 		if err != nil {
 			return err
 		}

@@ -464,9 +464,25 @@ func (c Client) Exec(ctx context.Context, stdio engine.Stdio, spec engine.ExecSp
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
-// ReadyArgs implements engine.Engine.
-func (c Client) ReadyArgs(container string) []string {
-	return []string{"exec", container, "test", "-s", initd.ReadyFile}
+// ProbeReady implements engine.Engine. It runs through Output, which stops
+// with ctx, unlike the interactive Stream. `container exec` on a container
+// that is not running exits 1, the probe's own "no file yet" code (verified
+// on 1.7.1), so those diagnostics are reported as 125 (the engine's own
+// failure): waitReady then checks the container instead of polling a dead
+// one until the timeout.
+func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
+	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
+	code, cerr := engine.ExitCode(ctx, err)
+	if cerr == nil && code == 1 {
+		var ee *engine.ExitError
+		if errors.As(err, &ee) {
+			low := strings.ToLower(ee.Stderr)
+			if strings.Contains(low, "is not running") || strings.Contains(low, "not found") {
+				return 125, nil
+			}
+		}
+	}
+	return code, cerr
 }
 
 // Stop implements engine.Engine. A missing container is not an error.

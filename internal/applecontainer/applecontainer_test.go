@@ -635,3 +635,28 @@ func TestImageRemoveRefusesImagesInUse(t *testing.T) {
 		t.Errorf("unknown ref: %v", err)
 	}
 }
+
+// `container exec` on a container that is not running exits 1, like the
+// probe's own "no file yet" (verified on 1.7.1). Only the first is mapped to
+// the engine failure code, which makes waitReady check the container.
+func TestProbeReadyTellsAGoneContainerFromAMissingFile(t *testing.T) {
+	for out, want := range map[string]int{
+		"":                                  1,
+		"Error: container c is not running": 125,
+		"Error: get failed: container c not found": 125,
+	} {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			if out == "" {
+				return applecontainertest.Result{Code: 1}
+			}
+			return applecontainertest.Result{Code: 1, Out: out}
+		}}
+		if got, err := client(f).ProbeReady(context.Background(), "c"); err != nil || got != want {
+			t.Errorf("stderr %q: code %d, %v; want %d", out, got, err, want)
+		}
+	}
+	ok := &applecontainertest.Fake{}
+	if got, err := client(ok).ProbeReady(context.Background(), "c"); err != nil || got != 0 {
+		t.Errorf("ready: %d, %v", got, err)
+	}
+}
