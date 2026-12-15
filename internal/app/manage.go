@@ -184,11 +184,11 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	if len(c.Names) > 0 {
 		name = c.Names[0]
 	}
-	// Apple container: the sandbox's own network, named after it.
-	if err := e.pm.NetworkRemove(ctx, name); err != nil {
-		return err
-	}
-	return engine.RemoveStaged(e.paths.DataDir, name)
+	// Both are cleaned up even if one fails; the staged copies (they can
+	// hold a kubeconfig) go first. The network is Apple container's, the
+	// sandbox's own, named after it.
+	stagedErr := engine.RemoveStaged(e.paths.DataDir, name)
+	return errors.Join(stagedErr, e.pm.NetworkRemove(ctx, name))
 }
 
 // WorktreeList shows this project's sandbox worktrees (spec 5.3).

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,8 +11,12 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/image"
+	"k8c.io/agent-sandbox/internal/paths"
 )
 
 func TestFormatUptime(t *testing.T) {
@@ -119,5 +124,39 @@ func TestCaseDirs(t *testing.T) {
 	got := caseDirs(cfg, []string{"/project"})
 	if want := []string{"/project", "/rw"}; !slices.Equal(got, want) {
 		t.Errorf("caseDirs = %q, want %q", got, want)
+	}
+}
+
+// A network that cannot be removed must not leave the staged copies (for
+// example a kubeconfig) behind, and the error still surfaces.
+func TestStopContainerRemovesStagedFilesWhenNetworkRemovalFails(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "0", "config"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":{}},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		case args[0] == "network" && args[1] == "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: network is in use"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.stopContainer(context.Background(), engine.Container{ID: name, Names: []string{name}})
+	if err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("err = %v, want the network error", err)
+	}
+	if _, serr := os.Stat(staged); !os.IsNotExist(serr) {
+		t.Errorf("staged files survived a failed network removal: %v", serr)
 	}
 }

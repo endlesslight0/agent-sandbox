@@ -880,7 +880,8 @@ SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit n
 <mounts> <image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet --hostname=asb-<dir>
 --vmnet-gateway=<gw> … [--ro-bind…] [--bind-from… --detach…]`. No secrets are passed to `container run`. File
 mounts are staged only when a container is about to start (`Sandbox.Stage`), after a previous one and its staged
-files are removed.
+files are removed. `stop` removes the staged copies first and then the network, and reports both errors if both
+fail: a network that cannot be removed must not keep a copy of a kubeconfig on disk.
 
 `DAC_OVERRIDE` is kept only until the drop: `_init` creates the missing components of a file mount's destination, and
 root without it is subject to the permissions of the directories above. It does not survive into sessions. Before
