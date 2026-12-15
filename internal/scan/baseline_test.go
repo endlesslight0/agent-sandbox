@@ -61,6 +61,95 @@ func TestBaselinePersistsAcrossSessions(t *testing.T) {
 	}
 }
 
+// The project root keeps the existing baseline path (ro-mode compatibility
+// and earlier versions' files); each worktree tree gets its own, keyed by
+// its absolute path rather than by a sandbox name.
+func TestTreeBaselinePath(t *testing.T) {
+	data := t.TempDir()
+	const id = "p-1"
+	root := "/src/p"
+	legacy := BaselinePath(data, id)
+	if legacy != filepath.Join(data, "state", id, "case-baseline") {
+		t.Fatalf("BaselinePath = %q", legacy)
+	}
+	if got := TreeBaselinePath(data, id, root, root); got != legacy {
+		t.Errorf("project root baseline = %q, want the legacy path %q", got, legacy)
+	}
+	wt1 := "/data/worktrees/p-1/first"
+	wt2 := "/data/worktrees/p-1/second"
+	p1 := TreeBaselinePath(data, id, root, wt1)
+	p2 := TreeBaselinePath(data, id, root, wt2)
+	if p1 == p2 || p1 == legacy || p2 == legacy {
+		t.Errorf("worktree baselines collide: %q, %q, root %q", p1, p2, legacy)
+	}
+	if again := TreeBaselinePath(data, id, root, wt1); again != p1 {
+		t.Errorf("same tree path gave %q, then %q", p1, again)
+	}
+
+	// Each tree's baseline is independent: a change in one tree is compared
+	// against that tree's files, not the other's (which would look like
+	// deletions of the other tree's absolute paths).
+	mk := func(dir, content string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".envrc"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree1, tree2 := t.TempDir(), t.TempDir()
+	mk(tree1, "export A=1\n")
+	mk(tree2, "export B=1\n")
+	deny := []string{".envrc"}
+	b1, err := Snapshot(tree1, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := Snapshot(tree2, deny)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveBaseline(TreeBaselinePath(data, id, root, tree1), Baseline{Files: b1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveBaseline(TreeBaselinePath(data, id, root, tree2), Baseline{Files: b2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree2, ".envrc"), []byte("export B=2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after1, _ := Snapshot(tree1, deny)
+	after2, _ := Snapshot(tree2, deny)
+	loaded1, _ := LoadBaseline(TreeBaselinePath(data, id, root, tree1))
+	loaded2, _ := LoadBaseline(TreeBaselinePath(data, id, root, tree2))
+	if got := Compare(loaded1.Files, after1); len(got) != 0 {
+		t.Errorf("tree1 compared against wrong baseline: %+v", got)
+	}
+	if got := Compare(loaded2.Files, after2); len(got) != 1 || got[0].Path != filepath.Join(tree2, ".envrc") {
+		t.Errorf("tree2 change = %+v", got)
+	}
+}
+
+// Baselines written before the Findings marker were a plain map; ro-mode
+// files at the legacy path must keep loading.
+func TestLoadBaselinePlainMap(t *testing.T) {
+	path := BaselinePath(t.TempDir(), "p-1")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"/p/.envrc":{"Hash":"abc","Mode":420}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadBaseline(path)
+	if err != nil || got == nil || got.Findings {
+		t.Fatalf("LoadBaseline = %+v, %v", got, err)
+	}
+	if st := got.Files["/p/.envrc"]; st.Hash != "abc" || st.Mode != 0o644 {
+		t.Errorf("file state = %+v", st)
+	}
+}
+
 func TestLoadBaselineMissingAndCorrupt(t *testing.T) {
 	if b, err := LoadBaseline(filepath.Join(t.TempDir(), "none")); err != nil || b != nil {
 		t.Errorf("missing baseline = %v, %v", b, err)

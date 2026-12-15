@@ -1095,6 +1095,51 @@ func (e *appleEnv) wt(args ...string) result {
 	return e.run(e.root, "", append([]string{"-n", "wt", "--git", "worktree", "--"}, args...)...)
 }
 
+// Each mounted tree has its own persisted case baseline, keyed by its path:
+// two worktree sandboxes must not report each other's protected files as
+// deleted or compare changes against the other tree.
+func TestAppleCaseBaselinePerWorktreeTree(t *testing.T) {
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig)
+	e.commitReadme()
+	if err := os.WriteFile(filepath.Join(e.root, ".envrc"), []byte("export A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", ".envrc"}, {"commit", "-qm", "envrc"}} {
+		cmd := exec.Command("git", append([]string{"-C", e.root}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	e.mustRun(e.root, "", "-n", "first", "--git", "worktree", "--", "true")
+	e.mustRun(e.root, "", "-n", "second", "--git", "worktree", "--", "true")
+	wt1 := filepath.Join(e.dataHome, "worktrees", e.id, "first")
+	wt2 := filepath.Join(e.dataHome, "worktrees", e.id, "second")
+	p1 := scan.TreeBaselinePath(e.dataHome, e.id, e.root, wt1)
+	p2 := scan.TreeBaselinePath(e.dataHome, e.id, e.root, wt2)
+	if p1 == p2 || p1 == scan.BaselinePath(e.dataHome, e.id) || p2 == scan.BaselinePath(e.dataHome, e.id) {
+		t.Fatalf("baseline paths collide: %q, %q", p1, p2)
+	}
+	for _, p := range []string{p1, p2} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("baseline %s: %v", p, err)
+		}
+	}
+
+	// A change through the case alias in the second worktree is reported
+	// against the second tree's baseline.
+	r := e.run(e.root, "", "-n", "second", "--git", "worktree", "--", "sh", "-c", "echo 'export B=2' > .ENVRC")
+	if r.code != 0 || !strings.Contains(r.stderr, "changed since the last clean session") || !strings.Contains(r.stderr, filepath.Join(wt2, ".envrc")) {
+		t.Fatalf("second worktree change not reported correctly: exit %d, stderr %q", r.code, r.stderr)
+	}
+	// The first worktree is clean against its own baseline: it reports none
+	// of its own files as deleted/changed (the shared findings file may still
+	// mention the second tree's unreviewed change).
+	r = e.run(e.root, "", "-n", "first", "--git", "worktree", "--", "true")
+	if r.code != 0 || strings.Contains(r.stderr, wt1) || strings.Contains(r.stderr, "deleted since the last clean session") {
+		t.Errorf("first worktree saw the second tree's baseline: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
 func TestAppleWorktreeCommitsAndProtectedRefs(t *testing.T) {
 	e := newAppleWorktreeProject(t)
 	out := e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",

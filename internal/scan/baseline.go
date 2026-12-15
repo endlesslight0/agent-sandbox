@@ -1,6 +1,8 @@
 package scan
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -17,10 +19,23 @@ type Baseline struct {
 	Findings bool                 `json:"findings"`
 }
 
-// BaselinePath is where a project's persisted protected-file baseline lives.
-// It sits next to the findings, so `prune state` removes it too.
+// BaselinePath is where a project's root persisted protected-file baseline
+// lives. It sits next to the findings, so `prune state` removes it too. Root
+// and ro-mode baselines written by earlier versions keep this path.
 func BaselinePath(dataDir, projectID string) string {
 	return filepath.Join(StatesDir(dataDir), projectID, "case-baseline")
+}
+
+// TreeBaselinePath is where the mounted tree's persisted protected-file
+// baseline lives. The project root uses BaselinePath (compatible with
+// existing ro-mode baselines); every other tree (a worktree) gets its own
+// file keyed by its absolute path, not by the sandbox name.
+func TreeBaselinePath(dataDir, projectID, root, tree string) string {
+	if filepath.Clean(tree) == filepath.Clean(root) {
+		return BaselinePath(dataDir, projectID)
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(tree)))
+	return filepath.Join(StatesDir(dataDir), projectID, "case-baseline-"+hex.EncodeToString(sum[:])[:16])
 }
 
 // LoadBaseline reads a persisted baseline; a missing file has none. A plain

@@ -139,7 +139,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	baselinePath := ""
 	var baseline *scan.Baseline
 	if caseInsensitive {
-		baselinePath = scan.BaselinePath(p.DataDir, proj.ID)
+		baselinePath = scan.TreeBaselinePath(p.DataDir, proj.ID, proj.Root, tree)
 		if baseline, err = scan.LoadBaseline(baselinePath); err != nil {
 			return 1, fmt.Errorf("reading protected-file baseline: %w", err)
 		}
