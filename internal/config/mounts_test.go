@@ -228,3 +228,20 @@ func TestMountsKeepOffVolumeWorktrees(t *testing.T) {
 		}
 	}
 }
+
+// The Apple container guest keeps its binary, staged files and shared
+// directories under these paths; a mount on, under or above one would shadow
+// or replace them (spec 12).
+func TestReservedDstsOnDarwin(t *testing.T) {
+	for _, r := range AppleReservedDsts() {
+		for _, dst := range []string{r, r + "/0", filepath.Dir(r)} {
+			if err := checkReserved("darwin", dst); err == nil {
+				t.Errorf("darwin: dst %s accepted, %s is reserved", dst, r)
+			}
+		}
+	}
+	// Linux has no such paths.
+	if err := checkReserved("linux", "/opt/agent-sandbox/bin"); err != nil {
+		t.Errorf("linux: %v", err)
+	}
+}

@@ -21,6 +21,32 @@ var deniedSystemDirs = []string{"/etc", "/usr", "/boot", "/proc", "/sys", "/dev"
 // reservedDsts are container paths agent-sandbox itself mounts or relies on.
 var reservedDsts = []string{"/usr/local/bin/agent-sandbox", "/cache", "/run/asb", "/proc", "/sys", "/dev"}
 
+// appleReservedDsts are the guest paths only Apple container sandboxes use:
+// the binary's directory, the staged read-only files and the shared parents
+// of read-write files. Package applecontainer cannot be imported from here;
+// its tests check, through AppleReservedDsts, that its paths are covered.
+var appleReservedDsts = []string{"/opt/agent-sandbox/bin", "/run/asb-files", "/run/asb-shares"}
+
+// AppleReservedDsts returns a copy of the Apple-only reserved guest paths.
+func AppleReservedDsts() []string { return slices.Clone(appleReservedDsts) }
+
+// checkReserved refuses a dst on, under or above a reserved path of goos.
+func checkReserved(goos, dst string) error {
+	rs := reservedDsts
+	if goos == "darwin" {
+		rs = append(slices.Clone(rs), appleReservedDsts...)
+	}
+	// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
+	// shadows the reserved path too (a host dir on /run could hold a stale
+	// /run/asb/ready that lets a session start before the network rules).
+	for _, r := range rs {
+		if fspath.Overlap(dst, r) {
+			return fmt.Errorf("%s is reserved by agent-sandbox", r)
+		}
+	}
+	return nil
+}
+
 // resolveMount validates one mounts entry and returns it with src resolved
 // (~ expanded, symlinks resolved) and dst expanded.
 func resolveMount(m Mount, env Env) (Mount, error) {
@@ -180,13 +206,5 @@ func checkDst(dst string, env Env) error {
 	if worktree.InVolumeDir(dst) {
 		return fmt.Errorf("must not shadow a worktree in %s", worktree.VolumeDirName)
 	}
-	// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
-	// shadows the reserved path too (a host dir on /run could hold a stale
-	// /run/asb/ready that lets a session start before the network rules).
-	for _, r := range reservedDsts {
-		if fspath.Overlap(dst, r) {
-			return fmt.Errorf("%s is reserved by agent-sandbox", r)
-		}
-	}
-	return nil
+	return checkReserved(runtime.GOOS, dst)
 }

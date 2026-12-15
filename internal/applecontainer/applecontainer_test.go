@@ -14,7 +14,9 @@ import (
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/prune"
@@ -580,5 +582,21 @@ func TestEnsureNetworkGivesUpOnAStuckPendingCreate(t *testing.T) {
 	}}
 	if _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", nil); err == nil || !strings.Contains(err.Error(), "pending operation") {
 		t.Errorf("EnsureNetwork error = %v, want the pending operation", err)
+	}
+}
+
+// Package config cannot import this package, so it keeps its own list of the
+// guest paths Apple sandboxes use. A mount on, under or above any of them
+// must be refused.
+func TestGuestPathsAreReservedInConfig(t *testing.T) {
+	reserved := config.AppleReservedDsts()
+	for _, p := range []string{
+		filepath.Dir(applecontainer.BinaryPath),
+		"/run/asb-files/0",
+		initd.SharesDir + "/0",
+	} {
+		if !slices.ContainsFunc(reserved, func(r string) bool { return fspath.Overlap(p, r) }) {
+			t.Errorf("%s is not covered by config.AppleReservedDsts() = %q", p, reserved)
+		}
 	}
 }
