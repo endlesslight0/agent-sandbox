@@ -2,12 +2,24 @@ package selfbin
 
 import (
 	"errors"
+	"runtime"
 	"runtime/debug"
 )
 
-// ErrCgo is returned by CheckStatic for a binary built with cgo.
-var ErrCgo = errors.New("this agent-sandbox binary was built with cgo and cannot run as the sandbox's init; " +
-	"reinstall it with CGO_ENABLED=0, for example: CGO_ENABLED=0 go install k8c.io/agent-sandbox/cmd/agent-sandbox@main")
+// ErrCgo is returned by CheckStatic for a binary built with cgo; its hint
+// tells users how to build a static binary on their host OS.
+var ErrCgo = cgoError(runtime.GOOS)
+
+func cgoError(goos string) error {
+	msg := "this agent-sandbox binary was built with cgo and cannot run as the sandbox's init; "
+	if goos == "darwin" {
+		msg += "on macOS run 'make install' (or 'make build' and copy dist/agent-sandbox), " +
+			"or install a release binary: both embed the linux/arm64 guest binary and set CGO_ENABLED=0"
+	} else {
+		msg += "reinstall it with CGO_ENABLED=0, for example: CGO_ENABLED=0 go install k8c.io/agent-sandbox/cmd/agent-sandbox@main"
+	}
+	return errors.New(msg)
+}
 
 // CheckStatic refuses a running binary built with cgo. The binary is mounted
 // into the container as PID 1, so it must be static. A cgo build is

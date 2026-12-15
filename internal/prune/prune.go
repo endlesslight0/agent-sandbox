@@ -146,7 +146,10 @@ func Make(inv Inventory, o Options) Plan {
 			continue
 		}
 		it := item(Container, c.ID, containerName(c), id)
-		active := !stopped(c.State)
+		// Volume-init containers are one-shot helpers without sessions; a
+		// leftover one may still look running while holding its volume and
+		// can be removed without --force.
+		active := !stopped(c.State) && c.Labels[labels.VolumeName] == ""
 		switch {
 		case !o.Containers:
 			remaining[id]++

@@ -27,17 +27,66 @@ func TestReadEnvFilePreservesValues(t *testing.T) {
 	}
 }
 
+func TestReadEnvFileAcceptedNames(t *testing.T) {
+	// Both podman's --env-file and Apple container's --env accept these.
+	for _, name := range []string{"GOOD", "MY-VAR", "1BAD", "A.B", "A B"} {
+		if err := CheckEnvName(name); err != nil {
+			t.Errorf("CheckEnvName(%q) = %v, want accepted", name, err)
+		}
+	}
+	path := writeEnv(t, "MY-VAR=1\n1BAD=2\nA.B=3\nA B=4\nGOOD=5\n")
+	vars, err := ReadEnvFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vars) != 5 || vars[0].Name != "MY-VAR" || vars[3].Name != "A B" {
+		t.Errorf("vars = %+v", vars)
+	}
+}
+
 func TestReadEnvFileBadName(t *testing.T) {
-	path := writeEnv(t, "GOOD=1\n1BAD=value\n")
+	for _, bad := range []string{"", "A=B", "A\x00B", "A\tB", " A"} {
+		if err := CheckEnvName(bad); err == nil {
+			t.Errorf("CheckEnvName(%q) accepted", bad)
+		}
+	}
+	path := writeEnv(t, "GOOD=1\n=SECRETVALUE\n")
 	_, err := ReadEnvFile(path)
 	if err == nil {
 		t.Fatal("accepted a bad name")
 	}
-	if !strings.Contains(err.Error(), "1BAD") || !strings.Contains(err.Error(), "line") && !strings.Contains(err.Error(), ":2:") {
-		t.Errorf("err = %v", err)
+	if !strings.Contains(err.Error(), ":2:") {
+		t.Errorf("err = %v, want the line number", err)
 	}
-	if strings.Contains(err.Error(), "value") {
+	if strings.Contains(err.Error(), "SECRETVALUE") {
 		t.Errorf("error contains the value: %v", err)
+	}
+	path = writeEnv(t, "GOOD=1\nA\x00B=SECRETVALUE\n")
+	_, err = ReadEnvFile(path)
+	if err == nil || !strings.Contains(err.Error(), ":2:") || strings.Contains(err.Error(), "SECRETVALUE") {
+		t.Errorf("NUL name: err = %v", err)
+	}
+}
+
+func TestReadEnvFileRejectsReservedNames(t *testing.T) {
+	reserved := []string{
+		"HOME", "PATH", "USER", "GIT_CONFIG_COUNT", "HTTP_PROXY", "HTTPS_PROXY",
+		"http_proxy", "https_proxy", "NO_PROXY", "no_proxy",
+		"GOMODCACHE", "GOCACHE", "npm_config_cache", "PIP_CACHE_DIR",
+	}
+	for _, name := range reserved {
+		path := writeEnv(t, "GOOD=1\n"+name+"=SECRETVALUE\n")
+		_, err := ReadEnvFile(path)
+		if err == nil {
+			t.Errorf("%s accepted in secrets", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), ":2:") || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("%s: err = %v, want line, name and reserved", name, err)
+		}
+		if strings.Contains(err.Error(), "SECRETVALUE") {
+			t.Errorf("%s: error contains the value: %v", name, err)
+		}
 	}
 }
 

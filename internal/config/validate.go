@@ -49,9 +49,10 @@ var (
 	domainRE = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
-// reservedEnv reports whether config env may not set key: agent-sandbox sets
-// these itself, and letting config override them would undo its settings.
-func reservedEnv(key string) bool {
+// ReservedEnv reports whether config env or secrets may not set key:
+// agent-sandbox sets these itself, and letting them override its values would
+// undo its settings.
+func ReservedEnv(key string) bool {
 	if strings.HasPrefix(key, "GIT_CONFIG") {
 		return true
 	}
@@ -153,7 +154,7 @@ func (f *file) validate(path string, env Env) error {
 		switch {
 		case !envKeyRE.MatchString(k):
 			bad("env", "%q is not a valid variable name", k)
-		case reservedEnv(k):
+		case ReservedEnv(k):
 			bad("env", "%q is reserved; agent-sandbox sets it", k)
 		}
 	}

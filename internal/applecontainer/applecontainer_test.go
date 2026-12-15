@@ -307,6 +307,35 @@ const containerListJSON = `[
   {"id": "c2", "configuration": {"labels": {"agent-sandbox": "1"}, "image": {"reference": "localhost/asb-p-1:two"}}, "status": {"state": "stopped"}}
 ]`
 
+// Exit 1 from inspect is "missing" only when the CLI says not found; other
+// failures must surface as errors, not be mistaken for a missing object.
+func TestInspectErrorsAreNotMissing(t *testing.T) {
+	for _, out := range []string{"Error: permission denied", "Error: service unavailable"} {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			if args[0] == "image" || args[0] == "volume" {
+				return applecontainertest.Result{Code: 1, Out: out}
+			}
+			return applecontainertest.Result{}
+		}}
+		c := client(f)
+		if ok, err := c.ImageExists(context.Background(), "img"); ok || err == nil {
+			t.Errorf("ImageExists(%q) = %v, %v; want an error", out, ok, err)
+		}
+		if ok, err := c.VolumeExists(context.Background(), "vol"); ok || err == nil {
+			t.Errorf("VolumeExists(%q) = %v, %v; want an error", out, ok, err)
+		}
+	}
+	missing := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: "Error: image not found"}
+	}}
+	if ok, err := client(missing).ImageExists(context.Background(), "img"); ok || err != nil {
+		t.Errorf("missing image = %v, %v", ok, err)
+	}
+	if ok, err := client(missing).VolumeExists(context.Background(), "vol"); ok || err != nil {
+		t.Errorf("missing volume = %v, %v", ok, err)
+	}
+}
+
 func TestImages(t *testing.T) {
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {

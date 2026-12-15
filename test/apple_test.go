@@ -1522,17 +1522,24 @@ func TestAppleSessionSecretsArePerExec(t *testing.T) {
 		t.Fatalf("second session secret = %q", got)
 	}
 
-	// The container's config and logs must not hold either value.
+	// The container's config and logs must not hold either value. These are
+	// the paths container 1.7.1 actually persists (the top-level logs/ and
+	// runtime-configuration.json of older assumptions do not exist).
 	name := project.ContainerName(e.id, "default")
 	root := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "com.apple.container")
-	for _, path := range []string{
-		filepath.Join(root, "containers", name),
-		filepath.Join(root, "logs"),
-		filepath.Join(root, "runtime-configuration.json"),
-	} {
+	containerDir := filepath.Join(root, "containers", name)
+	stateFile := filepath.Join(root, "state.json")
+	for _, path := range []string{containerDir, stateFile} {
 		if _, err := os.Stat(path); err != nil {
-			continue
+			t.Fatalf("expected persisted path %s: %v", path, err)
 		}
+	}
+	for _, f := range []string{"config.json", "runtime-configuration.json", "stdio.log", "vminitd.log"} {
+		if _, err := os.Stat(filepath.Join(containerDir, f)); err != nil {
+			t.Errorf("expected persisted container file %s: %v", f, err)
+		}
+	}
+	for _, path := range []string{containerDir, stateFile} {
 		for _, value := range []string{first, second} {
 			for _, found := range filesContaining(path, value) {
 				t.Errorf("secret persisted in %s", found)

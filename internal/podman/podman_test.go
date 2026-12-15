@@ -6,13 +6,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
 	"k8c.io/agent-sandbox/internal/engine"
-
+	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 )
@@ -306,5 +307,57 @@ func TestVolumeInitArgs(t *testing.T) {
 		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/.agent-sandbox-volume")
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("seed (-want +got):\n%s", diff)
+	}
+}
+
+func TestVolumeInitArgsLabels(t *testing.T) {
+	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "", labels.VolumeInit("vol", map[string]string{
+		labels.Managed: labels.ManagedValue,
+	}))
+	want := []string{"run", "--rm",
+		"--label", labels.Managed + "=" + labels.ManagedValue,
+		"--label", labels.VolumeName + "=vol",
+		"--userns=keep-id", "--user", "1000:1001", "--network", "none",
+		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("(-want +got):\n%s", diff)
+	}
+}
+
+// InitVolume checks the marker on the volume's host mountpoint: an existing
+// uninitialized volume gets initialized; an initialized one gets no container.
+func TestInitVolumeChecksMarker(t *testing.T) {
+	dir := t.TempDir()
+	run := 0
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		switch args[0] {
+		case "volume":
+			return podmantest.Result{Out: dir + "\n"}
+		case "run":
+			run++
+			if err := os.WriteFile(filepath.Join(dir, engine.VolumeMarker), nil, 0o600); err != nil {
+				return podmantest.Result{Err: err}
+			}
+		}
+		return podmantest.Result{}
+	}}
+	c := podman.Client{R: f}
+	ctx := context.Background()
+	l := labels.VolumeInit("vol", nil)
+	if err := c.InitVolume(ctx, "vol", 1000, 1001, "img", "", l); err != nil {
+		t.Fatal(err)
+	}
+	if run != 1 {
+		t.Fatalf("init runs = %d, want 1", run)
+	}
+	inits := f.CallsWith("run", "--rm")
+	if len(inits) != 1 || !slices.Contains(inits[0], labels.VolumeName+"=vol") {
+		t.Errorf("init argv lacks labels: %q", inits)
+	}
+	if err := c.InitVolume(ctx, "vol", 1000, 1001, "img", "", l); err != nil {
+		t.Fatal(err)
+	}
+	if run != 1 {
+		t.Errorf("init ran again on an initialized volume")
 	}
 }

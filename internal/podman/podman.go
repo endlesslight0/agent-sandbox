@@ -9,13 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/initd"
+	"k8c.io/agent-sandbox/internal/labels"
 )
 
 // The engine seam's shared types; aliases keep the podman package's
@@ -105,25 +109,64 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 }
 
 // InitVolume implements engine.Engine with the podman one-shot volume init.
-func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string) error {
-	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir)})
+// A volume whose marker exists is already initialized and is left alone;
+// this also covers interrupted starts from before the marker was checked.
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string) error {
+	initialized, err := c.volumeInitialized(ctx, volume)
+	if err != nil {
+		return err
+	}
+	if initialized {
+		return nil
+	}
+	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, l)})
+}
+
+// volumeInitialized reports whether the volume holds the init marker. The
+// rootless volume's mountpoint is accessible to the host user; checking it
+// avoids starting (and attaching) a container for every existing volume.
+func (c Client) volumeInitialized(ctx context.Context, volume string) (bool, error) {
+	out, err := c.R.Output(ctx, "volume", "inspect", "--format", "{{.Mountpoint}}", volume)
+	if err != nil {
+		return false, err
+	}
+	mp := strings.TrimSpace(string(out))
+	if mp == "" {
+		// Without a mountpoint we cannot prove the volume is initialized;
+		// initialize it (the next run can check the marker once it exists).
+		return false, nil
+	}
+	_, err = os.Stat(filepath.Join(mp, engine.VolumeMarker))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // VolumeInitArgs returns the one-shot podman run that gives a new volume to
 // the session user (spec 3.5): under keep-id a fresh volume belongs to
 // container root, and :U chowns it to --user. With a seedDir, its contents
-// are copied in.
+// are copied in. Optional label maps are added as --label flags so a
+// leftover init container can be found and pruned.
 //
-// The init always leaves engine.VolumeMarker behind. Podman chowns a volume
-// that is still empty to the user of the next container that mounts it,
-// which is the main container's --user 0:0, undoing :U (verified on podman
-// 6.1).
-func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string {
-	args := []string{
-		"run", "--rm", "--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
-		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
-		"-v", volume + ":/v:U",
+// The init always leaves engine.VolumeMarker behind, after the seed copy.
+// Podman chowns a volume that is still empty to the user of the next
+// container that mounts it, which is the main container's --user 0:0,
+// undoing :U (verified on podman 6.1).
+func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, l ...map[string]string) []string {
+	args := []string{"run", "--rm"}
+	for _, m := range l {
+		args = append(args, labels.Args(m)...)
 	}
+	args = append(args,
+		"--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
+		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
+		"-v", volume+":/v:U",
+	)
 	if seedDir == "" {
 		return append(args, image, "touch", "/v/"+engine.VolumeMarker)
 	}

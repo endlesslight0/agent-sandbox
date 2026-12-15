@@ -164,6 +164,16 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	// Validate names and reserved keys on every OS, not only where the file is
+	// parsed into --env NAME argv: Linux passes the file to podman run, and a
+	// secret called HOME or HTTPS_PROXY would override the wrapper's values
+	// there too. Values are never printed.
+	var secretVars []config.EnvVar
+	if hasSecrets {
+		if secretVars, err = config.ReadEnvFile(p.SecretsFile()); err != nil {
+			return 1, err
+		}
+	}
 	im, err := e.ensureImages(ctx, state, cfg.Base, image.BuildOptions{}, false)
 	if err != nil {
 		return 1, err
@@ -217,11 +227,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	var secretNames []string
 	var stage func() error
 	if runtime.GOOS == "darwin" && hasSecrets {
-		vars, err := config.ReadEnvFile(p.SecretsFile())
-		if err != nil {
-			return 1, err
-		}
-		for _, v := range vars {
+		for _, v := range secretVars {
 			secretEnv = append(secretEnv, v.Name+"="+v.Value)
 			secretNames = append(secretNames, v.Name)
 		}
@@ -326,6 +332,12 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		Stage:        stage,
 	}
 	if err := sb.Ensure(ctx); err != nil {
+		// A network created for this start would otherwise linger until
+		// prune; if a still-running container uses it Apple refuses removal,
+		// which is harmless.
+		if rmErr := e.pm.NetworkRemove(ctx, container); rmErr != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: removing the sandbox network: %v\n", rmErr)
+		}
 		return 1, err
 	}
 	releasePrune()

@@ -272,33 +272,49 @@ func ExecArgs(in sandbox.ExecInput) []string {
 	)
 	args = append(args, sandbox.SessionEnvArgs(in.Env)...)
 	for _, name := range in.SecretNames {
+		// A later --env NAME in `container exec` overrides an earlier
+		// --env NAME=VALUE; never let a secret shadow a wrapper key.
+		if config.ReservedEnv(name) {
+			continue
+		}
 		args = append(args, "--env", name)
 	}
 	args = append(args, in.Container, BinaryPath, "_session", "--")
 	return append(args, in.Cmd...)
 }
 
-// VolumeInitArgs returns the one-shot `container run` that creates a fresh
-// volume's marker and gives the volume to the session user.
+// VolumeInitArgs returns the one-shot `container run` that initializes a
+// fresh volume: writes the marker last and gives the volume to the session
+// user. An already-initialized volume (marker present) exits immediately, so
+// existing volumes from earlier versions keep working and an interrupted
+// init is retried on the next start. Optional label maps become --label
+// flags so leftovers from an interrupted run are findable and prunable.
 //
 // It runs as container root (the default), not as the session uid: Apple's
 // volume images are ext4 and a fresh volume is root-owned, so the session
-// uid cannot create the marker (verified: "Permission denied"). CAP_CHOWN is
-// the only capability kept; the marker is written before the chown because
-// afterwards root is subject to the new owner's permissions. With a seedDir,
-// its contents are copied in before the chown.
-func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string {
-	args := []string{
-		"run", "--rm",
-		"--cap-drop", "ALL", "--cap-add", "CHOWN",
-		"--network", "none",
-		"-v", volume + ":/v",
+// uid cannot create the marker (verified: "Permission denied"). CAP_CHOWN
+// makes the volume the session user's; CAP_DAC_OVERRIDE lets root create the
+// marker after the chown, when the directory belongs to the session user.
+// With a seedDir, its contents are copied in before the chown.
+func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, l ...map[string]string) []string {
+	args := []string{"run", "--rm"}
+	for _, m := range l {
+		args = append(args, labels.Args(m)...)
 	}
-	cmd := "touch /v/" + engine.VolumeMarker + " && chown -R " + strconv.Itoa(uid) + ":" + strconv.Itoa(gid) + " /v"
+	args = append(args,
+		"--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
+		"--network", "none",
+		"-v", volume+":/v",
+	)
+	owner := strconv.Itoa(uid) + ":" + strconv.Itoa(gid)
+	cmd := "set -e\nif [ -e /v/" + engine.VolumeMarker + " ]; then exit 0; fi\n"
 	if seedDir != "" {
 		args = append(args, "--mount", "type=bind,source="+seedDir+",target=/seed,readonly")
-		cmd = "cp -R --preserve=mode,timestamps /seed/. /v/ && " + cmd
+		cmd += "cp -R --preserve=mode,timestamps /seed/. /v/\n"
 	}
+	cmd += "chown -R " + owner + " /v\n" +
+		"touch /v/" + engine.VolumeMarker + "\n" +
+		"chown " + owner + " /v/" + engine.VolumeMarker + "\n"
 	return append(args, image, "sh", "-c", cmd)
 }
 

@@ -33,10 +33,36 @@ type world struct {
 	execCodes  []int // successive exec results
 	vanish     bool  // the first exec finds the container gone
 	initFails  bool
+	runFails   bool // container run fails (e.g. invalid resources)
 	readyAfter int  // ready probes that fail before the ready file appears
 	readyCode  int  // their exit code (default 1: no file yet)
 	dieOnStart bool // _init fails: the container exits before ready
 	labels     map[string]string
+	leftovers  []leftoverInit // leftover one-shot volume init containers
+	volRoot    string         // host mountpoints of the fake volumes
+}
+
+type leftoverInit struct {
+	id     string
+	labels map[string]string
+}
+
+func (w *world) mountDir(volume string) string {
+	return filepath.Join(w.volRoot, volume)
+}
+
+func (w *world) marker(volume string) string {
+	return filepath.Join(w.mountDir(volume), engine.VolumeMarker)
+}
+
+func (w *world) initDone(volume string) bool {
+	_, err := os.Stat(w.marker(volume))
+	return err == nil
+}
+
+func (w *world) markInitDone(volume string) {
+	_ = os.MkdirAll(w.mountDir(volume), 0o700)
+	_ = os.WriteFile(w.marker(volume), nil, 0o600)
 }
 
 func (w *world) handle(args []string) podmantest.Result {
@@ -44,6 +70,18 @@ func (w *world) handle(args []string) podmantest.Result {
 	defer w.mu.Unlock()
 	switch {
 	case args[0] == "ps":
+		for _, arg := range args {
+			if rest, ok := strings.CutPrefix(arg, "label="+labels.VolumeName+"="); ok {
+				var out []string
+				for _, c := range w.leftovers {
+					if c.labels[labels.VolumeName] == rest {
+						l, _ := json.Marshal(c.labels)
+						out = append(out, fmt.Sprintf(`{"Id":%q,"State":"running","ExitCode":0,"Labels":%s}`, c.id, l))
+					}
+				}
+				return podmantest.Result{Out: "[" + strings.Join(out, ",") + "]"}
+			}
+		}
 		if w.state == "" {
 			return podmantest.Result{Out: "[]"}
 		}
@@ -57,22 +95,49 @@ func (w *world) handle(args []string) podmantest.Result {
 			return podmantest.Result{}
 		}
 		return podmantest.Result{Code: 1}
+	case args[0] == "volume" && args[1] == "inspect":
+		name := args[len(args)-1]
+		if !w.volumes[name] {
+			return podmantest.Result{Code: 1, Out: "no such volume"}
+		}
+		return podmantest.Result{Out: w.mountDir(name) + "\n"}
 	case args[0] == "volume" && args[1] == "create":
-		w.volumes[args[len(args)-1]] = true
+		name := args[len(args)-1]
+		w.volumes[name] = true
+		_ = os.MkdirAll(w.mountDir(name), 0o700)
 		return podmantest.Result{}
 	case args[0] == "volume" && args[1] == "rm":
-		delete(w.volumes, args[len(args)-1])
+		name := args[len(args)-1]
+		delete(w.volumes, name)
+		_ = os.RemoveAll(w.mountDir(name))
 		return podmantest.Result{}
 	case args[0] == "run" && args[1] == "--rm":
 		if w.initFails {
 			return podmantest.Result{Code: 125, Out: "init failed"}
 		}
+		for _, a := range args {
+			if vol, ok := strings.CutSuffix(a, ":/v:U"); ok {
+				w.markInitDone(vol)
+			}
+		}
 		return podmantest.Result{}
 	case args[0] == "run":
+		if w.runFails {
+			return podmantest.Result{Code: 125, Out: "invalid resources"}
+		}
 		w.state, w.exitCode = "running", 0
 		return podmantest.Result{Out: "c2\n"}
 	case args[0] == "rm":
-		w.state = ""
+		id := args[len(args)-1]
+		for i, c := range w.leftovers {
+			if c.id == id {
+				w.leftovers = slices.Delete(w.leftovers, i, i+1)
+				return podmantest.Result{}
+			}
+		}
+		if id == "c1" {
+			w.state = ""
+		}
 		return podmantest.Result{}
 	case args[0] == "stop":
 		if w.state == "running" {
@@ -112,6 +177,9 @@ func newSandbox(t *testing.T, w *world) (*Sandbox, *podmantest.Fake, *bytes.Buff
 	t.Helper()
 	if w.volumes == nil {
 		w.volumes = map[string]bool{}
+	}
+	if w.volRoot == "" {
+		w.volRoot = t.TempDir()
 	}
 	f := &podmantest.Fake{Handler: w.handle}
 	log := &bytes.Buffer{}
@@ -231,6 +299,24 @@ func TestStageRunsJustBeforeTheNewContainer(t *testing.T) {
 	}
 }
 
+func TestFailedRunRemovesStagedFiles(t *testing.T) {
+	s, _, _ := newSandbox(t, &world{runFails: true})
+	s.DataDir = t.TempDir()
+	s.Stage = func() error {
+		dir := filepath.Join(engine.StagedDir(s.DataDir, s.Container), "0")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, "kind.yaml"), []byte("secret\n"), 0o600)
+	}
+	if _, err := s.Exec(context.Background(), execArgv); err == nil {
+		t.Fatal("expected run failure")
+	}
+	if _, err := os.Stat(engine.StagedDir(s.DataDir, s.Container)); !os.IsNotExist(err) {
+		t.Errorf("staged copy survived a failed run: %v", err)
+	}
+}
+
 func TestStageFailureStopsTheStart(t *testing.T) {
 	s, f, _ := newSandbox(t, &world{})
 	s.Stage = func() error { return errors.New("other volume") }
@@ -281,6 +367,7 @@ func TestEnsureThenExecChecksOnce(t *testing.T) {
 	if n := len(f.CallsWith("ps")); n != 1 {
 		t.Errorf("ps calls = %d, want 1: Exec must not ensure again after Ensure", n)
 	}
+
 	if n := len(f.CallsWith("run", "-d")); n != 1 {
 		t.Errorf("podman run calls = %d, want 1", n)
 	}
@@ -339,6 +426,87 @@ func TestVolumeInitFailureRemovesVolume(t *testing.T) {
 	}
 	if len(f.CallsWith("run", "-d")) != 0 {
 		t.Error("container started despite volume init failure")
+	}
+}
+
+// A volume can exist without having finished its one-shot initializer
+// (interrupted after `volume create`, before the marker was written). It must
+// not be treated as initialized.
+func TestExistingUninitializedVolumeIsInitialized(t *testing.T) {
+	w := &world{volumes: map[string]bool{"asb-x-home": true, "asb-x-go-mod": true}}
+	root := t.TempDir()
+	w.volRoot = root
+	for _, name := range []string{"asb-x-home", "asb-x-go-mod"} {
+		if err := os.MkdirAll(w.mountDir(name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, f, _ := newSandbox(t, w)
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.CallsWith("run", "--rm")); n != 2 {
+		t.Errorf("volume inits = %d, want 2", n)
+	}
+	for _, name := range []string{"asb-x-home", "asb-x-go-mod"} {
+		if !w.initDone(name) {
+			t.Errorf("volume %s has no marker after init", name)
+		}
+	}
+	// Once initialized, the next ensure does not run the initializer again.
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.CallsWith("run", "--rm")); n != 2 {
+		t.Errorf("volume inits after re-ensure = %d, want 2", n)
+	}
+}
+
+// Already-initialized volumes from earlier versions keep working and are
+// left untouched (the seed is not copied over them).
+func TestInitializedVolumeIsLeftAlone(t *testing.T) {
+	w := &world{volumes: map[string]bool{"asb-x-home": true, "asb-x-go-mod": true}}
+	w.volRoot = t.TempDir()
+	for _, name := range []string{"asb-x-home", "asb-x-go-mod"} {
+		w.markInitDone(name)
+	}
+	s, f, _ := newSandbox(t, w)
+	s.SeedDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(s.SeedDir, "seed.txt"), []byte("new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.CallsWith("run", "--rm")); n != 0 {
+		t.Errorf("volume inits on initialized volumes = %d, want 0", n)
+	}
+}
+
+// A leftover one-shot init container (for example from an interrupted
+// first start) still holds the volume; the next run must find it by its
+// label, remove it and retry initialization without manual cleanup.
+func TestVolumeInitRecoveryRemovesLeftover(t *testing.T) {
+	w := &world{volumes: map[string]bool{"asb-x-home": true, "asb-x-go-mod": true}}
+	w.volRoot = t.TempDir()
+	home := "asb-x-home"
+	if err := os.MkdirAll(w.mountDir(home), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initLabels := labels.VolumeInit(home, labels.Volume(project.Project{Root: "/src/x", ID: "x"}))
+	w.leftovers = []leftoverInit{{id: "init-leftover", labels: initLabels}}
+	s, f, _ := newSandbox(t, w)
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.CallsWith("rm", "--force", "--time", "0", "--ignore", "init-leftover")) != 1 {
+		t.Errorf("leftover init container not removed: %q", f.Calls())
+	}
+	if !w.initDone(home) {
+		t.Error("volume not initialized after removing leftover")
+	}
+	if n := len(f.CallsWith("run", "--rm")); n != 2 {
+		t.Errorf("volume inits = %d, want 2", n)
 	}
 }
 
@@ -443,6 +611,95 @@ func TestReadyWaitStopsWithContext(t *testing.T) {
 	}
 	if len(f.CallsWith("rm")) != 0 {
 		t.Error("a cancelled start was reported as an exited sandbox")
+	}
+}
+
+// A running container may still be starting (_init has not finished its
+// setup). Reusing it must not exec before the ready probe succeeds.
+func TestRunningContainerWaitsUntilReady(t *testing.T) {
+	w := &world{state: "running", readyAfter: 3}
+	s, f, _ := newSandbox(t, w)
+	s.ReadyPoll = time.Millisecond
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	probes := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready"))
+	if probes != 4 {
+		t.Errorf("ready probes = %d, want 4", probes)
+	}
+	if n := len(sessionExecs(f)); n != 1 {
+		t.Errorf("session execs = %d, want 1", n)
+	}
+	if n := len(f.CallsWith("run", "-d")); n != 0 {
+		t.Errorf("started a container instead of reusing the running one: %d", n)
+	}
+}
+
+func TestStaleRunningContainerStillWaitsUntilReady(t *testing.T) {
+	w := &world{state: "running", readyAfter: 2, labels: map[string]string{labels.Binary: "old"}}
+	s, f, log := newSandbox(t, w)
+	s.BinaryHash = "new"
+	s.ReadyPoll = time.Millisecond
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "older image") {
+		t.Errorf("stale warning missing: %q", log.String())
+	}
+	if probes := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready")); probes != 3 {
+		t.Errorf("ready probes = %d, want 3", probes)
+	}
+	if n := len(f.CallsWith("run", "-d")); n != 0 {
+		t.Errorf("replaced a stale sandbox without --replace: %d", n)
+	}
+}
+
+func TestRunningContainerNeverReadyFails(t *testing.T) {
+	w := &world{state: "running", readyAfter: 1 << 30}
+	s, f, log := newSandbox(t, w)
+	s.ReadyTimeout, s.ReadyPoll = 30*time.Millisecond, time.Millisecond
+	_, err := s.Exec(context.Background(), execArgv)
+	if err == nil || !strings.Contains(err.Error(), "did not become ready") {
+		t.Fatalf("err = %v, want not ready", err)
+	}
+	if !strings.Contains(log.String(), "nftables") || !strings.Contains(log.String(), "did not become ready") {
+		t.Errorf("logs of the unready container not printed: %q", log.String())
+	}
+	if len(f.CallsWith("rm")) != 1 {
+		t.Errorf("unready container not removed: %q", f.Calls())
+	}
+	if len(sessionExecs(f)) != 0 {
+		t.Errorf("exec'd into an unready container: %q", sessionExecs(f))
+	}
+}
+
+func TestRunningContainerReadyWaitStopsWithContext(t *testing.T) {
+	w := &world{state: "running"}
+	s, f, _ := newSandbox(t, w)
+	h := hangingProbe{Fake: f, started: make(chan struct{}, 1)}
+	s.Engine = podman.Client{R: h}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := s.Exec(ctx, execArgv); done <- err }()
+	select {
+	case <-h.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ready probe never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reuse did not stop with its context")
+	}
+	if len(sessionExecs(f)) != 0 {
+		t.Error("exec'd despite cancelled context")
+	}
+	if len(f.CallsWith("rm")) != 0 {
+		t.Error("a cancelled reuse removed the container")
 	}
 }
 

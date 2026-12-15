@@ -128,9 +128,13 @@ type Engine interface {
 	Build(ctx context.Context, stdio Stdio, spec BuildSpec) error
 
 	VolumeExists(ctx context.Context, name string) (bool, error)
-	// InitVolume creates a fresh volume's marker and gives the volume to the
-	// session user. seedDir, if not "", is copied in first.
-	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string) error
+	// InitVolume makes sure a volume is initialized for the session user:
+	// the marker is written last, after the seed (if seedDir is not "") is
+	// copied and ownership fixed. An already-initialized volume (marker
+	// present) is left untouched and no container runs. Any one-shot init
+	// container gets labels, so leftovers from an interrupted init can be
+	// found and removed (spec 2.1, 3.5).
+	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string) error
 	VolumeCreate(ctx context.Context, name string, labels map[string]string) error
 	VolumeRemove(ctx context.Context, name string) error
 	VolumeRemoveUnused(ctx context.Context, name string) error

@@ -168,11 +168,14 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 			if !s.Replace {
 				// Used anyway: an older image or binary enforces the same policy.
 				fmt.Fprintf(s.Log, "agent-sandbox: the sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n %s' or --replace to pick up the new one\n", c.Labels[labels.Name])
-				return nil
+				return s.waitReady(ctx)
 			}
 			reason = "it runs an older image or agent-sandbox binary"
 		default:
-			return nil
+			// The container may still be starting: a previous invocation can
+			// have been interrupted before _init finished its setup. Never
+			// reuse it until the ready check proves setup completed.
+			return s.waitReady(ctx)
 		}
 		fmt.Fprintf(s.Log, "agent-sandbox: replacing the running sandbox (%s); its sessions end\n", reason)
 		if err := s.Engine.Stop(ctx, c.ID, 10); err != nil {
@@ -211,6 +214,9 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 		}
 	}
 	if err := s.Engine.Run(ctx, engine.RunSpec{Args: s.RunArgv}); err != nil {
+		// Staged copies can hold config mounts (a kubeconfig); a failed start
+		// must not leave them behind.
+		s.removeStaged()
 		return fmt.Errorf("starting the sandbox: %w", err)
 	}
 	return s.waitReady(ctx)
@@ -302,23 +308,58 @@ func (s *Sandbox) running(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// ensureVolumes creates missing volumes and gives them to the session user.
-// A volume whose init fails is removed again, so it is retried next time.
+// ensureVolumes creates missing volumes and makes sure every volume is
+// initialized, recovering an interrupted earlier init (leftover one-shot
+// init container, or an existing volume without the marker). A failed init
+// removes the volume again, so it is retried next time. A per-volume lock
+// serializes sandboxes of one project, which share its volumes.
 func (s *Sandbox) ensureVolumes(ctx context.Context) error {
 	for _, v := range s.Volumes {
-		ok, err := s.Engine.VolumeExists(ctx, v.Name)
-		if err != nil {
+		if err := s.ensureRuntimeVolume(ctx, v); err != nil {
 			return err
 		}
-		if ok {
-			continue
-		}
+	}
+	return nil
+}
+
+func (s *Sandbox) ensureRuntimeVolume(ctx context.Context, v mounts.Volume) error {
+	unlock, err := flock.Lock(filepath.Join(s.LockDir, "volume-"+v.Name+".lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ok, err := s.Engine.VolumeExists(ctx, v.Name)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		if err := s.Engine.VolumeCreate(ctx, v.Name, s.VolumeLabels); err != nil {
 			return err
 		}
-		if err := s.initVolume(ctx, v); err != nil {
-			_ = s.Engine.VolumeRemove(ctx, v.Name)
-			return fmt.Errorf("initializing volume %s: %w", v.Name, err)
+	} else if err := s.removeInitContainers(ctx, v.Name); err != nil {
+		// A leftover one-shot init container from an interrupted earlier
+		// start can still hold an existing volume.
+		return err
+	}
+	if err := s.initVolume(ctx, v); err != nil {
+		_ = s.removeInitContainers(ctx, v.Name)
+		_ = s.Engine.VolumeRemove(ctx, v.Name)
+		return fmt.Errorf("initializing volume %s: %w", v.Name, err)
+	}
+	return nil
+}
+
+// removeInitContainers force-removes one-shot init containers left behind
+// by an interrupted initialization of volume. The caller holds the volume
+// lock, so any such container is stale and may still be holding the volume.
+func (s *Sandbox) removeInitContainers(ctx context.Context, volume string) error {
+	cs, err := s.Engine.ListContainers(ctx, labels.VolumeInit(volume, s.VolumeLabels))
+	if err != nil {
+		return err
+	}
+	for _, c := range cs {
+		if err := s.Engine.Remove(ctx, c.ID); err != nil {
+			return fmt.Errorf("removing leftover init container for volume %s: %w", volume, err)
 		}
 	}
 	return nil
@@ -334,7 +375,7 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 		defer cleanup()
 		seed = dir
 	}
-	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed)
+	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels))
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

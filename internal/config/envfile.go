@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 )
 
@@ -14,20 +13,28 @@ type EnvVar struct {
 	Line  int
 }
 
-var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-
-// CheckEnvName accepts the names podman's --env-file accepts.
+// CheckEnvName accepts the names podman's --env-file and Apple container's
+// --env NAME both accept: any non-empty printable name without '=' (letters,
+// digits, '-', '.', '_' and spaces inside; verified on podman 6.2.1 and
+// container 1.7.1). Control characters, NUL and surrounding whitespace are
+// refused as unsafe in argv and an environment.
 func CheckEnvName(name string) error {
-	if !envNameRE.MatchString(name) {
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsRune(name, '=') {
 		return fmt.Errorf("%q is not a valid environment variable name", name)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%q is not a valid environment variable name", name)
+		}
 	}
 	return nil
 }
 
 // ReadEnvFile reads an env file after CheckSecrets. Values are preserved
 // exactly (leading/trailing spaces and '=' inside them); only a trailing
-// \r is stripped. Comments and blank lines are ignored. Bad names fail with
-// the line number and name, never the value.
+// \r is stripped. Comments and blank lines are ignored. Bad names and
+// reserved keys (section 3.1, e.g. HOME or HTTPS_PROXY) fail with the line
+// number and name, never the value.
 func ReadEnvFile(path string) ([]EnvVar, error) {
 	present, err := CheckSecrets(path)
 	if err != nil {
@@ -54,6 +61,9 @@ func ReadEnvFile(path string) ([]EnvVar, error) {
 		name := strings.TrimSpace(line[:eq])
 		if err := CheckEnvName(name); err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, i+1, err)
+		}
+		if ReservedEnv(name) {
+			return nil, fmt.Errorf("%s:%d: %q is reserved; agent-sandbox sets it", path, i+1, name)
 		}
 		vars = append(vars, EnvVar{Name: name, Value: line[eq+1:], Line: i + 1})
 	}

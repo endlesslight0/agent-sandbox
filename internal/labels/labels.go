@@ -1,7 +1,7 @@
 // Package labels is the one definition of the podman labels agent-sandbox
-// puts on its containers, volumes and images (spec 2.1). Lookup, status,
-// stop and prune all find objects by them; nothing is parsed back from
-// names.
+// puts on its containers, volumes, networks and images (spec 2.1). Lookup,
+// status, stop and prune all find objects by them; nothing is parsed back
+// from names.
 //
 // Labels outlive the binary that set them, so a key or value must never
 // change: containers, volumes and images created by an older version would
@@ -25,7 +25,7 @@ const (
 	Project = "agent-sandbox.project"
 	// ProjectID is the project ID (spec 2.1).
 	ProjectID = "agent-sandbox.project-id"
-	// Name is the sandbox name (containers).
+	// Name is the sandbox name (containers and networks).
 	Name = "agent-sandbox.name"
 	// ImageID is the podman image ID a container was started from.
 	ImageID = "agent-sandbox.image-id"
@@ -38,6 +38,9 @@ const (
 	Config = "agent-sandbox.config"
 	// Kind tells base and project images apart: KindBase or KindProject.
 	Kind = "agent-sandbox.kind"
+	// VolumeName is the volume a one-shot volume helper (init/migration)
+	// works on.
+	VolumeName = "agent-sandbox.volume"
 )
 
 // ManagedValue is the value of Managed.
@@ -87,6 +90,17 @@ func Network(p project.Project, name string) map[string]string {
 // prune --orphaned find the volumes of deleted projects.
 func Volume(p project.Project) map[string]string {
 	return map[string]string{Managed: ManagedValue, Project: p.Root, ProjectID: p.ID}
+}
+
+// VolumeInit returns the labels of a volume's one-shot init container: the
+// volume's project labels plus VolumeName naming the volume it initializes.
+func VolumeInit(volume string, base map[string]string) map[string]string {
+	l := maps.Clone(base)
+	if l == nil {
+		l = map[string]string{}
+	}
+	l[VolumeName] = volume
+	return l
 }
 
 // BaseImage returns the labels of a base image (spec 3.3).

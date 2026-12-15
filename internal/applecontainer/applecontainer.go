@@ -277,14 +277,17 @@ func (c Client) exitFromLogs(ctx context.Context, id string) int {
 	return engine.ExitUnknown
 }
 
-// ImageExists implements engine.Engine.
+// ImageExists implements engine.Engine. Only a "not found" diagnostic means
+// missing; any other inspect failure is an error.
 func (c Client) ImageExists(ctx context.Context, ref string) (bool, error) {
 	_, err := c.R.Output(ctx, "image", "inspect", ref)
-	var ee *engine.ExitError
-	if errors.As(err, &ee) && ee.Code == 1 {
+	if err == nil {
+		return true, nil
+	}
+	if isNotFound(err) {
 		return false, nil
 	}
-	return err == nil, err
+	return false, err
 }
 
 // ImageID implements engine.Engine.
@@ -395,19 +398,24 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 	return nil
 }
 
-// InitVolume implements engine.Engine.
-func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string) error {
-	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir)})
+// InitVolume implements engine.Engine. The one-shot script checks the marker
+// itself, so an already-initialized volume is left untouched and an
+// interrupted initialization is retried on the next start.
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string) error {
+	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, l)})
 }
 
-// VolumeExists implements engine.Engine.
+// VolumeExists implements engine.Engine. Only a "not found" diagnostic means
+// missing; any other inspect failure is an error.
 func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {
 	_, err := c.R.Output(ctx, "volume", "inspect", name)
-	var ee *engine.ExitError
-	if errors.As(err, &ee) && ee.Code == 1 {
+	if err == nil {
+		return true, nil
+	}
+	if isNotFound(err) {
 		return false, nil
 	}
-	return err == nil, err
+	return false, err
 }
 
 // VolumeCreate implements engine.Engine.
