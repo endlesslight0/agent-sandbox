@@ -702,6 +702,31 @@ func TestAppleAllowlistNetwork(t *testing.T) {
 	}
 }
 
+// The allowlist works by rejecting everything except loopback in nftables,
+// not just by setting proxy variables. Direct connections that bypass the
+// proxy (including to an allowed domain, a public IP, the gateway/DNS
+// forwarder, and direct DNS) must all fail while the proxied allowed domain
+// still works. curlCode treats any curl failure (including vmnet's
+// accept-then-close and DNS failures) as blocked.
+func TestAppleAllowlistDirectConnectionsBlocked(t *testing.T) {
+	cfg := "network = \"allowlist\"\nallow_domains = [\"example.com\"]\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	gwPort, closeGW := hostServer(t, "0.0.0.0")
+	defer closeGW()
+
+	script := ownGateway +
+		curlCode("proxied", "https://example.com", "-m 15") + "\n" +
+		curlCode("direct_allowed", "https://example.com", "-m 15", "--noproxy '*'") + "\n" +
+		curlCode("direct_ip", "https://1.1.1.1", "-m 5", "--noproxy '*'") + "\n" +
+		curlCode("direct_gateway", fmt.Sprintf("http://'\"$gw\"':%d/", gwPort), "-m 3", "--noproxy '*'") + "\n" +
+		`if timeout 5 getent hosts example.com >/dev/null 2>&1; then echo "dns=resolved"; else echo "dns=blocked"; fi`
+	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	want := "proxied=200\ndirect_allowed=blocked\ndirect_ip=blocked\ndirect_gateway=blocked\ndns=blocked\n"
+	if got != want {
+		t.Errorf("allowlist direct connections:\n got %q\nwant %q", got, want)
+	}
+}
+
 // The allowlist proxy is the one process _init starts while it still has
 // capabilities, and the image has setuid binaries: it must run as its own
 // uid under no_new_privs and the seccomp filter, with nothing in its
