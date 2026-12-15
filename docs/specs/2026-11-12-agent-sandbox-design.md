@@ -64,7 +64,8 @@ Apple `container` 1.7+ (section 12).
   `project` lets `prune --orphaned` tell whether the project still exists (section 2.5); volumes from before the
   `project` label have only the ID. A project image inherits its base's labels and overrides `kind`. Networks are
   Apple container's per-sandbox networks (section 12.5), named after their container, with `name` set to the sandbox
-  name. One-shot volume helpers (init on Linux/old volumes, migration on Apple container) carry the volume's project
+  name. `status` and `stop --all` exclude containers with the `volume` label: they are one-shot helpers, not
+  sandboxes. One-shot volume helpers (init on Linux/old volumes, migration on Apple container) carry the volume's project
   labels plus `volume`, which names the volume they work on, so leftovers from an interrupted helper are found by
   label (section 3.5). Host-directory-backed volumes on macOS are not engine volume objects; their project metadata
   lives under `<data>/volumes/<project-id>/.project` (section 3.5).
@@ -77,8 +78,12 @@ Apple `container` 1.7+ (section 12).
   real host path (see section 5).
 - The cwd is preserved relative to the root: running from `<root>/pkg/tasks` gives a container workdir of
   `<mounted root>/pkg/tasks`. If the relative dir does not exist in the worktree, fall back to the worktree root.
-- `$HOME` inside the container is the host user's home path (what `--userns=keep-id` sets up), so the project mount
-  nests under it as on the host.
+- `$HOME` inside the container is the host user's home path (what `--userns=keep-id` sets up); normally the project
+  mount nests under it as on the host. The home volume is mounted at the raw `$HOME` spelling even when `$HOME` is a
+  symlink on the host (sessions use that guest path), while the project always stays mounted at its real host
+  absolute path. When `$HOME` is a symlink and the project lies under the resolved real home, the guest project mount
+  is therefore not lexically nested under the raw guest `$HOME` path; the resolved canonical `$HOME` is used only for
+  host-side protected-path and overlap comparisons.
 
 ### 2.3 Commands
 
@@ -87,7 +92,7 @@ agent-sandbox [-n NAME [--git MODE]] [--strict] [--gc] [--replace] [-- CMD ARGS.
 agent-sandbox init [--base IMAGE] [--caches LIST]     # scaffold .agent-sandbox/{config.toml,Containerfile}; auto-trust
 agent-sandbox trust                                   # show diff of .agent-sandbox/ vs last approved snapshot, approve
 agent-sandbox build [--no-cache] [--pull]             # force image build; --pull refreshes base + agent versions
-agent-sandbox status [--all]                          # sandboxes for this project (or all, plus volumes): name, container ID, state, uptime, sessions, stale, git mode
+agent-sandbox status [--all]                          # sandboxes for this project (or all, plus volumes): name, container ID, state, uptime, sessions, stale, git mode, project
 agent-sandbox stop [-n NAME | --all]                  # stop now instead of waiting for idle; --all = every sandbox of this project
 agent-sandbox worktree list                           # name, branch, ahead of HEAD, dirty, running
 agent-sandbox worktree rm NAME [--force] [--delete-branch]
@@ -104,7 +109,10 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
 - The exit code of the exec'd command is passed through.
 - An `asb` symlink to the binary behaves the same.
 - `status`: sessions are the container's processes other than PID 1 and the proxy (from `podman top`). A sandbox is
-  stale when it runs another agent-sandbox binary, or an image whose tag a newer build has taken. `status --all` also
+  stale when it runs another agent-sandbox binary, or an image whose tag a newer build has taken. The CONTAINER
+  column abbreviates podman hash IDs to 12 characters; engines whose container IDs are names (Apple container's
+  `asb-<project-id>-<name>`) display the full ID via the engine capability so sandboxes of one project stay distinct.
+  `status --all` also
   lists each project's home/cache state by logical name: named runtime volumes on Linux and host-directory-backed
   volumes under the data dir on macOS (section 3.5).
 - `init` writes a fully commented `config.toml` and a `Containerfile` with only `ARG BASE_IMAGE` / `FROM ${BASE_IMAGE}`
@@ -115,6 +123,8 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
   `go.mod`/`go.work` → `go`, `package.json` → `npm`, `requirements.txt`/`pyproject.toml`/`setup.py`/`setup.cfg`/
   `Pipfile` → `pip`; `--caches=` writes none. Detection is a plain `stat`, no git. With neither key set, `caches`
   stays commented. These are the only keys init uncomments.
+- `stop --all` visits every sandbox of the project even if stopping or cleaning up one fails, prints `stopped NAME`
+  for each success, and returns the joined errors (stopping early on context cancellation).
 - `worktree rm` with `--force` also stops a running sandbox and discards uncommitted changes. If the worktree
   directory is already gone, it runs `git worktree prune`.
 - `prune` without a kind prints its help. See section 2.5.
@@ -133,23 +143,23 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
    - running with a different git mode while the mode comes from `--git`: refuse, even with `--replace`, and ask for
      another `-n NAME`;
    - running with a different git mode, or a different (or no) `agent-sandbox.config` label (section 2.1): refuse and
-     ask for `podman stop <container>`. The label is a sha256 of the `podman run` argv without the labels, the image,
+     ask for `agent-sandbox stop -n NAME` (or `--replace`). The label is a sha256 of the `podman run` argv without the labels, the image,
      the content-addressed path of the staged agent-sandbox binary, and the `--host-addr` values, so it covers the
      network mode, `allow_cidrs`, `allow_domains`, `idle_timeout`, mounts and deny-list overlays and resources while
      a new binary only makes the sandbox stale (below). On Linux the run argv also carries the secrets env file path;
-     on macOS secrets are delivered per exec and are deliberately not part of the hash. A sandbox started under an
-     older policy would not enforce the current one;
+     on macOS secrets are delivered per exec and are deliberately not part of the hash, while staged read-only file
+     source paths (in mount order) are included. A sandbox started under an older policy would not enforce the current policy;
      with `--replace`, stop and remove it instead and continue as if absent (its other sessions end);
    - running with the same image ID and binary hash: prove it is ready (below) and use it;
    - running with a different image ID or binary hash: warn
-     `sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop' to pick it up` and use it anyway
+     `sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n NAME' or --replace to pick up the new one` and use it anyway
      after the ready check; with `--replace`, stop and remove it and continue as if absent;
    - a running container is reusable only after the ready probe (section 4.2) succeeds: a previous invocation may
      have been interrupted while `_init` was still applying setup, so a running container is not assumed ready.
      Wait up to the ready timeout. If a reused container stops before the probe succeeds, clean it up as an exited
      container and start a fresh one as if absent. A freshly started container that exits or times out prints its
-     logs and is removed as a failed start; a reused running sandbox with active sessions is not force-removed on
-     timeout. Ctrl-C cancellation returns a cancelled context as the error;
+     logs and is removed as a failed start; a reused running sandbox with active sessions or an unreadable session
+     count is not force-removed on timeout. Ctrl-C cancellation returns a cancelled context as the error;
    - exited (idle exit, `_init` failure, crash): if its exit code is non-zero, print its `podman logs`; remove it and
      continue as if absent;
    - absent: ensure the project volumes exist and are initialized (section 3.5), `podman run` (section 4.1), then
@@ -167,13 +177,20 @@ shared prune lock. This relies on podman's exit 125 for its own failures; on App
 
 - `containers`: sandbox containers. Stopped ones only; `--force` also stops running ones, ending their sessions.
   Leftover one-shot volume helper containers (init/migration, label `agent-sandbox.volume`, section 2.1) have no
-  sessions and are removed even while they still look running.
+  sessions and are removed even while they still look running. Staged read-only file copies (Apple, section 12.3)
+  under `<data>/staged/<container>` whose container no longer exists are removed too: a start killed between staging
+  and container run, or a container removed outside agent-sandbox, must not leave a kubeconfig copy behind. Only
+  single-component entries named like a container are considered, a listed container's copies are kept (they go
+  with it), and an entry that is a symlink is unlinked itself, never followed.
 - `volumes`: home and cache state (section 3.5): named runtime volumes on Linux, host directories under
   `<data>/volumes/<project-id>/` on macOS. Kept while any container of their project remains, so with a running
   sandbox they need `containers --force` in the same run. Host directories are removed only when their project
   metadata is valid and their path is exactly inside the volume store; incomplete volume dirs, staging/ready temp
   entries and metadata-only project dirs under valid metadata are cleaned too. Unknown directories and corrupt
-  metadata are left alone.
+  metadata are left alone. Removing a project's sole complete host volume also cleans its same-suffix staging/ready
+  temps and project directory; a separately planned stale entry whose project directory is already gone is treated
+  as idempotently absent after path-shape validation (paths outside the project, symlinked project directories and
+  invalid metadata while the directory exists are still refused).
 - `images`: project image tags, and untagged images labelled as that project's. Base images (tagged, and untagged
   ones labelled `kind=base`, left behind by `build --pull`) only with `--base`, since every project shares them.
 - `state`: the trust record (`trust/<id>/`, so the next run asks again) and the scan findings (`state/<id>/`).
@@ -195,11 +212,17 @@ Rules:
 - Nothing a container uses is removed: images whose podman container count (minus containers removed in the same
   run) is non-zero are kept, `volume rm` and `rmi` run without `--force` (`volume rm --force` would also remove the
   containers using the volume), and podman's refusal is reported as a failure. Host-backed volume directories and
-  networks of a project are kept if any of its container removals failed (or a container of it still exists); staged
-  copies are still removed even when container removal fails, and a network is removed only when its container is
-  gone.
+  networks of a project are kept if any of its container removals failed (even if the container no longer appears
+  in the listing) or a container of it still exists; staged copies are still removed even when container removal
+  fails, and a network is removed only when its container is gone. Staged copy entries of containers that no longer
+  exist are planned with `containers` (after the container listing, under the prune lock), so an orphaned staging
+  directory is cleaned even when its container was removed outside agent-sandbox.
 - Worktrees (`worktrees/<id>/` in the data dir, and `.agent-sandbox-worktrees/<id>/` at the root of every mounted local
-  volume, section 5.3) are never removed, since they may hold uncommitted work; they are listed as kept.
+  volume, section 5.3) are never removed, since they may hold uncommitted work; they are listed as kept. Mount-derived
+  worktree roots are scanned best-effort: permission errors (`EACCES`/`EPERM`) and non-directory entries (`ENOTDIR`)
+  for a local mount's `.agent-sandbox-worktrees` are treated as absent (ordinary macOS system mounts such as
+  `/System/Volumes/Preboot` are inaccessible to a normal user), while errors reading the configured data-dir paths
+  remain fatal.
 - The plan is a pure function of the listing (`internal/prune`), so `--dry-run` shows exactly what would go.
 - `prune` lists the plan and asks `[y/N]`; without a terminal it refuses unless `--yes` (or `--dry-run`) is given.
   Home volumes are marked as holding the agents' state and history.
@@ -259,32 +282,44 @@ Validation:
 - Unknown keys are an error.
 - `base`, `network`, `git` and `caches` values must be from the known sets.
 - `mounts[].src` is resolved (`~` expanded, symlinks resolved) and then refused when:
-  - it is `/` or `$HOME` itself;
-  - it is under `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `$XDG_RUNTIME_DIR` (the podman
-    socket there is a full host escape, and `ro` does not stop `connect()` on a socket), `~/.ssh`, `~/.gnupg`,
-    `~/.config`, `~/.local/share/containers` or the agent-sandbox data dir `~/.local/share/agent-sandbox`; on macOS
-    also `~/Library`, `~/.config/container`, `$TMPDIR`, and `/Volumes` itself (section 12);
+  - it is `/` or `$HOME` itself, or contains `$HOME` or any protected path (an ancestor of `$HOME`, `$XDG_RUNTIME_DIR`,
+    `$TMPDIR`, the data dir, container storage or a system directory is refused too, since the sandbox would see the
+    protected subtree through it);
+  - it is under or contains `/etc`, `/usr`, `/boot`, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, `$XDG_RUNTIME_DIR`
+    (the podman socket there is a full host escape, and `ro` does not stop `connect()` on a socket), `~/.ssh`,
+    `~/.gnupg`, `~/.config`, `~/.local/share/containers` or the agent-sandbox data dir
+    `~/.local/share/agent-sandbox`; on macOS also `~/Library`, `~/.config/container`, `$TMPDIR`, `/Volumes` itself,
+    and the Data-volume roots `/System`, `/System/Volumes` and bare `/System/Volumes/Data` (section 12);
   - on macOS, it overlaps `.agent-sandbox-worktrees` at the root of its own volume, where worktrees may live (section
     5.3), whether that folder exists yet or not;
   - it is an **ancestor** of the project root or of the data dir (mounting `~/src` read-write would bypass the `.git`
     and deny-list overlays), or lies **inside** the project root (mounting `<root>/.git` separately would do the
     same);
-  - the mount is read-write and `src` is a dotfile under `$HOME` or lies inside a dot-directory under `$HOME`
-    (`~/.bashrc`, `~/.profile`, `~/.local/bin`, ...), or overlaps a directory on the host `$PATH` (`~/bin`);
-  - the resolved `src` or expanded `dst` contains `:` or `,`.
+  - the mount is read-write and `src` is a dotfile under `$HOME` or lies inside a dot-directory under `$HOME` at
+    any depth (`~/.bashrc`, `~/.profile`, `~/.local/bin`, `~/notes/.hidden/todo.txt`, ...), or overlaps a directory
+    on the host `$PATH` (`~/bin`);
+  - the resolved `src` or expanded `dst` contains `:` or `,`; on macOS both also refuse `=` during validation
+    (and lowering keeps the same fail-closed check), because Apple container's `--mount` syntax cannot express it.
   On macOS source and destination comparisons resolve the on-disk case, the `/System/Volumes/Data` firmlink spelling
-  and symlinked spellings of `$HOME`, a config/data/runtime directory, the project and the data dir (section 12.6), so
-  another spelling of a protected path is refused too. The whole `$TMPDIR` subtree is protected even when
+  (and the bare Data-volume root and its `/System`/`/System/Volumes` ancestors as `/`) and symlinked spellings of
+  `$HOME`, a config/data/runtime directory, the project and the data dir (section 12.6), so another spelling of a
+  protected path is refused too. The resolved source is returned, but the destination is a guest path: it is
+  validated through a canonicalized copy and returned as its clean expanded spelling, never rewritten to a host
+  directory's case. The whole `$TMPDIR` subtree (and ancestors containing it) is protected even when
   `XDG_RUNTIME_DIR` points elsewhere.
 - `mounts[].dst` must be absolute after `~` expansion. It must not be `/` or `$HOME` (the home volume), must not lie
   inside the project root, the agent-sandbox data dir or a `.agent-sandbox-worktrees` folder (worktrees are mounted
   from there), and must neither lie inside
-  nor contain `/usr/local/bin/agent-sandbox`, `/cache`, `/run/asb`, `/proc`, `/sys` or `/dev` (on macOS also
-  `/opt/agent-sandbox/bin`, `/run/asb-files` and `/run/asb-shares`, section 12.3): a mount on `/run`
-  could hold a stale `/run/asb/ready` and let a session start before the network rules are applied.
+  nor contain `/usr/local/bin/agent-sandbox`, `/cache`, `/run/asb` (and its `/var/run/asb` alias; `/var/run` is a
+  symlink to `/run` in the guest images, so reserved guest paths are normalized across that alias), `/proc`, `/sys` or
+  `/dev` (on macOS also `/opt/agent-sandbox/bin`, `/run/asb-files` and `/run/asb-shares` and their `/var/run` aliases,
+  section 12.3): a mount on `/run` could hold a stale `/run/asb/ready` and let a session start before the network
+  rules are applied.
 - `env` must not set reserved keys: `HOME`, `PATH`, `USER`, `GIT_CONFIG_*`, `HTTP_PROXY`, `HTTPS_PROXY`,
-  `http_proxy`, `https_proxy`, `NO_PROXY`, `no_proxy`, or any env var a cache preset sets. Secrets obey the same
-  reserved-key rule (section 3.2).
+  `http_proxy`, `https_proxy`, `NO_PROXY`, `no_proxy`, `TERM`, `COLORTERM`, `LANG`, `ZELLIJ`,
+  `DISABLE_TELEMETRY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, or any env var a cache preset sets. The
+  wrapper's pass-through and anti-telemetry key set is defined once and shared by session argv construction and
+  this reserved-key check, so secrets and config env cannot shadow a wrapper value (section 3.2, 4.3).
 - `allow_case_insensitive_fs` is global only; setting it in a project config is an error (macOS, section 12).
 
 ### 3.2 Secrets
@@ -299,8 +334,10 @@ Names may contain letters, digits, `-`, `.`, `_` and spaces inside (podman's `--
 `--env NAME` both accept these); empty names, `=`, NUL and control characters, punctuation outside that set,
 non-ASCII characters and surrounding whitespace are refused (names are not trimmed), and the error carries the line
 number and name but never the value. Reserved keys from section 3.1 (`HOME`, `PATH`, `USER`, `GIT_CONFIG_*`,
-proxy and cache variables) are refused in secrets with the same safe error, on both Linux and macOS, so a secret can
-never override a wrapper-set key. On macOS the exec argv also skips reserved names defensively.
+proxy, cache, pass-through (`TERM`, `COLORTERM`, `LANG`, `ZELLIJ`) and anti-telemetry
+(`DISABLE_TELEMETRY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`) variables) are refused in secrets with the same
+safe error, on both Linux and macOS, so a secret can never override a wrapper-set key. On macOS the exec argv also
+skips reserved names and any name already emitted by session argv defensively.
 
 On Linux the file goes to `podman run`, so PID 1 inherits it and editing it needs a restart. On macOS the values are
 read once per session start and placed only in the `container exec` child process environment; the argv carries the
@@ -384,12 +421,15 @@ is shared between projects: a shared home would let an agent in project A plant 
 `GOCACHE` or `GOMODCACHE` could be poisoned the same way.
 
 - Home state, mounted at `$HOME`: `asb-<project-id>-home` is a named podman volume on Linux and a per-project host
-  directory under `<data>/volumes/<project-id>/home` bind-mounted on macOS (Apple container, section 3.5). It holds
+  directory under `<data>/volumes/<project-id>/home` bind-mounted on macOS (Apple container, section 3.5). The home
+  volume destination is the raw `$HOME` spelling (session HOME), even when `$HOME` is a host symlink; the resolved
+  canonical path is only used for host-side comparisons. It holds
   agent settings, transcripts and shell history for this project. Agent authentication comes from `secrets.env`
   (section 3.2), not from logins stored in the volume.
-- Home seed: if `~/.config/agent-sandbox/home/` exists (global, trusted), its contents are copied into a new home
-  volume/directory when it is created, for example a `~/.claude.json` with onboarding completed, agent settings, or a
-  `.gitconfig`. Later changes to the seed do not reach existing state.
+- Home seed: if `~/.config/agent-sandbox/home/` exists (global, trusted), its contents are copied into a newly
+  created home volume/directory when it is created, for example a `~/.claude.json` with onboarding completed, agent
+  settings, or a `.gitconfig`. Existing volumes never receive the seed, even if their init marker was deleted; later
+  changes to the seed do not reach existing state.
 - Cache presets map to per-project volumes/directories and env vars:
   - `go` → `asb-<project-id>-go-mod` at `/cache/go-mod` (`GOMODCACHE`), `asb-<project-id>-go-build` at
     `/cache/go-build` (`GOCACHE`)
@@ -401,8 +441,9 @@ is shared between projects: a shared home would let an agent in project A plant 
   a one-shot container (verified on podman 6.1):
 
   ```
-  podman run --rm --label ... --userns=keep-id --user <uid>:<gid> --network none
-    -v <volume>:/v:U [-v <seed copy>:/seed:ro,Z] <image> sh -c '[cp -R --preserve=mode,timestamps /seed/. /v/ &&] touch /v/.agent-sandbox-volume'
+  podman run --rm --label ... --userns=keep-id --user <uid>:<gid> --network none \
+    -v <volume>:/v:U [-v <seed copy>:/seed:ro,Z] <image> sh -c \
+      'set -e; [cp -R --preserve=mode,timestamps /seed/. /v/;] remove-marker-without-following-symlinks; touch /v/.agent-sandbox-volume'
   ```
 
   The seed is copied without `cp -a`: that would also preserve the staged copy's private `:Z` SELinux label, which
@@ -414,12 +455,21 @@ is shared between projects: a shared home would let an agent in project A plant 
   and recoverable: the marker is written last (after the seed copy and ownership fix), and every start checks it
   rather than treating an existing volume as initialized. On podman the marker is checked on the volume's host
   mountpoint before any one-shot container runs and before the home seed is staged (a symlink or non-regular marker
-  does not count). A volume that exists without the marker is initialized again; volumes initialized by earlier
-  versions have the marker and keep working. The one-shot container is labelled with the volume's project labels plus
+  does not count). Both the seed and no-seed init scripts remove/replace any non-regular marker entry without
+  following symlinks before creating the regular marker last: a symlink or non-directory marker is unlinked; a marker
+  directory tree is repaired top-down (each real directory is made `u+rwx` with `chmod` before descending) and
+  emptied/removed with `rm -f`/`rmdir`, so non-empty `0555`/`0000` directories and nested read-only directories are
+  removable as the session user under `--cap-drop=all` without touching any symlink target. Only a newly created
+  volume receives the home seed. A volume that already exists without the
+  marker is repaired by launching the one-shot container mounted without `:U` (no recursive chown of existing user
+  files) and with no seed mount, restoring only the marker; volumes initialized by earlier versions have the marker
+  and keep working. The one-shot container is labelled with the volume's project labels plus
   `agent-sandbox.volume=<volume>` (section 2.1), and is launched only after force-removing any stale labelled
   init/migration helper container for that volume (in both the new and existing volume branches). A failed
   initialization removes only a volume created by this start, with non-force `volume rm`; an existing volume is kept
-  and the error returned, so other sandboxes using it and its state survive. Thus an interrupted init is recovered by
+  and the error returned, so other sandboxes using it and its state survive. Cleanup of a failed/cancelled
+  initialization and its leftover helper containers uses a non-cancelled short-timeout context, so Ctrl-C during
+  first-time initialization still removes the volume this start created. Thus an interrupted init is recovered by
   the next start without manual cleanup, and `prune containers` can remove a leftover init container even if it still
   appears running.
 - On **macOS (Apple container)** a named volume can be attached to only one VM at a time, which prevented concurrent
@@ -431,7 +481,10 @@ is shared between projects: a shared home would let an agent in project A plant 
     state only under the data dir, stores the project root in `.project` metadata (validated to hash to the project
     ID), and writes a `.<suffix>.ready` completion marker outside the sandbox-writable directory (so a session
     cannot delete readiness). Per-volume `flock`s serialize concurrent starts of the same project, and metadata
-    writes are atomic.
+    writes are atomic. Project-directory creation is serialized by a lock in the volumes root; an existing directory
+    without metadata is adopted only when empty or containing solely our own regular `.project-*` temp files (which
+    are cleaned); any foreign/unknown content is refused untouched (nothing deleted). `List` and `RemoveVolume` accept
+    only `config.VolumeSuffixes()` (home plus cache presets); unknown suffix directories are never listed or removed.
   - Fresh creation happens in a hidden staging directory in the project directory: the home seed is copied
     host-side preserving modes/timestamps, the marker `.agent-sandbox-volume` is written, and the staging directory is
     atomically renamed to the final name; the ready marker is written last. A directory without its ready marker is
@@ -443,22 +496,47 @@ is shared between projects: a shared home would let an agent in project A plant 
     old volume exists, stale labelled helper containers are removed first and a labelled one-shot migration container (`container run
     --rm --cap-drop ALL --cap-add DAC_OVERRIDE --network none -v old:/from --mount
     type=bind,source=<staging>,target=/to <image> sh -c ...`) checks `/from/.agent-sandbox-volume` before copying.
-    An old volume without the marker (R6 semantics: uninitialized/interrupted) is not copied; it is removed and the
-    directory is initialized fresh. An initialized old volume is copied preserving mode/timestamps into the staging
+    An old volume without a regular non-symlink marker (R6 semantics: uninitialized/interrupted) is not copied; it is
+    removed and the directory is initialized fresh. An initialized old volume is copied preserving mode/timestamps into the staging
     directory with the marker written last; the script copies each top-level entry (`/from/* /from/.[!.]* /from/..?*`)
     rather than `/from/.` onto `/to/`, because virtiofs does not let the guest apply the source root's timestamps/mode
     to the root of a host-directory bind. Only after the copy succeeds is staging renamed into place and the ready
     marker written, and then the old named volume is removed (without `--force`; if removal fails because an old
-    sandbox still uses it, the start fails and retries removal next time so old/new state cannot diverge). A failed or
+    sandbox still uses it, the start fails, names the sandboxes that may hold it and retries removal next time so
+    old/new state cannot diverge). A failed or
     interrupted copy leaves the old named volume untouched, deletes/ignores the staging directory, and retries on the
     next start; helper containers carry the project labels plus `agent-sandbox.volume=<old-volume>` and are removed
-    by the next start and `prune containers`. If a sandbox of the project is still running, migration refuses with
-    an error until those sandboxes are stopped, so the old volume cannot change during the copy.
+    by the next start and `prune containers`. Migration refuses with an error while any sandbox container of the
+    project still exists, running or stopped: a running one could keep writing to the old volume during the copy,
+    and a stopped one may still reference it, so Apple would refuse to delete it after the host directory was
+    published and every later start would fail the same removal. The error names the sandboxes and the `stop`/
+    `prune containers` commands that remove them.
 - Home/cache state outlives containers. `status --all` lists it per project by logical name; `prune volumes` removes
   it when no sandbox of the project remains (section 2.5), along with incomplete volume dirs, staging directories,
   temporary ready markers and metadata-only project dirs whose `.project` metadata validates; `volstore.RemoveVolume`
-  also cleans its suffix's staging/ready temps and retries metadata cleanup. Unknown directories or invalid metadata
-  under the host volume store are never removed.
+  also cleans its suffix's staging/ready temps and retries metadata cleanup. Host-volume removal/reset/staging
+  cleanup makes directories owner-writable and readable/executable (session-created `0000`, `0100`, `0111`, `0444`
+  and `0555` directories, including the volume root, are repaired) through a no-follow chmod of the pinned directory
+  entry before opening it (Linux pins with `O_PATH`/`fchmodat2`; Darwin pins readable directories with
+  `O_RDONLY|O_DIRECTORY|O_NOFOLLOW` and `fchmod`s that descriptor, and for unreadable `0000`/`0100`/`0111`
+  directories verifies the pinned-parent entry is a directory and calls `fchmodat(AT_SYMLINK_NOFOLLOW)` before
+  reopening it no-follow and checking the inode is unchanged), and
+  removes and lists by fd-relative no-follow operations: the volumes root and each parent directory are opened
+  component-by-component from `/` with `O_NOFOLLOW` (`hostfs.OpenDirNoFollow`/`hostfs.Dir`, refusing symlinked
+  ancestors as well as a symlinked final component), and every expected-entry check/removal uses the shared
+  `hostfs` no-follow descriptor primitives (`StatInfo`/`Names`/`OpenRegular`, with only mutation wrappers such as
+  `RemoveTree`, `RemoveTreeAt` and the chmod repair kept in `volstore`) plus `unlinkat`/recursive remove-at relative
+  to those pinned descriptors (never re-resolving parent path strings); `RemoveTree`/`RemoveTreeAt` operate from a
+  pinned parent descriptor plus entry name and refuse a symlink in any ancestor. A symlink at an exact expected
+  volume, ready-marker or
+  staging/ready-temp path is unlinked itself and its target is never followed or deleted;
+  `ResetIncomplete`, `RemoveVolume`, `CleanStaging` and `ListStale` all include such symlinks, and `Complete` treats a
+  symlink at the volume path or ready marker as incomplete so the next start recovers it. `RemoveStale` treats a
+  planned stale entry whose project directory is already absent (`fs.ErrNotExist`, for example after a preceding
+  `RemoveVolume` removed the project's last volume and metadata) as already gone after validating that its path is a
+  direct child of the project directory; paths outside or mismatched, a symlinked project directory (a symlink/
+  not-a-directory error) and invalid metadata while the directory exists are still refused. Unknown directories or
+  invalid metadata under the host volume store are still never removed.
 
 ## 4. Runtime
 
@@ -490,16 +568,33 @@ podman run -d
   mounts nested under it.
 - `--user 0:0` with keep-id is container root, which maps to a subuid and never to host root.
 - The binary mounted into the container is a copy of the running binary (`os.Executable()`, symlinks resolved),
-  staged at `~/.local/share/agent-sandbox/bin/<sha256[:16]>/agent-sandbox` and mounted `:ro,z`. The container cannot
-  execute a `user_home_t` binary (it dies with SIGSEGV, verified), and relabeling the original in place would fail
-  for root-owned installs such as `/usr/local/bin`. The copy is content-addressed, so a running sandbox keeps the
-  binary it started with; copies of other versions older than a day are pruned. It must be built with
+  staged at `~/.local/share/agent-sandbox/bin/<sha256[:16]>/agent-sandbox` and mounted `:ro,z`. The copy is
+  content-addressed with the binary's full sha256. The container cannot execute a `user_home_t` binary (it dies with SIGSEGV, verified), and
+  relabeling the original in place would fail for root-owned installs such as `/usr/local/bin`. The copy is
+  content-addressed, so a running sandbox keeps the binary it started with; copies of other versions older than a day are pruned (on macOS, directories referenced by
+  any existing container's binary label are never pruned, and pruning is skipped when the container list cannot be
+  read; staging and pruning are serialized under an exclusive data-dir `bin-stage.lock` held from before the
+  container list through `container run` and released before exec, so a concurrent invocation cannot prune a
+  staged directory another start is about to mount). It must be built with
   `CGO_ENABLED=0`: a cgo build is dynamically linked, and `syscall.AllThreadsSyscall` (used for the privilege drop)
   always fails with `ENOTSUP` in it. The host wrapper reads the running binary's build info and refuses to start a
   sandbox from a cgo build.
 - SELinux stays enforcing. The project or worktree, the main `.git` in worktree mode, and extra `mounts` get `:z`
   (a one-time relabel to `container_file_t`). Read-only overlay mounts of paths already under a `:z` mount do not need
   their own relabel. Section 3.1 lists the refused mount sources.
+- **Overlay ancestor locks (Apple container).** A read-only overlay mounted at a child path would move with its
+  parent directory if that directory were renamed, leaving a writable host path at the protected location (for
+  example `mv .claude .claude2; mkdir .claude/hooks; echo evil > .claude/hooks/pre-commit`). On Apple containers,
+  `mounts.OverlayAncestors` recomputes the missing ancestor directories of read-only overlays under writable
+  host-bind providers and host-directory-backed volumes, and lowering passes them as `_init --lock-ancestor=PATH`
+  (section 12.3); `_init` recursively self-binds each so renaming or unlinking the parent fails with `EBUSY`.
+  Linux containers run without `CAP_SYS_ADMIN` (`--cap-drop=all --cap-add=NET_ADMIN,SETUID,SETGID`), so the podman
+  mount plan adds no ancestor-lock mounts; Linux runtime named-volume overlays (the home/cache volumes) exist only
+  inside the session-owned volume, not as host files. Apple container applies read-only directory binds (including
+  deny-list directory overlays) before `_init` runs; lowering passes those targets as `_init --ro-runtime=PATH`, and
+  after the ancestor locks and guest binds `_init` verifies each is still present and read-only in
+  `/proc/self/mountinfo` before writing ready (fail closed if it was moved away or became writable). The concurrent
+  same-project session rename window before `_init` locks is a documented residual risk (section 11).
 
 ### 4.2 `_init` (PID 1)
 
@@ -527,19 +622,27 @@ podman run -d
    - SIGTERM: exit promptly (used by `stop`).
 
 3a. On macOS only (Apple container cannot mount single files), apply the guest-side read-only overlays from
-   `--ro-bind=PATH` and `--ro-bind-from=SRC:DST` here, while PID 1 still has `CAP_SYS_ADMIN`, and verify each target
-   is `ro` in `/proc/self/mountinfo`.
+   `--ro-bind=PATH` and `--ro-bind-from=SRC:DST` here, while PID 1 still has `CAP_SYS_ADMIN`; after the
+   `--lock-ancestor` self-binds and guest binds, verify each read-only target and every expected runtime read-only
+   directory mount target (`--ro-runtime=PATH`, including deny-list directory overlays) is present and `ro` in
+   `/proc/self/mountinfo`; any missing or writable target fails closed before ready.
 
 If any of steps 1 to 4 fails, exit non-zero before writing `ready`. **Never run unfiltered.**
 
 The wrapper waits for ready by polling `podman exec <c> test -s /run/asb/ready` (non-empty, not just present) for up
 to 10 s. On timeout, or if the container exits first, it prints `podman logs`, then stops and removes the container.
-The probe runs through the engine's `Output` (not the interactive `Stream`), and the CLI wires SIGINT/SIGTERM into
-`signal.NotifyContext`, so Ctrl-C during startup ends the wait: a cancelled context is returned as the error, never
-read as "not ready yet" or "the container is gone". A freshly started container is removed with its staged copies on
-cancellation; a reused running sandbox is left alone. The hidden internal `_init`, `_proxy`, `_session` and
-`_sessions` subcommands are not wrapped in this signal context: `_init` has its own signal loop and `_proxy` must keep
-the default SIGTERM disposition so it dies and `_init` notices via SIGCHLD.
+The probe runs through the engine's `Output` (not the interactive `Stream`), and the CLI wires SIGINT/SIGTERM of
+the main run command into a cancellable context, so Ctrl-C during startup ends the wait: a cancelled context is
+returned as the error, never read as "not ready yet" or "the container is gone". A second signal restores the default
+disposition and terminates the process. Interactive prompts (trust and prune confirmation) select on that context and
+return `context.Canceled`, so a prompt cannot hang after Ctrl-C/SIGTERM; other user subcommands (`trust`, `prune`,
+`build`, ...) keep the default signal disposition. Every non-context error while waiting for a freshly started
+container (probe error, running-check error, exit or timeout) removes the container and staged copies using a
+non-cancelled context. A reused running sandbox is left alone; on ready timeout it is removed only when
+`SessionCount` succeeds and returns 0, while active sessions or an unreadable session count keep it and return the
+timeout error. The hidden internal `_init`, `_proxy`, `_session` and `_sessions` subcommands are not wrapped in a
+signal context: `_init` has its own signal loop and `_proxy` must keep the default SIGTERM disposition so it dies and
+`_init` notices via SIGCHLD.
 
 ### 4.3 Sessions
 
@@ -557,14 +660,16 @@ bare marker, the zellij socket is not mounted.
 Exec'd processes run as the host UID with no capabilities. `no-new-privileges` blocks setuid binaries and `sudo`.
 
 On macOS, where the runtime has no `no-new-privileges` option and no user namespace, every session is started as
-`agent-sandbox _session -- CMD`: it sets `PR_SET_NO_NEW_PRIVS` on every thread (AllThreadsSyscall), checks
-`/proc/self/status` (all four Uid fields equal the requested non-root uid, all four Gid fields equal the requested
-gid, no supplementary group other than that gid, CapPrm/CapEff/CapAmb == 0, NoNewPrivs == 1, Seccomp == 2) and only
-then execs CMD, exiting 126 on any mismatch. The ready poll and `_sessions` are short wrapper commands and skip the
-shim.
-Wrapper-set env (proxy, `GIT_CONFIG_*`, cache vars) is passed after config `env`, and config `env` cannot set those
-keys anyway (section 3.1). Secrets also cannot set reserved keys (section 3.2), and the Apple exec argv skips them
-defensively.
+`agent-sandbox _session --uid U --gid G -- CMD`: the wrapper passes the requested identities explicitly, and the shim
+sets `PR_SET_NO_NEW_PRIVS` on every thread (AllThreadsSyscall), checks `/proc/self/status` (all four Uid fields equal
+the requested non-root uid, all four Gid fields equal the requested non-zero gid, no supplementary group other than
+that gid, CapInh/CapPrm/CapEff/CapAmb == 0, NoNewPrivs == 1, Seccomp == 2) and only then execs CMD, exiting 126 on any
+mismatch. It never checks its actual process identity against itself, and requested uid/gid 0 is refused. The ready
+poll and `_sessions` are short wrapper commands and skip the shim.
+Wrapper-set env (proxy, `GIT_CONFIG_*`, cache vars, pass-through and anti-telemetry vars) is passed after config
+`env`, and config `env` cannot set those keys anyway (section 3.1). Session argv drops caller entries for the
+wrapper's default keys so config env or secrets can never override them; secrets also cannot set reserved keys
+(section 3.2), and the Apple exec argv skips reserved names and names already emitted by session argv defensively.
 
 ### 4.4 Network modes
 
@@ -665,20 +770,28 @@ the host commit (which in `ro` mode is where commits happen), and `mise`/editors
 (`$XDG_CONFIG_HOME/git/config`, `~/.gitconfig`) and the repository's own (through a `.git` file's `gitdir:` and
 `commondir` when `.git` is a file), following `include.path` and `includeIf.*.path` unconditionally. Every
 `core.hooksPath` value from any level that resolves inside the project is added (relative values resolve against the
-project root, as git does), not just the effective one: over-approximating is the safe side. A configured hooks
+project root, as git does), not just the effective one: over-approximating is the safe side. In-tree names starting
+with `..` such as `..hooks` or `..inc.conf` are inside the root, not parent escapes, and are protected too. A configured hooks
 directory that does not exist yet is created empty on the host, so it can be overlaid: host git runs whatever would
 appear there. Every `include.path` and `includeIf.*.path` target from any level that resolves inside the project
 is added as well, unless an entry already covers it: host git reads those files, so a writable one could set
 `core.fsmonitor`, `core.pager` or an alias that runs on the host. A missing include target is created empty for the
 same reason.
 
-A deny-list path reached through a symlink (the path itself or a parent) is refused and the sandbox does not start.
-A bind mount follows symlinks, so overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside the
-sandbox, and the symlink itself could not be protected.
+A deny-list path reached through a symlink (the path itself or a parent) is refused and the sandbox does not start:
+each path component is checked with `Lstat` relative to the canonical root. A bind mount follows symlinks, so
+overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside the sandbox, and the symlink itself could
+not be protected. On Apple containers, ancestor directories of nested overlays below a writable host-bind root or
+host-directory-backed volume are mountpoints (`_init --lock-ancestor`; spec 4.1, 12.3, 12.4), so a session cannot
+rename or unlink the parent directory to move the read-only overlay away and create a new writable file at the
+protected host path. Linux drops `CAP_SYS_ADMIN` and the podman plan adds no ancestor-lock mounts; Linux runtime
+named-volume overlays live only inside the session-owned volume, not host files.
 
 `readonly` from the config extends the list. Paths that do not exist are skipped. This is a known gap: the agent can
 create them, and newly created files are not protected. The post-session scan (section 7) reports any deny-list path
-that exists but was not overlaid, so creation is at least detected. Document the gap in the README.
+that exists but was not overlaid, and also reports an in-tree deny-list path whose intermediate component is a
+symlink (host tools follow it) without hashing the target, so creation or a symlinked parent is at least detected.
+Document the gap in the README.
 
 ### 5.3 `git = "worktree"`
 
@@ -693,8 +806,8 @@ that exists but was not overlaid, so creation is at least detected. Document the
    volume. That folder is then a protected directory like `<data>` for every project on the volume, whether it exists
    yet or not: no project root may overlap it, so a project at the root of such a volume is refused in any git mode
    (it would contain other projects' worktrees), and a symlink in its place is refused. A worktree made in
-   `<data>` before that rule is not moved: running it is refused with how to remove and recreate it, and
-   `worktree list` and `worktree rm` look in both places. If branch `asb/<name>` already exists, check it out instead
+   `<data>` before that rule is not moved: running it is refused with how to remove and recreate it regardless of
+   `allow_case_insensitive_fs`, and `worktree list` and `worktree rm` look in both places. If branch `asb/<name>` already exists, check it out instead
    of creating it.
 2. Copy each `worktree_copy` entry from `<root>` into the worktree. Skip missing entries with a warning, and never
    follow symlinks out of the root. The destination side gets the same rule: an existing `asb/<name>` branch may hold
@@ -793,24 +906,47 @@ protected.
 
 - After every session exits, walk the mounted tree (project root or worktree) on the host and report:
   - every `.git` entry other than the expected top-level one. If the project had no `.git` at container start
-    (root fell back to `$PWD`), a top-level `.git` is reported too. Exception: a `.git` *file* whose `gitdir:` points
-    inside the protected top-level git dir (submodules, worktrees) is not reported, since what it points to is
-    read-only for the agent; otherwise every repo with submodules would warn after every session;
+    (root fell back to `$PWD`), a top-level `.git` is reported too. A top-level `.GIT` is the expected repository
+    only when the filesystem really maps it to `.git` (both spellings resolve to the same no-follow directory entry,
+    as on a case-insensitive volume); a sole `.GIT` on a case-sensitive volume, even with the case-insensitive
+    opt-in, and a `.GIT` beside a distinct `.git` are reported. Exception: a `.git` *file* whose
+    `gitdir:` points inside the protected top-level git dir (submodules, worktrees) is not reported, since what it
+    points to is read-only for the agent; otherwise every repo with submodules would warn after every session;
   - every deny-list path (built-in, `core.hooksPath`, `readonly`) that exists but is not overlaid in the running
     container. The overlaid set comes from `podman inspect` of the container (this run's mount plan if it is gone).
-    With `allow_case_insensitive_fs`, deny-list components and nested `.GIT` entries are matched case-insensitively,
-    and protected host files outside the tree that are guest read-only file binds (worktree admin files, read-only
-    files inside external read-write directory mounts) are checked as well;
+    With `allow_case_insensitive_fs`, deny-list components and nested `.GIT` entries are matched case-insensitively
+    and every matching case-folded sibling path is checked, not just the preferred spelling: on a case-sensitive
+    volume a distinct `.ENVRC` beside `.envrc` is reported. An overlay covers a folded path only when both spellings
+    exist and refer to the same file (same device/inode, as on a case-insensitive volume); a missing overlay key does
+    not cover a distinct folded sibling on a case-sensitive filesystem. Protected host files outside
+    the tree that are guest read-only file binds (worktree admin files, read-only files inside external read-write
+    directory mounts) are checked as well;
   - every directory the walk cannot read, since it could hide a nested `.git`.
-- The walk uses `lstat` and never follows symlinks. It does not descend into the top-level `.git`, and skips
-  `node_modules` and `vendor`.
+- The walk uses `lstat` and never follows symlinks. Deny-list existence checks, case-folded sibling discovery and
+  protected-file snapshots walk component-by-component with fd-relative no-follow opens from the pinned tree root
+  (and from `/` for extra absolute host paths), enumerating and descending through pinned directory descriptors,
+  comparing top-level `.git`/`.GIT` and overlays by no-follow device/inode identity, refusing to hash through any
+  symlink parent component and hashing the same opened descriptor they stat; non-regular entries (including
+  Unix-domain sockets) are skipped rather than failing the snapshot; these shared no-follow primitives live
+  in `internal/hostfs`. The no-follow stat distinguishes an intermediate symlink component without following it:
+  `Scan` reports the in-tree deny path (the exact configured spelling and every case-folded candidate discovered
+  through the symlink component's name) with a finding that the deny-list path is reached through a symlink because
+  host tools follow it, and protected external host files reached through a symlinked parent get a corresponding
+  external-symlink-parent finding instead of being dropped, while `Snapshot` still skips hashing/following the
+  target. It does not descend into the top-level `.git`, and skips `node_modules` and `vendor`.
 - Record the findings in `~/.local/share/agent-sandbox/state/<project-id>/findings` (path and reason per line).
   Findings are cumulative: recorded ones stay while their path exists, because a planted `.envrc` is overlaid
   read-only in the next sandbox and would no longer be reported, yet the host would still run it. The user clears
   them by deleting the paths or the state file.
 - Print a warning listing the paths and advising the user to inspect or delete them before `cd`-ing there,
-  committing, or opening the project in an editor.
+  committing, or opening the project in an editor. If the state lock cannot be taken, the current findings are still
+  printed as a warning (never silently dropped).
 - With `--strict`, or `strict = true` in config, refuse to start while that state file lists paths that still exist.
+- A clean session replaces its own tree's baseline even when the project findings file records findings for another
+  tree. Protected-file snapshots/comparisons and baseline updates happen under the project state lock; a clean
+  session reloads the baseline under that lock and preserves a concurrent session's `Findings=true` marker instead
+  of overwriting it. Baseline loading detects the current object form first, rejects malformed shapes such as
+  `{"files":null}`, and accepts a legacy plain map only when every key is an absolute path.
 
 ## 8. Code layout
 
@@ -834,11 +970,13 @@ internal/initd       # _init: nftables, privilege drop, supervisor, reaper
 internal/proxy       # _proxy: CONNECT allowlist proxy
 internal/scan        # post-session scan (nested .git, unprotected deny-list paths) + state
 internal/hostgit     # hardened host git runner, .git/config parser (hooksPath, includes, refStorage, worktreeConfig)
+internal/hostfs      # Darwin case probing, mount points, local mount points, shared fd-relative no-follow host walker (leaf)
 ```
 
 - Build: `CGO_ENABLED=0 go build -o dist/agent-sandbox ./cmd/agent-sandbox`.
 - `internal/mounts` and the nftables ruleset builder in `internal/initd` must be pure. They take inputs and return a
-  plan or ruleset struct, so golden tests can cover them without podman.
+  plan or ruleset struct, so golden tests can cover them without podman. Host platform probes and shared fd-relative
+  no-follow helpers live in `internal/hostfs`.
 
 ## 9. Testing
 
@@ -862,13 +1000,16 @@ internal/hostgit     # hardened host git runner, .git/config parser (hooksPath, 
 
 **Integration tests** (`//go:build integration`, real runtime, run with `go test -tags integration ./test/...`):
 each escape attempt must fail. The podman suite is `integration && linux`; the Apple container suite
-(`test/apple_test.go`) is `integration && darwin` and covers: first session and NoNewPrivs; su/mount/kill 1/nft flush
-denied; the case gate, a case-sensitive APFS disk image, the opt-in findings and per-worktree baselines;
+(`test/apple_test.go`) is `integration && darwin` and covers: first session and NoNewPrivs; privilege escalation
+(setuid/setgid, mount syscall, kill PID 1) and nft flush denied; the case gate, a case-sensitive APFS disk image, the
+opt-in findings and per-worktree baselines;
 restricted/allowlist/open against the Mac's LAN, another sandbox and DNS, including direct proxy-bypass attempts in
 allowlist mode; idle timeout, parallel invocations, sessions, stop, prune; worktree commits and protected refs;
 read-only file mounts; secrets per exec; caches, home seed and a project Containerfile; and two concurrent sandboxes
-of one project sharing home/cache state. Linux behaviour is additionally covered by the goldens (only the
-policy-hash label changed) and unit tests when no Linux box is available.
+of one project sharing home/cache state, plus the case-sensitive APFS opt-in `.ENVRC`/`.GIT` siblings and baseline
+behaviour, the home-volume ~/.kube overlay parent-rename refusal, and the nested config mount symlink-target refusal.
+Linux behaviour is additionally covered by the goldens (policy-hash labels only) and unit tests when no Linux box is
+available.
 
 - `curl` to the host LAN IP, `host.containers.internal`, the pasta gateway, and a LAN resolver on port 53
   (restricted mode); DNS through pasta's resolver still works;
@@ -924,6 +1065,21 @@ The README states these plainly:
 - macOS with `allow_case_insensitive_fs = true`: a protected file on a case-insensitive volume can be modified through a
   differently cased name; agent-sandbox detects this after the session, it does not prevent it.
 
+- macOS directory bind mounts: the bind source is re-validated immediately before `container run`, but Apple's CLI
+  opens the directory path again in the runtime; a concurrent host writer able to replace the source directory in
+  that narrow window is a residual TOCTOU risk (staged read-only file copies are opened once and copied from that
+  descriptor). Every host directory bind destination nested under another host-directory bind (the home/cache
+  volumes and writable external directory mounts) is validated no-follow against the deepest covering host source
+  before each start, refusing symlink or non-directory components and allowing missing ones; a concurrent session of
+  the same project sharing that outer directory could still race that check.
+- macOS `_init` startup window: Apple container applies read-only directory mounts (including deny-list directory
+  overlays) before `_init` runs, while `--lock-ancestor` self-binds are applied inside `_init`. A concurrent session
+  of the same project can rename an ancestor in the window between the runtime applying a directory mount and
+  `_init` installing the lock. `_init` verifies every expected runtime read-only directory target
+  (`--ro-runtime`, passed by lowering) is still present and `ro` in `/proc/self/mountinfo` after the locks and guest
+  binds and fails closed before `/run/asb/ready` if it is missing or writable, which catches a moved-away/writable
+  target at verification time but does not eliminate the concurrent-session startup rename window itself.
+
 ## 12. Apple container engine (macOS)
 
 Added 2026-11-24. Everything Linux-only in this document still applies to the podman engine; this section records what
@@ -933,9 +1089,14 @@ changes on macOS, the facts it was built on, and the deliberate deviations.
 
 macOS 26+ on Apple silicon drives Apple's `container` CLI (one lightweight VM per container). There is no
 podman/Podman-Desktop path: podman machine is one shared VM that mounts all of `/Users`, so per-project isolation would
-be weaker. The engine is chosen by `runtime.GOOS`; `internal/engine.Engine` is the seam, with `internal/podman` and
-`internal/applecontainer` as the only implementations. The podman argv is unchanged; the only Linux golden change is
-the `agent-sandbox.config` policy-hash label (the hash no longer includes the staged binary path, section 12.8).
+be weaker. The engine is chosen at build time for the host OS (the darwin build selects Apple container, other builds
+podman; `internal/app/host_darwin.go` / `host_other.go` isolate the platform wiring); `internal/engine.Engine` is the
+seam, with `internal/podman` and `internal/applecontainer` as the only implementations. The podman mount plan itself
+is unchanged; Linux has no ancestor-lock mounts or `_init --lock-ancestor`/`--ro-runtime` flags (its containers drop
+`CAP_SYS_ADMIN` and it lowers no Apple runtime directory mounts), and the Linux golden changes are only the
+`agent-sandbox.config` policy-hash labels (the hash no longer includes the staged binary path). The Apple
+`run-worktree.golden` gained guest lock and `--ro-runtime` flags and a hash change for host-volume-covered overlays
+(section 12.8).
 
 Checked at startup (`engine.Check`): macOS >= 26, arm64, `container system version` >= 1.7.0 (verified against 1.7.1),
 and `container system status` == running. agent-sandbox never starts the service; it prints `container system start`.
@@ -955,16 +1116,50 @@ and `container system status` == running. agent-sandbox never starts the service
 | Network | vmnet `default` = 192.168.64.0/24, gateway/DNS 192.168.64.1; containers on one network reach each other. `network create` gives a /24 from 192.168.64.0/18 with its own bridge, gateway and DNS forwarder (`x.y.z.1`); separate networks cannot reach each other, even from a root guest that readdresses itself. | One network per sandbox; the `vmnet` nftables profile with that network's gateway. |
 | CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; the name is the default hostname. | `_init --hostname`; `nproc`; `_sessions`; client-side label filtering. |
 | Builder | `container build` runs BuildKit in a separate builder VM (default 2 CPU / 2 GB). | The Fedora 45 base (node + agents) builds in ~150 s; no `-m` needed. |
-| Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listing reads it for stopped containers, and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
+| Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listing reads it for stopped containers keeping only a bounded tail of the log (the marker is last, and a sandbox can flood its log), and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
 
 ### 12.3 Run lowering
 
-`applecontainer.Lower` is pure (`Stat`/`Resolve` injected) and turns the same `mounts.Plan` into the run argv, the
-guest binds and the staged copies in one pass: each expandable mount is evaluated once, PID 1 is built from those
-binds with `CommandWithBinds`, and the policy hash is computed from the exact argv that is returned, so the hash,
-argv, binds and staged copies cannot describe different filesystems. It turns the plan into:
+`applecontainer.Lower` is pure (`Stat`/`Resolve`/`CheckShare` injected) and turns the same `mounts.Plan` into the run
+argv, the guest binds and the staged copies in one pass: each expandable mount is evaluated once, PID 1 is built from
+those binds with `CommandWithBinds`, and the policy hash is computed from the exact argv that is returned, so the
+hash, argv, binds and staged copies cannot describe different filesystems. Before using a host mount source it
+requires `Resolve(src) == src` (the canonical real path config validation accepted; `Stat` uses `Lstat` and refuses
+symlinks/special files), refusing a source that is already a symlink at validation time; this resolution check is
+the shared `applecontainer.CheckSourceResolved` helper used by lowering and pre-start revalidation. Host-volume
+directories are the exception because `ensureVolumes` creates them after lowering: `Lower` validates their source
+lexically as a clean absolute path inside the data dir's `<data>/volumes` store without following any runtime
+symlink, and `Stage` revalidates the created directory with `Resolve(src) == src` and its recorded directory type
+before container run. `Lower` also
+records each mount's expected source type (directory or file, including host-volume directories, the staged
+binary's parent directory and the shared parent directory of every read-write single-file mount, marked `Share`)
+and `Stage` revalidates every source with the same shared resolution check plus type
+comparison before starting, refusing a directory/file/special/symlink swap (including a host-volume path swapped
+to a symlink or non-directory); a `Share` source also re-runs `CheckShare` on the recorded directory (a caller
+without `CheckShare` refuses it), since the VM sees that whole folder. Nested-target validation uses those
+validated types so a swapped directory source cannot skip it. `lowerRWFile` never
+re-resolves the source; it shares the validated parent and re-runs `CheckShare` on that directory.
+The policy hash also includes each staged read-only file's host `Src` in mount order, so changing a source with the
+same basename and destination changes the config hash. Directory bind sources are re-checked immediately before
+each start (`Stage`) after volumes are prepared, but Apple's CLI opens the directory path again in `container run`;
+a concurrent writer able to replace a directory source in that narrow window is a documented residual TOCTOU risk
+(spec 11, 12.3), while staged read-only files are copied from one no-follow descriptor and cannot be swapped. Before
+`container run`, every host directory bind destination nested under another host-directory bind (the persistent
+home/cache volumes or any configured host directory mount, including an inner config mount inside an outer writable
+config directory mount) is validated against the deepest covering mount's host directory component-by-component
+no-follow: a symlink or non-directory component (planted by a session in `$HOME`, for example
+`~/tools -> /opt/agent-sandbox` for a configured `~/tools/bin`, or `tools -> /opt/agent-sandbox` inside an outer
+`/mnt/data` mount for a nested `/mnt/data/tools/bin`) refuses the start instead of letting the runtime resolve the
+mount target onto a reserved guest path such as `/opt/agent-sandbox/bin`; missing components are allowed, file mounts
+are staged/created no-follow by `_init`, ambiguous same-depth covers are refused, and a nested destination under a
+named volume (whose contents cannot be inspected host-side) is refused conservatively. It turns the plan into:
 
-- directories: `--mount type=bind,source=X,target=X[,readonly]`; host-backed home/cache mounts (plan marks them
+- directories: `--mount type=bind,source=X,target=X[,readonly]`; every read-only directory bind target (including
+  deny-list directory overlays such as `.claude/hooks`, read-only git directories, the staged binary's
+  directory target `/opt/agent-sandbox/bin`, and each staged read-only file directory `/run/asb-files/<n>`) is
+  recorded in
+  `GuestBinds.RoRuntime` and emitted as `_init --ro-runtime=PATH` so `_init` verifies it stays mounted read-only
+  after ancestor locking and guest binds; host-backed home/cache mounts (plan marks them
   `HostVolume`, source `<data>/volumes/<project-id>/<suffix>`) are lowered without `Stat` to writable
   `--mount type=bind,source=...,target=...` binds, so concurrent sandbox VMs share them; legacy named volume mounts
   lower to `-v name:dst` (no `:z`; a `:` in either part is refused);
@@ -972,18 +1167,33 @@ argv, binds and staged copies cannot describe different filesystems. It turns th
   only for a file whose guest path is provided by the deepest mount covering it, if that is a host bind mapping the
   path to exactly the file's source; a volume in between, or a bind of another directory, means the guest path is not
   that file, and it is staged instead;
+- overlay ancestor locks: `mounts.OverlayAncestors` recomputes the missing ancestor directories of read-only
+  overlays under writable host-bind providers and host-directory-backed volumes (such as the home volume and
+  `~/.kube/config` in the README example), and lowering passes them as `_init --lock-ancestor=PATH`; `_init`
+  recursively self-binds each so renaming the parent fails with `EBUSY` while any nested runtime directory mount
+  underneath is preserved. Runtime named volume providers are never guest-locked; lowering also passes every
+  runtime read-only directory mount target as `--ro-runtime=PATH`, verified in `/proc/self/mountinfo` after the locks
+  and binds;
 - all other read-only files (a `mounts` entry such as `~/.kube/kind.yaml`): copied to
   `<data>/staged/<container>/<n>/` and mounted read-only at `/run/asb-files/<n>`, then
-  `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; the staging dir is cleared before each start. The source is
+  `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; `/run/asb-files/<n>` is recorded in `RoRuntime` like every
+  other read-only directory bind target, so `_init` verifies it stays read-only; the staged file's basename is
+  validated for the same
+  `:`/`,`/`=` characters as other Apple mount paths before the bind is appended, so an unrepresentable basename is
+  refused during lowering rather than by `_init`; the staging dir is cleared before each start. The source is
   opened once, without following symlinks (`O_NOFOLLOW_ANY` on macOS, so no component may be one) and without
   blocking, and only that descriptor is checked and copied: the source's directory may be writable by another
   sandbox;
 - read-write files: the file's real parent directory is mounted read-write at `/run/asb-shares/<n>` (once per
   directory), then `_init --bind-from=/run/asb-shares/<n>/<file>:<dst> --detach=/run/asb-shares/<n>` binds the file and
   unmounts the share before the ready file, refusing to start if it is still mounted. Sessions see the file, not its
-  siblings; the VM keeps the share for the sandbox's lifetime, so config validation (`checkShare`) accepts the file
+  siblings; the VM keeps the share for the sandbox's lifetime, so config validation (`CheckShare`) accepts the file
   only if its folder passes as a read-write directory mount and contains neither `$HOME` nor any protected path
-  (`~/todo.txt` is refused). A hard-linked staging copy does not work: Apple finds
+  (`~/todo.txt` is refused); a dot-directory component below `$HOME` at any depth is refused too. The file's
+  basename and destination are validated for the same `:`/`,`/`=` characters as other Apple mount paths, and the
+  shared folder is recorded as a `Share` source check that `Stage` revalidates for resolution and directory type
+  and re-runs `CheckShare` on immediately before `container run`, so replacing the folder at the same path after
+  lowering is refused. A hard-linked staging copy does not work: Apple finds
   shared files by file ID, and macOS resolves a hard-linked file's ID to the name the host used last, so host access by
   the real path makes the guest's opens fail with `EACCES`;
 - the staged binary's directory at `/opt/agent-sandbox/bin`, run as `/opt/agent-sandbox/bin/agent-sandbox`.
@@ -991,7 +1201,7 @@ argv, binds and staged copies cannot describe different filesystems. It turns th
 Run flags: `run -d --name asb-<id>-<name> <labels> --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add
 SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit nproc=P --network asb-<id>-<name>
 <mounts> <image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet --hostname=asb-<dir>
---vmnet-gateway=<gw> … [--ro-bind…] [--bind-from… --detach…]`. No secrets are passed to `container run`. File
+--vmnet-gateway=<gw> … [--lock-ancestor…] [--ro-bind…] [--bind-from… --detach…] [--ro-runtime…]`. No secrets are passed to `container run`. File
 mounts are staged only when a container is about to start (`Sandbox.Stage`), after a previous one and its staged
 files are removed. A failed `container run`, ready check or stage removes the staged copies too, so a kubeconfig
 copy is not left on disk even when `container run` fails or a fresh start is cancelled; `stop` removes the staged
@@ -1003,13 +1213,30 @@ Apple's CLI differs from podman's in two verified ways (container 1.7.1) that th
 `container exec` on a stopped or missing container exits 1 (`Error: container X is not running`, `... not found`),
 never 125, and a command's own exit code passes through unchanged. The idle-race retry of section 2.4 therefore never
 fires: retrying on 1 could not be told from the command's own exit 1 and might run it twice, so a lost race is
-reported as the CLI's error and the user runs the command again. The ready probe (`test -s`) also exits 1 for a dead
+reported as the CLI's error and the user runs the command again; the engine capability `RetriesExecOn125` (true only
+for podman) controls this rather than comparing engine display names. The ready probe (`test -s`) also exits 1 for a dead
 container, so `ProbeReady` maps those diagnostics to 125, which makes the wait check the container at once and report
-an early `_init` failure with its logs instead of polling to the timeout. And `container image delete` removes an
+an early `_init` failure with its logs instead of polling to the timeout; it parses the structured
+`container <name> not found`/`container <name> is not running` diagnostics (via the shared not-found parser and an
+explicit not-running check) so sandbox names containing `helper` still map to 125 while config-file or unrelated
+helper diagnostics do not. And `container image delete` removes an
 image a container uses, so `ImageRemove` refuses any image a container in any state uses — including a foreign
 container using another tag of the same image ID — which keeps `prune` and the project-image cleanup from removing it.
-Missing-object detection requires exit code 1 and the CLI's `not found` diagnostic naming the object kind (image,
-volume, network, container); other failures, even with an unrelated `not found` message, are errors.
+Missing-object detection requires exit code 1 and the CLI's object-not-found diagnostic shape
+`Error: <kind> [name] not found[: name]` naming the object kind (image, volume, network, container); other
+failures, even with an unrelated `not found` message such as `image config file not found` or
+`container config file not found`, are errors. `ListImages` counts containers by the parsed
+`configuration.image.descriptor.digest` matched to image list IDs (normalizing the `sha256:` prefix), falling back
+to the image ID label and reference/tag when no digest matches, so a moved tag does not undercount an old image and
+`ImageRemove` still refuses it. `ImageTags` and `ListImages` share one predicate skipping empty, `<none>` and
+`repo:<none>` names, so an untagged image has no tags and a sandbox running it is stale; `ListImages` also registers
+only valid tag names in its reference fallback map and skips placeholder/empty container references, so a container
+with a placeholder reference never increments unrelated placeholder-tagged images' container counts. `stop --all`
+continues past a per-sandbox cleanup error and returns the joined errors. Engines whose IDs are names (Apple) expose
+`ContainerIDsAreNames` so `status` prints full IDs instead of podman-style 12-character prefixes. On macOS the wrapper holds the exclusive data-dir
+`bin-stage.lock` from before computing live binary hashes/staging through `Sandbox.Ensure` (`container run`) and
+releases it before exec (and on every error path), so concurrent starts cannot prune a staged directory pending
+container creation; Linux needs no lock because a running bind mount keeps the old file inode.
 
 `DAC_OVERRIDE` is kept only until the drop: `_init` creates the missing components of a file mount's destination, and
 root without it is subject to the permissions of the directories above. It does not survive into sessions. The whole
@@ -1025,7 +1252,7 @@ the path changed. So `~/.kube` in the session-owned home volume belongs to the s
 `~/.kube/cache`, and the container still needs no `CAP_CHOWN`; below a root-owned directory the new components stay
 root's.
 
-Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <env> <c> /opt/agent-sandbox/bin/agent-sandbox _session --
+Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <env> <c> /opt/agent-sandbox/bin/agent-sandbox _session --uid U --gid G --
 CMD`. The secret values are in the exec CLI process environment only; the argv carries their names. A retry reuses
 the same in-memory values; no file is created. `HOME` is passed explicitly (Apple exec has no passwd entry for the host
 uid); `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
@@ -1039,14 +1266,16 @@ it. Old named volumes from earlier versions are migrated by a labelled one-shot 
 (including hidden names; not `/from/.`, whose root timestamps cannot be preserved on the virtiofs bind root) to a
 staging bind `/to/` preserving mode/timestamps, rewrites the marker last, and the host renames staging into place
 and removes the old volume only after the ready marker is written. An uninitialized old volume is not copied; a failed/interrupted
-copy leaves the old volume intact and the staging directory is discarded/cleaned and retried. Helper containers
+copy leaves the old volume intact and the staging directory is discarded/cleaned (repairing read-only modes
+without following symlinks) and retried. Helper containers
 carry the volume's project labels plus `agent-sandbox.volume=<old-volume>`, so leftovers are found by the next start
 and `prune containers` (section 3.5).
 
 The policy hash (`ConfigHash`) is the sha256 of the lowered argv without labels, image, the content-addressed path
-of the staged agent-sandbox binary and `--host-addr`, computed from the same single lowering that produced the
-returned argv, so it covers network, mounts, resources and the `_init` flags, while upgrading agent-sandbox changes
-only the binary label (stale), not the policy hash. Secrets are not part of
+of the staged agent-sandbox binary and `--host-addr`, plus the host `Src` of every staged read-only file in mount
+order, computed from the same single lowering that produced the returned argv, so it covers network, mounts,
+resources, staged file sources and the `_init` flags, while upgrading agent-sandbox changes only the binary label
+(stale), not the policy hash. Secrets are not part of
 the run argv or the hash, so editing them does not make a running sandbox stale. Labels are the same constants as
 podman.
 
@@ -1057,14 +1286,19 @@ without `CAP_SYS_ADMIN`), sets `no_new_privs` on every thread (it is per thread,
 them; podman sets it for the whole container) and installs podman's default seccomp profile, so the rest of setup, the
 allowlist proxy and every child run under both, as under podman. After starting the proxy, `_init` reads
 `/proc/<pid>/status` and requires uid 65533, empty inheritable/permitted/effective/ambient capability sets,
-`NoNewPrivs: 1` and `Seccomp: 2`, killing the proxy and failing the setup otherwise. It then applies `--bind-from`
-and `--detach` (verifying the shares are gone) and `--ro-bind`/`--ro-bind-from` after nftables and before the
-privilege drop, and verifies every read-only target has `ro` in `/proc/self/mountinfo`; any failure exits before
-`/run/asb/ready`. Its last log line is `agent-sandbox _init: exit status N`. `_session` is the no-new-privileges
+`NoNewPrivs: 1` and `Seccomp: 2`, killing the proxy and failing the setup otherwise. It creates missing file-bind
+targets fd-relative no-follow, ensures each `--lock-ancestor` directory exists and recursively self-binds it
+(verifying each is a mount point in `/proc/self/mountinfo`), then applies `--bind-from` and `--detach` (verifying the
+shares are gone) and `--ro-bind`/`--ro-bind-from` after nftables and before the privilege drop, and verifies every
+read-only target and every expected runtime read-only directory target from `--ro-runtime=PATH` is present and has
+`ro` in `/proc/self/mountinfo` (the flag validates clean absolute paths other than `/`); any failure exits before
+`/run/asb/ready`. For a staged file
+bind, missing parent directories (for example `~/.kube`) are created no-follow (refusing a symlink or
+non-directory parent) before the `--lock-ancestor` self-bind, which opens the directory no-follow. Its last log line is `agent-sandbox _init: exit status N`. `_session` is the no-new-privileges
 replacement (section 4.3): it sets `no_new_privs` on every thread (AllThreadsSyscall), installs the same filter with
 `SECCOMP_FILTER_FLAG_TSYNC`, and requires all four `Uid` fields to equal the requested non-root uid, all four `Gid`
-fields to equal the requested gid, no supplementary group other than that gid, and `NoNewPrivs: 1` and `Seccomp: 2`
-in `/proc/self/status`.
+fields to equal the requested non-zero gid, no supplementary group other than that gid, zero `CapInh`, `CapPrm`,
+`CapEff` and `CapAmb`, and `NoNewPrivs: 1` and `Seccomp: 2` in `/proc/self/status`.
 
 The container itself has no user namespace, but an unprivileged session can create one (for example `unshare -U`).
 A read-only guest bind inherited from the parent namespace stays read-only there and cannot be remounted writable
@@ -1088,11 +1322,43 @@ the private set, on-link prefixes and host addresses, then accept. Goldens: `res
 
 Each sandbox's network is named after its container and carries `labels.Network`. `run` ensures it before lowering
 (creating it if missing, tolerating a parallel create) and passes its gateway to `_init`; a replaced container reuses
-it, so the gateway and config hash stay the same. `stop` removes it after the container; `prune` removes it with its
-container, or when its container is gone (`prune.Network`, after containers). Networks without `--subnet` take /24s from
-vmnet's 192.168.64.0/18 pool (64, `default` included); creating one beyond that makes Apple's network helper hang, so
-`EnsureNetwork` refuses at 64 and every `container network` call has a 15 s timeout whose error names the `launchctl
-bootout` fix. `container network prune` (global) is never used.
+it, so the gateway and config hash stay the same. `run` holds the sandbox lock `$XDG_RUNTIME_DIR/agent-sandbox/
+<container>.lock` (the same lock `Sandbox.ensure` uses) from the network ensure through the container start, and
+`Sandbox.EnsureHeld` does not take it again: a concurrent start of the same sandbox either finishes entirely first
+(its container keeps the network) or waits and then ensures the network itself, so a failed start cannot remove a
+network another start adopted and is about to use. An existing same-named network must be an agent-sandbox network with
+this sandbox's labels (managed plus project root, project ID and sandbox name); an unlabelled or foreign/mismatched
+network is refused, never adopted or deleted. `EnsureNetwork` and `NetworkRemove` validate that expected
+`labels.Network` set is complete (managed value plus non-empty project root, project ID and sandbox name) before any
+inspect/create/delete call, so a partial expectation errors even for an absent network and never touches the CLI. A
+network created by `EnsureNetwork` is removed again with a non-cancelled short-timeout cleanup if a post-create
+inspect, label/gateway validation or cancellation step fails, and cleanup re-inspects and re-validates full
+ownership before deleting (a network swapped to foreign/unlabelled labels is refused untouched); `EnsureNetwork`
+reports whether this call created it. After a failed start (including a refused reuse with an old container still
+running, or a lowering error before any container exists), the wrapper removes the network only when this invocation
+created it, holding the sandbox lock `$XDG_RUNTIME_DIR/agent-sandbox/<container>.lock` (the same lock `Sandbox.ensure`
+uses), and only if `ListContainers(labels.Lookup(proj.ID, sandboxName))` finds no container for that project/sandbox;
+a lock or list error keeps and logs the network, a pre-existing network is never removed, and the listing and
+removal run on a non-cancelled context bounded by the 15 s network timeout so a wedged runtime cannot hang cleanup
+after a cancelled start. When network create
+returns an error that may have committed (cancellation, timeout or an ambiguous CLI failure, not a definitive
+parallel-create rejection such as already-exists or pending-operation), `EnsureNetwork` probes with a non-cancelled
+short context: if the network exists carrying this sandbox's complete expected labels it is returned as possibly
+created (`created=true`) with the original error and left in place, because labels do not prove this call created
+it; the caller's locked cleanup above then removes it only when no container remains. A missing network is not
+deleted and a foreign/unlabelled one is refused untouched; a definitive parallel-create error keeps the existing
+adopt-the-winner semantics after label validation. `NetworkRemove` takes the
+expected complete `labels.Network` set (managed plus project root, project ID and sandbox name), validates full
+ownership before `delete`, and refuses unlabelled networks, foreign/mismatched labels and incomplete expectations
+(for example an unknown project root); `stop` builds the expectation from the container's labels, `run`'s cleanup
+uses the project and sandbox name, and `prune.Network` carries `labels.Network` with the item's project/root/id/name
+while `prune.Make` validates that the network's own label map carries that complete set matching the project root
+(keeping networks with missing, corrupt or foreign own labels rather than planning/removing them). `stop` removes it after the
+container; `prune` removes it with its container, or when its container is gone (`prune.Network`, after containers). Networks without `--subnet` take /24s from vmnet's
+192.168.64.0/18 pool (64, `default` included); creating one beyond that makes Apple's network helper hang, so
+`EnsureNetwork` refuses at 64 and every `container network` call has a 15 s timeout whose error names the
+`launchctl bootout` fix (for `list`, generically, since it names no single network). `container network prune`
+(global) is never used.
 Measured: macOS vmnet accepts a TCP connection to the gateway's non-DNS ports and closes it before the host listener sees
 it, so that case does not distinguish `open` from `restricted`; LAN addresses and other containers do.
 
@@ -1101,34 +1367,72 @@ it, so that case does not distinguish `open` from `restricted`; LAN addresses an
 Default APFS is case-insensitive; the dentry of `.envrc` is the same for `.ENVRC`, so neither a host nor a guest
 read-only bind stops the write (also reproducible under podman machine). agent-sandbox refuses to start when the
 project, worktree, main `.git` or a read-write `mounts` source is on such a volume, unless the global-only
-`allow_case_insensitive_fs = true` is set. Directory deny-list entries are enforced at the dentry and remain
-read-only when written through a differently cased directory name; only file-level read-only binds have the case
-bypass. With the opt-in, the first run records a persisted baseline of sha256+mode for every existing regular file
-in the resolved deny-list plus every protected host file outside the tree exposed as a guest read-only file bind
-(worktree admin `commondir`, `gitdir`, `config.worktree`, and a read-only file inside an external read-write
-directory mount); `scan.Compare` reports changes/deletions against it, and `scan` matches deny-list components and
-nested `.GIT` entries with `EqualFold` so a planted `.ENVRC` or nested `.GIT` is reported. The scan also reports
-protected external files that are not overlaid. Each mounted tree has its own baseline keyed by its canonical
-absolute path: the project root keeps `state/<project>/case-baseline` (compatible with existing ro-mode baselines),
-and a worktree uses `state/<project>/case-baseline-<sha256(tree)[:16]>`, independent of the sandbox name, so
-worktrees never compare against or overwrite another tree's protected files. At startup, protected files that
-appeared since the baseline was recorded are merged into it without overwriting old entries, so deletions stay
-reportable and a file that was new at the start of a later session is compared. A clean session replaces the
-baseline. If a run reported any finding of that tree (a hash or mode change, a newly created deny-list path, or a
-nested `.git` found by the scan), the baseline records that; deleting the findings file after reviewing is the
-user's acceptance, and the next startup snapshots the current files as the new baseline. Findings and baseline
-updates are serialized by a per-project lock; a scan-load error never replaces or removes the findings file, so a
-concurrent clean scan cannot delete another session's finding and turn its absence into acceptance. A change made
-after a clean session (by a background process, another session or the host) is still reported.
-`fspath.CaseSensitive` uses `pathconf(_PC_CASE_SENSITIVE)` (no cgo; the constant is 11) and falls back to a read-only
-case-swapped name probe. `fspath.Canonical` resolves the on-disk case of existing components and rewrites the
+`allow_case_insensitive_fs = true` is set. The gate covers the project, the worktree, the main `.git` (in both `ro`
+and worktree modes, including the target of a `.git` gitdir file when it exists as a directory) and every
+read-write `mounts` source. With the
+opt-in, the first run records a persisted baseline of sha256+mode (permission bits including
+setuid/setgid/sticky) for every existing regular file in the resolved deny-list plus every protected host file
+outside the tree exposed as a guest read-only file bind (worktree admin `commondir`, `gitdir`, `config.worktree`,
+and a read-only file inside an external read-write directory mount); snapshots walk every path component
+fd-relative with no-follow, check the final entry kind before opening, open regular entries `O_NOFOLLOW`, stat and
+hash the same descriptor, and skip symlinks/non-regular files (including a symlink in any parent component and
+Unix-domain sockets, whose open otherwise returns ENXIO). `scan.Compare` reports changes/deletions against it, and
+`scan` matches deny-list components and nested `.GIT` entries with `EqualFold`, checking the exact configured
+spelling and every case-folded sibling path (a distinct `.ENVRC` beside `.envrc` on a case-sensitive volume is
+reported), reporting symlinked intermediate components as findings for the exact spelling and every discovered
+folded candidate rather than silence, and treating a top-level `.GIT` as expected only when it and `.git` are the
+same no-follow directory entry (a real case-insensitive alias; a sole `.GIT` on a case-sensitive volume is
+reported even with the opt-in). The ro/worktree case gate resolves `hostgit.GitDirs` once per run and reuses that
+result for the mounted/scan git dir; a `.git` file's gitdir target is included in the case gate only when it exists
+as a directory, so a dangling `.git` file target is skipped by the case check instead of failing the macOS
+case-sensitivity probe with ENOENT (git in the sandbox still reports the broken repository). `overlayCovers` requires the overlay key to exist with the same no-follow inode
+identity on case-insensitive aliases; a missing exact-spelling overlay key never covers a distinct existing folded
+sibling. The scan also reports protected external files that are not overlaid, including external protected files
+reached through a symlinked parent component (reported with a dedicated symlink-parent reason instead of being
+silently dropped); snapshots still skip their targets.
+Each mounted tree has its own baseline keyed by its canonical absolute path: the project root keeps
+`state/<project>/case-baseline` (compatible with existing ro-mode baselines), and a worktree uses
+`state/<project>/case-baseline-<sha256(tree)[:16]>`, independent of the sandbox name, so worktrees never compare
+against or overwrite another tree's protected files. At startup, protected files that appeared since the baseline
+was recorded are merged into it without overwriting old entries, so deletions stay reportable and a file that was new
+at the start of a later session is compared. A clean session of a tree replaces its baseline even when findings
+recorded for another tree remain in the shared findings file. If a run reported any finding of that tree (a hash or
+mode change, a newly created deny-list path, or a nested `.git` found by the scan), the baseline records that;
+deleting the findings file after reviewing is the user's acceptance, and the next startup snapshots the current files
+as the new baseline. Findings and baseline updates, including the post-session protected snapshot and comparison, are
+serialized by a per-project state lock; a clean session reloads the baseline under the lock and preserves a
+concurrent session's `Findings=true` marker rather than overwriting it. A scan-load error never replaces or removes
+the findings file, and a lock failure still prints the current findings warning, so a concurrent clean scan cannot
+delete another session's finding, hide it or reset its marker. Baseline loading rejects
+malformed object shapes (`{"files":null}`, unknown fields, non-object files) and legacy plain maps with non-absolute
+keys. A change made after a clean session (by a background process, another session or the host) is still reported.
+The macOS integration test exercises the opt-in on a case-sensitive APFS volume by creating distinct `.ENVRC`
+beside `.envrc` and `.GIT` beside `.git`, asserting both findings and clean-session baseline updates; the unit sibling
+tests skip when their temp filesystem is case-insensitive. `hostfs.CaseSensitive` uses `pathconf(_PC_CASE_SENSITIVE)` (no cgo; the constant is 11), accepts only 0/1 as
+definite answers (`-1` even with no errno, or other values, is indeterminate) and falls back to a read-only
+case-swapped name probe that never crosses a mount boundary/device change to probe another filesystem (fail closed
+if no component on the target volume has a letter). `fspath.Canonical` resolves the on-disk case of existing components and rewrites the
 `/System/Volumes/Data` firmlink spelling to `/` only when the original and rewritten paths resolve to the same file
 (`os.SameFile` on their deepest existing components); a non-firmlinked path is left unchanged, and if the firmlink
-root cannot be statted the prefix is treated as the alias (fail closed). Config mount validation,
-`$HOME`/config/data/runtime comparisons, project overlap checks and host git hooksPath/include checks compare
-canonical paths, including symlinked and firmlinked spellings, so protected paths cannot be mounted or shadowed under
-another spelling. `resolve()` canonicalizes the project root, home and data/config/runtime directories consistently,
-so one on-disk spelling has one project ID, trust record, baseline and volume store. The README documents `diskutil
+root cannot be statted the prefix is treated as the alias (fail closed). The bare `/System/Volumes/Data` root and
+its `/System`/`/System/Volumes` ancestors are always treated as `/` (fail closed) for validation, since they are
+distinct mounts from `/` but expose the whole Data volume including `$HOME` and other projects. Config mount
+validation, `$HOME`/config/data/runtime comparisons, project overlap checks and host git hooksPath/include checks
+compare canonical paths, including symlinked and firmlinked spellings and ancestors containing protected paths, so
+protected paths cannot be mounted or shadowed under another spelling; a guest destination is only canonicalized
+for validation and returned with its clean expanded spelling. `resolve()` canonicalizes the project root and the data/config/runtime directories consistently,
+so one on-disk spelling has one project ID, trust record, baseline and volume store; `prune` outside a project
+(`--all-projects`, `--orphaned`) uses the same canonicalized paths before listing or removing anything, so a
+symlinked `$HOME` or data dir cannot make the no-follow volume store walk refuse the path or look at another
+spelling; `$HOME` keeps its raw host
+spelling as the guest home mount destination and session HOME, and host-side protected-path/overlap comparisons
+canonicalize the resolved path. When `$HOME` is a symlink the project still mounts at its canonical real host path,
+so a project under the resolved real home is not lexically nested under the raw guest `$HOME` (section 2.2). The
+post-session scan reports deny-list paths reached through a symlinked
+intermediate component for the exact configured spelling and for case-folded candidates discovered through that
+symlink's name (without following the target), and protected external files reached through a symlinked parent too,
+while snapshots skip the target (and skip non-regular entries such as Unix sockets); an overlay key that does not
+exist does not cover a distinct folded sibling. The README documents `diskutil
 apfs addVolume … "Case-sensitive APFS" Code` and the residual risk. The data dir stays on the home volume, so
 worktrees of a project on a case-sensitive volume go to that volume instead (section 5.3); the mount point comes from
 `statfs`.
@@ -1158,19 +1462,94 @@ worktrees of a project on a case-sensitive volume go to that volume instead (sec
 
 ### 12.8 Testing
 
-Unit tests cover the lowering goldens (`run-ro`, `run-worktree`, `exec-tty`, the PID 1 bind argv), the vmnet rulesets, `_session` status
-checking, the seccomp filter's decisions (run in a small BPF interpreter), network create/remove/prune planning, the
-exit marker, `_sessions`, selfbin byte staging, staged copies (including removal on failed run), volume-init recovery
-with both fake engines, host-directory volume creation/seed-once/concurrent starts/migration success/failure/retry
-and label-collision refusals with fake engines, prune/status of host volume dirs, stale state and orphaned project
-metadata, ready checks when reusing a running sandbox, policy hashes and single-pass lowering, the case gate and path
-aliases, the per-tree persisted case baselines, CLI signal wiring, and the scan changes. The darwin integration suite
-is listed in section 9 and also exercises direct proxy-bypass attempts in allowlist mode, two worktree sandboxes
-with the case opt-in, directory- and file-alias case behavior, failed `_init` logs, and two concurrent named
-sandboxes of one project sharing home/cache state (section 3.5). The Linux goldens are frozen by default; new
-behaviour gets new goldens. The only Linux golden change is the `agent-sandbox.config` label in the run goldens,
-because the policy hash intentionally no longer includes the staged binary path.
+Unit tests cover the lowering goldens (`run-ro` and `run-worktree` both built with production
+`CommandWithBinds` PID 1 binds, `--ro-runtime` flags and policy hash, including the staged binary directory target
+`/opt/agent-sandbox/bin`; `exec-tty`/`exec-env` with `_session --uid --gid`, the PID 1 bind argv), source
+symlink-swap refusal, staged-source
+policy hashing, `CheckShare` revalidation, staged read-only file basename validation, host-volume source lexical
+validation and Stage symlink/non-directory revalidation, the vmnet rulesets, shared `/proc/status` parser table tests
+covering both `_session` and unprivileged verifiers (including requested uid/gid and gid 0 refusal), shared
+mountinfo parsing/escaping tests for all three predicates, the seccomp filter's decisions (run in a small BPF
+interpreter), network create/remove/prune
+planning, the exit marker, `_sessions`, selfbin byte staging and live-hash pruning, staged copies (including removal
+on failed run and fresh ready-check errors), volume-init recovery with both fake engines including non-empty read-only
+(`0555`/`0000`, nested) marker directories and a real owner-user shell execution, host-directory volume
+creation/seed-once/concurrent starts/migration success/failure/retry and label-collision refusals with fake engines,
+unmarked project-dir refusal,
+unknown-suffix filtering, read-only directory cleanup and no-follow removal, prune/status of host volume dirs, stale
+state and orphaned project metadata, ready checks when reusing a running sandbox (including unreadable session
+counts), policy hashes and single-pass lowering, the case gate and path aliases, `projectCaseDirs` including the
+main git dir only when an existing directory and a single `GitDirs` lookup per run, case-folded scan
+sibling/overlay comparison (including distinct `.ENVRC` siblings and a top-level `.GIT` beside `.git`), malformed
+baselines,
+per-tree persisted case baselines, concurrent baseline marker preservation, lock-failure warnings, CLI signal
+wiring and prompt cancellation, mount ancestor/Data-root refusals, network label ownership and post-create cleanup,
+host-volume unreadable-directory repair, image digest/tag handling, and the scan changes. The darwin integration
+suite is listed in section 9 and also exercises direct proxy-bypass attempts
+in allowlist mode with a literal-IP `--resolve` probe, session uid/gid/groups, non-vacuous privilege/nftables/read-only
+refusal checks, two worktree sandboxes with the case opt-in and the old-worktree refusal with and without it,
+directory- and file-alias case behavior, failed `_init` logs, and two concurrent named sandboxes of one project
+sharing home/cache state (section 3.5). The Linux goldens are frozen by default; new behaviour gets new goldens.
+The Linux golden changes are only the `agent-sandbox.config` labels in the run goldens because the policy hash
+intentionally no longer includes the staged binary path; the podman mount plan itself is unchanged, and Linux has
+no `--lock-ancestor` or `--ro-runtime` flags. The Apple `run-ro.golden` now uses production `CommandWithBinds` PID 1
+flags/hash and includes `--ro-runtime` for `.git`, `.agent-sandbox` and `/opt/agent-sandbox/bin`; the
+`run-worktree.golden` gained guest lock flags, `--ro-runtime`
+flags for runtime read-only directory mount targets including the staged binary directory, and a hash change for
+host-volume-covered overlays, and the
+Apple init-binds golden includes `--lock-ancestor` and `--ro-runtime` flags, now also for the staged
+`/run/asb-files/<n>` directory. New unit tests cover runtime
+read-only directory mountinfo validation (present `ro` passes; missing/writable fail), shared mountinfo/status
+parsing, podman marker replacement for
+symlink/directory markers including non-empty read-only (`0555`/`0000`, nested) marker trees and no-seed/no-chown
+repair of existing volumes, global-only `allow_case_insensitive_fs` validation in the validate layer, symlinked
+`$HOME` preserving the raw guest destination with the documented project-at-real-path geometry under the resolved
+real home, scan findings for symlinked deny-list parents in exact and folded modes (both spellings), external
+protected files through symlinked parents and Unix-socket snapshots, missing-overlay-key
+semantics, prune skipping unreadable/non-directory mount-derived worktree roots, `RemoveStale` idempotence after the
+project directory is removed, Apple placeholder image references, `stop --all` error collection, full Apple status
+IDs, and locked failed-start network cleanup. New unit tests cover
+overlay ancestor lock generation for host-bind and host-backed-volume providers (and that runtime named-volume
+providers get no guest locks, because Linux containers drop CAP_SYS_ADMIN), mount-namespace `EBUSY` rename refusal,
+portable `internal/hostfs` descriptor-based snapshots/scans including symlinked-parent discovery/overlay/top-`.GIT`
+refusals and non-regular/Unix-socket skipping, the generalized Apple nested mount-target validation with recorded
+source-type revalidation (directory/file swaps and special/symlink refusal), scale-equivalent `<none>` image tag
+filtering, source-reuse
+`CheckSourceResolved`, `ProbeReady` helper-name containment and symlink cleanup and
+`RemoveTree`/RemoveTreeAt/chmod repair in `volstore` sharing `internal/hostfs` descriptor primitives (including pinned
+project-directory, symlinked-parent and symlinked-grandparent refusals), network full-label ownership in
+EnsureNetwork/cleanup/NetworkRemove (including partial expectations and
+ambiguous create errors), `prune` keeping incomplete-own-label networks and keeping volumes/networks after a failed
+container removal that is no longer listed, `set -e` volume-init failure, helper-container exclusion, the
+staged-binary bin-stage lock serialization, bounded log-tail reading for stopped exit codes (a multi-megabyte
+flood still yields the last `_init` marker within a fixed buffer), shared-parent `Share` source revalidation and
+`CheckShare` refusal at Stage, nested dot-directory mount refusals, orphaned staged-copy planning/removal (keeping a
+live container's copies and unlinking a planted symlink), non-project prune with symlinked `$HOME`/data dir, sole
+top-level `.GIT` reporting on case-sensitive filesystems, sandbox-lock serialization of network ensure/cleanup with a
+bounded cleanup context, and migration refusal while a stopped old sandbox exists, plus the session hook parsing
+test. The darwin integration suite adds
+case-sensitive APFS opt-in folded-sibling `.ENVRC`/`.GIT` findings and baseline behavior (the unit sibling tests
+skip on case-insensitive hosts), production data-dir/home geometry with two projects sharing a `$HOME`-based data
+dir and isolated home state, non-vacuous restricted-network LAN IPv4/ULA probes with explicit environment-precondition
+skips, home-volume `~/.kube` overlay rename refusal, nested config mount symlink-target
+refusal, public-CLI host-volume cleanup/recovery (`prune volumes` and next-start recovery of unreadable, symlinked
+and staging state), and a session-planted symlinked file-mount destination (`~/.kube/config`) refused on the next
+start with its host target untouched. Exhaustive per-mode chmod repair and symlinked-parent swap cases that cannot
+be exercised through the public CLI remain covered by `internal/volstore` unit tests (`chmodNoFollow`/`RemoveTreeAt`).
 
 The Linux integration suite has been run in a rootless podman VM. Linux behaviour is also covered by the goldens
 (apart from that policy-hash label), the Linux unit tests, and `GOOS=linux` vet; the suite is to be re-run on the
 final code with `make integration` on a Linux host.
+
+### 12.9 Release artifacts
+
+`.goreleaser.yaml` builds Linux amd64/arm64 binaries and a darwin/arm64 binary with `-tags asb_embed`. Its `before`
+hook cross-builds the static linux/arm64 guest binary (`CGO_ENABLED=0`) into `internal/selfbin/embedded/` so the
+darwin binary embeds it and remains the single file a macOS user installs (the same artifact `make build` produces).
+Release archives are named `agent-sandbox_<version>_<os>_<arch>.tar.gz` and include `LICENSE`, `NOTICE` and
+`README.md`; `checksums.txt` covers every archive, and a keyless Sigstore (cosign v3 bundle) signature
+`checksums.txt.sigstore.json` is published alongside it by the release workflow. An SBOM per archive is generated
+with syft. The README documents verifying the checksum file with `cosign verify-blob` and checking the archive's
+sha256 line before extracting the single `agent-sandbox` binary. The darwin binary is not notarized; archives
+downloaded with a browser carry the quarantine attribute, so the README documents removing it with `xattr -d
+com.apple.quarantine` (curl downloads do not quarantine).

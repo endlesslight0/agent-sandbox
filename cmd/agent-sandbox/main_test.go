@@ -10,6 +10,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -19,6 +21,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/app"
 	"k8c.io/agent-sandbox/internal/image"
+	"k8c.io/agent-sandbox/internal/trust"
 )
 
 type recorder struct {
@@ -218,6 +221,40 @@ func TestPruneWithoutKindShowsHelp(t *testing.T) {
 	}
 }
 
+func TestSessionFlagsParse(t *testing.T) {
+	r := &recorder{}
+	root := newRootCmd(new(int), r.cmds())
+	root.SetArgs([]string{"_session", "--uid", "502", "--gid", "20", "--", "true"})
+	cmd, _, err := root.Find([]string{"_session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Flags().Lookup("uid") == nil || cmd.Flags().Lookup("gid") == nil {
+		t.Errorf("_session lacks --uid/--gid flags: %v", cmd.Flags())
+	}
+
+	// Execute the command through the root and assert the parsed values,
+	// command arguments and stderr are passed to the session hook.
+	var gotUID, gotGID int
+	var gotCmd []string
+	cmds := r.cmds()
+	cmds.session = func(uid, gid int, args []string, log io.Writer) int {
+		gotUID, gotGID, gotCmd = uid, gid, append([]string{}, args...)
+		_, _ = io.WriteString(log, "session stderr")
+		return 7
+	}
+	var stderr bytes.Buffer
+	if code := run([]string{"_session", "--uid", "502", "--gid", "20", "--", "true", "arg"}, &stderr, cmds); code != 7 {
+		t.Errorf("session exit code = %d, want 7", code)
+	}
+	if gotUID != 502 || gotGID != 20 || !slices.Equal(gotCmd, []string{"true", "arg"}) {
+		t.Errorf("session hook args: uid=%d gid=%d cmd=%q", gotUID, gotGID, gotCmd)
+	}
+	if !strings.Contains(stderr.String(), "session stderr") {
+		t.Errorf("session stderr = %q", stderr.String())
+	}
+}
+
 func TestSessionRequiresDash(t *testing.T) {
 	var stderr bytes.Buffer
 	code := run([]string{"_session", "echo"}, &stderr, (&recorder{}).cmds())
@@ -275,33 +312,38 @@ func TestSignalWiring(t *testing.T) {
 }
 
 func TestSignalContextRouting(t *testing.T) {
-	internal := [][]string{
+	// Only the main run command translates SIGINT/SIGTERM into context
+	// cancellation; subcommands and hidden internal commands keep the default
+	// disposition so prompts and commands ignoring ctx still terminate.
+	defaultSignals := [][]string{
 		{"_init"},
 		{"_init", "--network=open"},
 		{"_proxy", "--listen=127.0.0.1:0"},
 		{"_session", "--", "true"},
 		{"_sessions"},
-	}
-	for _, args := range internal {
-		if usesSignalContext(args) {
-			t.Errorf("internal command %q would get signal.NotifyContext", args)
-		}
-	}
-	normal := [][]string{
-		nil,
-		{"--", "true"},
-		{"-n", "dev", "--", "claude"},
 		{"build"},
 		{"trust"},
 		{"status"},
 		{"stop"},
 		{"worktree", "list"},
 		{"prune", "all"},
-		{"--", "_proxy"},
+		{"-n", "dev", "trust"},
 	}
-	for _, args := range normal {
+	for _, args := range defaultSignals {
+		if usesSignalContext(args) {
+			t.Errorf("command %q would get signal.NotifyContext", args)
+		}
+	}
+	mainRun := [][]string{
+		nil,
+		{"--", "true"},
+		{"-n", "dev", "--", "claude"},
+		{"--", "_proxy"},
+		{"--strict", "-n", "x"},
+	}
+	for _, args := range mainRun {
 		if !usesSignalContext(args) {
-			t.Errorf("normal command %q would keep default signal handling", args)
+			t.Errorf("main run command %q would keep default signal handling", args)
 		}
 	}
 }
@@ -366,6 +408,206 @@ func TestProxySIGTERMHelperProcess(t *testing.T) {
 	}
 	addr := os.Getenv("ASB_PROXY_ADDR")
 	os.Exit(runWithSignals([]string{"_proxy", "--listen=" + addr}, os.Stderr, commands{}))
+}
+
+// A blocking prompt in a subcommand (trust/prune) keeps the default signal
+// disposition, so SIGINT/SIGTERM still terminates it instead of hanging.
+func TestSignalTerminatesBlockingPromptSubcommand(t *testing.T) {
+	for name, sig := range map[string]os.Signal{"SIGINT": os.Interrupt, "SIGTERM": syscall.SIGTERM} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestPromptSubcommandHelper")
+			cmd.Env = append(os.Environ(), "ASB_PROMPT_SUB_HELPER=1")
+			stdinR, stdinW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stdinR.Close(); _ = stdinW.Close() }()
+			cmd.Stdin = stdinR
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(stdout).ReadString('\n')
+			if err != nil || line != "ready\n" {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("helper did not become ready: %q, %v, stderr %q", line, err, stderr.String())
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("blocking prompt command exited 0 after signal")
+				}
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatalf("prompt command ignored %v; stderr %q", sig, stderr.String())
+			}
+		})
+	}
+}
+
+// The main run command's signal context cancels a blocking trust prompt.
+func TestSignalCancelsMainRunPrompt(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=TestPromptMainRunHelper")
+	cmd.Env = append(os.Environ(), "ASB_PROMPT_RUN_HELPER=1")
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stdinR.Close(); _ = stdinW.Close() }()
+	cmd.Stdin = stdinR
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("helper did not become ready: %q, %v, stderr %q", line, err, stderr.String())
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+			t.Fatalf("exit = %v, want exit 1; stderr %q", err, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "context canceled") {
+			t.Errorf("stderr = %q, want context canceled", stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("main run prompt blocked after SIGTERM; stderr %q", stderr.String())
+	}
+}
+
+// A second signal restores default handling and kills a command that ignores
+// the cancelled context.
+func TestSecondSignalTerminatesCommandIgnoringContext(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=TestIgnoreContextHelper")
+	cmd.Env = append(os.Environ(), "ASB_IGNORE_HELPER=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("helper did not become ready: %q, %v", line, err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		_ = cmd.Process.Kill()
+		t.Fatalf("helper exited after only one signal: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("second signal exit = %v, want signal termination", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("second signal did not terminate a command ignoring ctx")
+	}
+}
+
+func helperPromptCheck(t *testing.T) (*trust.Check, string) {
+	t.Helper()
+	root, err := os.MkdirTemp("", "asb-prompt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, trust.DirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("network = \"open\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := trust.Evaluate(root, trust.NewStore(t.TempDir(), "p-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, root
+}
+
+func TestPromptSubcommandHelper(t *testing.T) {
+	if os.Getenv("ASB_PROMPT_SUB_HELPER") != "1" {
+		return
+	}
+	c, root := helperPromptCheck(t)
+	cmds := commands{trust: func(ctx context.Context) error {
+		fmt.Fprintln(os.Stdout, "ready")
+		_, err := trust.PromptContext(ctx, c, root, "", os.Stdin, os.Stderr)
+		return err
+	}}
+	os.Exit(runWithSignals([]string{"trust"}, os.Stderr, cmds))
+}
+
+func TestPromptMainRunHelper(t *testing.T) {
+	if os.Getenv("ASB_PROMPT_RUN_HELPER") != "1" {
+		return
+	}
+	c, root := helperPromptCheck(t)
+	cmds := commands{run: func(ctx context.Context, _ app.RunOptions) (int, error) {
+		fmt.Fprintln(os.Stdout, "ready")
+		_, err := trust.PromptContext(ctx, c, root, "", os.Stdin, os.Stderr)
+		return 1, err
+	}}
+	os.Exit(runWithSignals(nil, os.Stderr, cmds))
+}
+
+func TestIgnoreContextHelper(t *testing.T) {
+	if os.Getenv("ASB_IGNORE_HELPER") != "1" {
+		return
+	}
+	cmds := commands{run: func(context.Context, app.RunOptions) (int, error) {
+		fmt.Fprintln(os.Stdout, "ready")
+		select {}
+	}}
+	os.Exit(runWithSignals(nil, os.Stderr, cmds))
 }
 
 // TestSignalHelperProcess is the subprocess of TestSignalWiring; it calls the

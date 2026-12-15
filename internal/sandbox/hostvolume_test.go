@@ -31,6 +31,7 @@ type hostEngine struct {
 	copyFails         bool
 	copyCalls         int
 	removedOld        []string
+	removeCalls       int
 	removeOldFail     bool
 	leftovers         []engine.Container
 	projectContainers []engine.Container
@@ -105,8 +106,13 @@ func (h *hostEngine) CopyVolumeToDir(_ context.Context, volume, dir, _ string, _
 	defer h.mu.Unlock()
 	h.copyCalls++
 	if h.copyFails {
-		// Simulate a partial copy left in staging; the caller must discard it.
+		// Simulate a partial copy left in staging, including a read-only
+		// directory; the caller must discard all of it.
 		_ = os.WriteFile(filepath.Join(dir, "partial"), []byte("partial"), 0o600)
+		ro := filepath.Join(dir, "ro")
+		_ = os.MkdirAll(ro, 0o700)
+		_ = os.WriteFile(filepath.Join(ro, "file"), []byte("x"), 0o600)
+		_ = os.Chmod(ro, 0o555)
 		return errors.New("copy interrupted")
 	}
 	if !h.initialized[volume] {
@@ -126,6 +132,7 @@ func (h *hostEngine) CopyVolumeToDir(_ context.Context, volume, dir, _ string, _
 func (h *hostEngine) VolumeRemoveUnused(_ context.Context, name string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.removeCalls++
 	if h.removeOldFail {
 		return fmt.Errorf("volume %s is in use", name)
 	}
@@ -134,10 +141,6 @@ func (h *hostEngine) VolumeRemoveUnused(_ context.Context, name string) error {
 		h.removedOld = append(h.removedOld, name)
 	}
 	return nil
-}
-
-func (h *hostEngine) VolumeRemove(ctx context.Context, name string) error {
-	return h.VolumeRemoveUnused(ctx, name)
 }
 
 func newHostSandbox(t *testing.T, e engine.Engine, dataDir, lockDir string, p project.Project, vols ...mounts.Volume) *Sandbox {
@@ -180,6 +183,15 @@ func hostVolumes(t *testing.T, dataDir string, p project.Project, home, goMod bo
 		mounts.Volume{Name: mounts.VolumeName(p.ID, "go-mod"), Dir: modDir}
 }
 
+func hostTempDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func hostProject(t *testing.T) project.Project {
 	t.Helper()
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -195,7 +207,7 @@ func hostProject(t *testing.T) project.Project {
 
 func TestHostVolumeFreshSeedAndStateKept(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	seed := t.TempDir()
 	old := time.Unix(1700000000, 0)
 	if err := os.WriteFile(filepath.Join(seed, "seed.txt"), []byte("seeded\n"), 0o640); err != nil {
@@ -256,7 +268,7 @@ func TestHostVolumeFreshSeedAndStateKept(t *testing.T) {
 
 func TestHostVolumeConcurrentStarts(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	lockDir := t.TempDir()
 	seed := t.TempDir()
 	if err := os.WriteFile(filepath.Join(seed, "seed.txt"), []byte("once\n"), 0o600); err != nil {
@@ -298,7 +310,7 @@ func TestHostVolumeConcurrentStarts(t *testing.T) {
 
 func TestHostVolumeMigratesOldNamedVolume(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
@@ -340,7 +352,7 @@ func TestHostVolumeMigratesOldNamedVolume(t *testing.T) {
 
 func TestHostVolumeMigrationFailureRetries(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
@@ -370,9 +382,18 @@ func TestHostVolumeMigrationFailureRetries(t *testing.T) {
 	if len(e.leftovers) != 0 {
 		t.Error("leftover migration helper not removed")
 	}
+	projectDir := filepath.Dir(home.Dir)
+	ents, err := os.ReadDir(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), ".home.tmp-") {
+			t.Errorf("failed migration left staging entry %s", ent.Name())
+		}
+	}
 
 	// Simulate an interrupted run's stale staging directory; retry cleans it.
-	projectDir := filepath.Dir(home.Dir)
 	stale := filepath.Join(projectDir, ".home.tmp-stale")
 	if err := os.MkdirAll(stale, 0o700); err != nil {
 		t.Fatal(err)
@@ -403,7 +424,7 @@ func TestHostVolumeMigrationFailureRetries(t *testing.T) {
 // stopped, with the old volume untouched.
 func TestHostVolumeMigrationRefusesWhileOldSandboxRuns(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
@@ -432,9 +453,92 @@ func TestHostVolumeMigrationRefusesWhileOldSandboxRuns(t *testing.T) {
 	}
 }
 
+// A stopped old sandbox may still reference the old named volume, and Apple
+// refuses to delete a volume a container (in any state) uses. Migration must
+// not publish the host directory and then fail removing the old volume on
+// every start: it refuses up front, naming the sandbox, until it is removed.
+func TestHostVolumeMigrationRefusesWhileOldSandboxExists(t *testing.T) {
+	p := hostProject(t)
+	dataDir := hostTempDir(t)
+	home, mod := hostVolumes(t, dataDir, p, true, true)
+	e := newHostEngine()
+	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
+	e.initialized[home.Name] = true
+	e.oldData[home.Name] = "kept"
+	e.projectContainers = []engine.Container{
+		{ID: "helper", State: "stopped", Labels: labels.VolumeInit(home.Name, labels.Volume(p))},
+		{ID: "asb-old-a", State: "stopped", Labels: labels.Container(p, "a", "ro", "img", "")},
+	}
+	s := newHostSandbox(t, e, dataDir, t.TempDir(), p, home, mod)
+	err := s.ensureVolumes(context.Background())
+	if err == nil {
+		t.Fatal("migration started while a stopped old sandbox exists")
+	}
+	for _, want := range []string{"asb-old-a", "stop -n a", "prune containers"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if !e.oldVolumes[home.Name] || e.copyCalls != 0 || e.removeCalls != 0 {
+		t.Errorf("old volume touched: exists=%v copies=%d removals=%d", e.oldVolumes[home.Name], e.copyCalls, e.removeCalls)
+	}
+	if ok, err := volstore.Complete(filepath.Dir(home.Dir), "home"); err != nil || ok {
+		t.Errorf("refused migration published home: %v, %v", ok, err)
+	}
+	e.projectContainers = nil
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatalf("migration after the old sandbox was removed: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(home.Dir, "old-state")); err != nil || string(b) != "kept" {
+		t.Errorf("migrated data = %q, %v", b, err)
+	}
+	if e.oldVolumes[home.Name] {
+		t.Error("old volume not removed after migration")
+	}
+}
+
+// A host volume completed by an earlier migration whose old-volume removal
+// failed keeps retrying the removal; when it fails again, the error names the
+// sandboxes of the project that may still use the old volume.
+func TestHostVolumeCompleteRemovalFailureNamesRemainingSandboxes(t *testing.T) {
+	p := hostProject(t)
+	dataDir := hostTempDir(t)
+	home, mod := hostVolumes(t, dataDir, p, true, true)
+	e := newHostEngine()
+	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
+	e.initialized[home.Name] = true
+	s := newHostSandbox(t, e, dataDir, t.TempDir(), p, home, mod)
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an old volume that survived the migration (removal failed).
+	e.oldVolumes[home.Name] = true
+	e.removeOldFail = true
+	e.projectContainers = []engine.Container{{ID: "asb-old-b", State: "stopped", Labels: labels.Container(p, "b", "ro", "img", "")}}
+	err := s.ensureVolumes(context.Background())
+	if err == nil {
+		t.Fatal("old-volume removal failure ignored")
+	}
+	for _, want := range []string{"asb-old-b", "stop -n b"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	e.removeOldFail = false
+	e.projectContainers = nil
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if e.oldVolumes[home.Name] {
+		t.Error("old volume not removed on retry")
+	}
+}
+
 func TestHostVolumeConcurrentMigration(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	lockDir := t.TempDir()
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
@@ -471,7 +575,7 @@ func TestHostVolumeConcurrentMigration(t *testing.T) {
 
 func TestHostVolumeSkipsUninitializedOldVolume(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
@@ -499,7 +603,7 @@ func TestHostVolumeSkipsUninitializedOldVolume(t *testing.T) {
 
 func TestHostVolumeMigrationRemovalFailureIsRetried(t *testing.T) {
 	p := hostProject(t)
-	dataDir := t.TempDir()
+	dataDir := hostTempDir(t)
 	home, mod := hostVolumes(t, dataDir, p, true, true)
 	e := newHostEngine()
 	e.oldVolumes[home.Name] = true
@@ -531,7 +635,7 @@ func TestHostVolumeMigrationRemovalFailureIsRetried(t *testing.T) {
 func TestHostVolumeRefusesUnlabelledOldVolume(t *testing.T) {
 	for _, withComplete := range []bool{false, true} {
 		p := hostProject(t)
-		dataDir := t.TempDir()
+		dataDir := hostTempDir(t)
 		home, mod := hostVolumes(t, dataDir, p, true, true)
 		if withComplete {
 			projectDir, err := volstore.EnsureProject(volstore.Root(dataDir), p.ID, p.Root)
@@ -573,5 +677,42 @@ func TestHostVolumeRefusesUnlabelledOldVolume(t *testing.T) {
 		} else if _, err := os.Stat(home.Dir); !os.IsNotExist(err) {
 			t.Errorf("collision published a host volume dir: %v", err)
 		}
+	}
+}
+
+// A symlink at an expected host-volume path or ready marker is an incomplete
+// state: the next start unlinks the symlink itself (never its target) and
+// reinitializes the volume instead of failing forever.
+func TestHostVolumeRecoversSymlinkVolumeAndMarker(t *testing.T) {
+	p := hostProject(t)
+	dataDir := hostTempDir(t)
+	home, mod := hostVolumes(t, dataDir, p, true, true)
+	projectDir, err := volstore.EnsureProject(volstore.Root(dataDir), p.ID, p.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "keep"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, home.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "keep"), volstore.ReadyPath(projectDir, "home")); err != nil {
+		t.Fatal(err)
+	}
+	s := newHostSandbox(t, newHostEngine(), dataDir, t.TempDir(), p, home, mod)
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatalf("ensureVolumes with symlinks: %v", err)
+	}
+	fi, err := os.Lstat(home.Dir)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("home dir after recovery = %v, %v; want real directory", fi, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(outside, "keep")); err != nil || string(b) != "keep\n" {
+		t.Errorf("symlink target changed or removed: %q, %v", b, err)
+	}
+	if ok, err := volstore.Complete(projectDir, "home"); err != nil || !ok {
+		t.Errorf("home not complete after recovery: %v, %v", ok, err)
 	}
 }

@@ -1,6 +1,7 @@
 package mounts
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -188,5 +189,72 @@ func TestBuildRefusesDenyOutsideRoot(t *testing.T) {
 		if _, err := Build(Input{Root: "/p", Deny: []string{bad}, ID: "p-1", Home: "/home/u", Binary: "/b", Config: config.Defaults()}); err == nil {
 			t.Errorf("deny entry %q accepted", bad)
 		}
+	}
+}
+
+// A read-only overlay under a writable host bind gets every missing ancestor
+// directory between the provider and the overlay as a guest lock; direct
+// children need none and read-only providers are already protected.
+func TestOverlayAncestors(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mounts = []config.Mount{
+		{Src: "/host/data", Dst: "/mnt/data"},
+		{Src: "/host/data/sub/config", Dst: "/mnt/data/sub/config", RO: true},
+	}
+	p, err := Build(Input{
+		Root: "/p", Deny: []string{".git", ".claude/settings.json", ".claude/hooks"},
+		ID: "p-1", Home: "/home/u", Binary: "/b", Config: cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/mnt/data/sub", "/p/.claude"}
+	if diff := cmp.Diff(want, OverlayAncestors(p.Mounts)); diff != "" {
+		t.Errorf("OverlayAncestors (-want +got):\n%s", diff)
+	}
+	direct, err := Build(Input{
+		Root: "/p", Deny: []string{".git"}, ID: "p-1", Home: "/home/u", Binary: "/b", Config: config.Defaults(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if anc := OverlayAncestors(direct.Mounts); len(anc) != 0 {
+		t.Errorf("direct child overlay got locks %q", anc)
+	}
+}
+
+// A read-only overlay under a host-backed volume (for example ~/.kube/config
+// under the home volume) gets its missing ancestor locked inside the guest.
+func TestOverlayAncestorsHostVolume(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mounts = []config.Mount{
+		{Src: "/host/kind.yaml", Dst: "/home/u/.kube/config", RO: true},
+	}
+	p, err := Build(Input{
+		Root: "/p", ID: "p-1", Home: "/home/u", Binary: "/b",
+		Config: cfg, VolumesDir: "/vols",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := OverlayAncestors(p.Mounts); !slices.Equal(got, []string{"/home/u/.kube"}) {
+		t.Errorf("OverlayAncestors = %q, want [/home/u/.kube]", got)
+	}
+}
+
+// A runtime named home volume (Linux) is not guest-locked.
+func TestOverlayAncestorsSkipsNamedVolume(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mounts = []config.Mount{
+		{Src: "/host/kind.yaml", Dst: "/home/u/.kube/config", RO: true},
+	}
+	p, err := Build(Input{
+		Root: "/p", ID: "p-1", Home: "/home/u", Binary: "/b", Config: cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := OverlayAncestors(p.Mounts); len(got) != 0 {
+		t.Errorf("OverlayAncestors = %q, want none for runtime named-volume provider", got)
 	}
 }

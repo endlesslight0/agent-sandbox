@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"k8c.io/agent-sandbox/internal/hostfs"
 )
 
 // FileState is one protected file as it was before a session.
@@ -28,7 +29,8 @@ type FileState struct {
 func Snapshot(root string, deny []string, extra ...string) (map[string]FileState, error) {
 	out := map[string]FileState{}
 	for _, rel := range deny {
-		if err := snapshotFile(filepath.Join(root, rel), out); err != nil {
+		display := filepath.Join(root, rel)
+		if err := snapshotAt(root, rel, display, out); err != nil {
 			return nil, err
 		}
 	}
@@ -36,29 +38,53 @@ func Snapshot(root string, deny []string, extra ...string) (map[string]FileState
 		if !filepath.IsAbs(p) {
 			return nil, fmt.Errorf("protected file %q is not absolute", p)
 		}
-		if err := snapshotFile(filepath.Clean(p), out); err != nil {
+		clean := filepath.Clean(p)
+		if clean == "/" {
+			continue
+		}
+		if err := snapshotAt("/", strings.TrimPrefix(clean, "/"), clean, out); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-func snapshotFile(p string, out map[string]FileState) error {
-	fi, err := os.Lstat(p)
-	if errors.Is(err, fs.ErrNotExist) {
+func snapshotAt(root, rel, display string, out map[string]FileState) error {
+	// Walk every component without following symlinks and open the final
+	// entry O_NOFOLLOW, then stat and hash that same descriptor: a symlink in
+	// any parent component is skipped, and a path swapped between calls cannot
+	// make the recorded mode describe one file and the hash another. A tree
+	// root is pinned by its final component only (ancestors such as /var on
+	// macOS are the host's trusted canonical path), and absolute extras walk
+	// from / no-follow.
+	var rootDir *hostfs.Dir
+	var err error
+	if root == "/" {
+		rootDir, err = hostfs.OpenDirNoFollow("/")
+	} else {
+		rootDir, err = hostfs.OpenDirTrusted(root)
+	}
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, hostfs.ErrSymlink) || errors.Is(err, hostfs.ErrNotDir) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = rootDir.Close() }()
+	f, fi, err := rootDir.OpenRegular(rel)
+	if err != nil {
+		return err
+	}
+	if f == nil {
 		return nil
 	}
-	if err != nil {
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
 		return err
 	}
-	if !fi.Mode().IsRegular() {
-		return nil // a directory overlay is enforced at the dentry
-	}
-	h, err := hashFile(p)
-	if err != nil {
-		return err
-	}
-	out[p] = FileState{Hash: h, Mode: fi.Mode().Perm()}
+	mode := fi.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	out[display] = FileState{Hash: hex.EncodeToString(h.Sum(nil)), Mode: mode}
 	return nil
 }
 
@@ -83,17 +109,4 @@ func Compare(before, after map[string]FileState) []Finding {
 	}
 	slices.SortFunc(out, func(a, b Finding) int { return strings.Compare(a.Path, b.Path) })
 	return out
-}
-
-func hashFile(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }

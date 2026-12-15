@@ -69,6 +69,9 @@ func ReservedEnv(key string) bool {
 	if strings.HasPrefix(key, "GIT_CONFIG") {
 		return true
 	}
+	if SessionDefaultKey(key) {
+		return true
+	}
 	switch key {
 	case "HOME", "PATH", "USER", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy":
 		return true
@@ -111,11 +114,18 @@ func checkRelPath(p string) error {
 	return nil
 }
 
-// validate checks one file and resolves its mounts in place.
-func (f *file) validate(path string, env Env) error {
+// validate checks one file and resolves its mounts in place. project reports
+// whether path is the project config file, so global-only rules stay in the
+// validation layer with the file path in their error.
+func (f *file) validate(path string, env Env, project ...bool) error {
+	isProject := len(project) > 0 && project[0]
 	var errs []error
 	bad := func(key, format string, a ...any) {
 		errs = append(errs, fmt.Errorf("%s: %s: %s", path, key, fmt.Sprintf(format, a...)))
+	}
+
+	if isProject && f.AllowCaseInsensitiveFS != nil {
+		bad("allow_case_insensitive_fs", "is global only; a project cannot relax host protection")
 	}
 
 	for key, v := range map[string]*string{"git_user_name": f.GitUserName, "git_user_email": f.GitUserEmail} {

@@ -59,6 +59,14 @@ type Options struct {
 	// sessions see the files and not their siblings.
 	BindFrom []string // "SRC:DST"
 	Detach   []string
+	// LockAncestors are guest directories that must be mountpoints so a
+	// read-only overlay's parent directory cannot be renamed to move the
+	// overlay away and expose a writable path (spec 12.3, 12.4).
+	LockAncestors []string
+	// RoRuntime are expected runtime read-only directory mount targets
+	// (Apple container applies them before _init runs). _init verifies each
+	// is present and read-only in /proc/self/mountinfo before writing ready.
+	RoRuntime []string
 	// Hostname is set by _init before the privilege drop. Apple container
 	// has no --hostname, so this gives the guest the name podman's
 	// --hostname gives a Linux sandbox. Empty leaves the hostname alone.
@@ -120,6 +128,16 @@ func (o Options) Validate() error {
 	for _, d := range o.Detach {
 		if filepath.Clean(d) != d || filepath.Dir(d) != SharesDir {
 			return fmt.Errorf("--detach %q: want a directory directly under %s", d, SharesDir)
+		}
+	}
+	for _, p := range o.LockAncestors {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return fmt.Errorf("--lock-ancestor %q: want a clean absolute directory path other than /", p)
+		}
+	}
+	for _, p := range o.RoRuntime {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return fmt.Errorf("--ro-runtime %q: want a clean absolute directory path other than /", p)
 		}
 	}
 	switch {

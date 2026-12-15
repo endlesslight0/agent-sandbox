@@ -78,6 +78,32 @@ func TestExecArgsGolden(t *testing.T) {
 	}))
 }
 
+// SessionEnvArgs drops caller env entries for the wrapper's own default keys,
+// so config env or secrets cannot shadow the pass-through or anti-telemetry
+// values.
+func TestSessionEnvArgsCannotOverrideDefaults(t *testing.T) {
+	args := SessionEnvArgs([]string{
+		"TERM=caller", "DISABLE_TELEMETRY=0",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0", "A=b",
+	})
+	var envs []string
+	for i := 0; i+1 < len(args); i += 2 {
+		if args[i] == "--env" {
+			envs = append(envs, args[i+1])
+		}
+	}
+	for _, bad := range []string{"TERM=caller", "DISABLE_TELEMETRY=0", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=0"} {
+		if slices.Contains(envs, bad) {
+			t.Errorf("caller override %q emitted: %q", bad, envs)
+		}
+	}
+	for _, want := range []string{"TERM", "DISABLE_TELEMETRY=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "A=b"} {
+		if !slices.Contains(envs, want) {
+			t.Errorf("env %q missing: %q", want, envs)
+		}
+	}
+}
+
 func TestExecArgsNoTTY(t *testing.T) {
 	args := ExecArgs(ExecInput{Container: "c", UID: 1, GID: 2, Workdir: "/w", Cmd: []string{"cat"}})
 	if slices.Contains(args, "-t") || !slices.Contains(args, "-i") {

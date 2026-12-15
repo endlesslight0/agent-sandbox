@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -68,9 +69,11 @@ func LockState(statePath string) (func(), error) {
 	return flock.Lock(statePath + ".lock")
 }
 
-// LoadBaseline reads a persisted baseline; a missing file has none. A plain
-// map (the format before the findings marker) is accepted as a clean
-// baseline.
+// LoadBaseline reads a persisted baseline; a missing file has none. The
+// current object form must have an object-valued files map; malformed object
+// shapes are rejected rather than misread as a legacy map. A plain map (the
+// format before the findings marker) is accepted only when every key is an
+// absolute path.
 func LoadBaseline(path string) (*Baseline, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -79,15 +82,68 @@ func LoadBaseline(path string) (*Baseline, error) {
 	if err != nil {
 		return nil, err
 	}
-	var env Baseline
-	if err := json.Unmarshal(b, &env); err == nil && env.Files != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, errors.New("malformed baseline: not an object")
+	}
+	_, hasFiles := raw["files"]
+	_, hasFindings := raw["findings"]
+	if hasFiles || hasFindings {
+		if !hasFiles {
+			return nil, errors.New("malformed baseline: object form is missing files")
+		}
+		for k := range raw {
+			if k != "files" && k != "findings" {
+				return nil, fmt.Errorf("malformed baseline: unknown field %q", k)
+			}
+		}
+		if string(raw["files"]) == "null" {
+			return nil, errors.New("malformed baseline: files is null")
+		}
+		var files map[string]FileState
+		if err := json.Unmarshal(raw["files"], &files); err != nil || files == nil {
+			if err == nil {
+				err = errors.New("not an object")
+			}
+			return nil, fmt.Errorf("malformed baseline files: %w", err)
+		}
+		if err := validateFileStates(files); err != nil {
+			return nil, err
+		}
+		env := Baseline{Files: files}
+		if rawFindings, ok := raw["findings"]; ok {
+			if string(rawFindings) == "null" {
+				return nil, errors.New("malformed baseline: findings is null")
+			}
+			if err := json.Unmarshal(rawFindings, &env.Findings); err != nil {
+				return nil, fmt.Errorf("malformed baseline findings: %w", err)
+			}
+		}
 		return &env, nil
 	}
 	var files map[string]FileState
 	if err := json.Unmarshal(b, &files); err != nil {
 		return nil, err
 	}
+	if err := validateFileStates(files); err != nil {
+		return nil, err
+	}
 	return &Baseline{Files: files}, nil
+}
+
+func validateFileStates(files map[string]FileState) error {
+	for p, st := range files {
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("malformed baseline: key %q is not absolute", p)
+		}
+		if st.Hash == "" {
+			return fmt.Errorf("malformed baseline: file %q has no hash", p)
+		}
+	}
+	return nil
 }
 
 // AcceptAfterReview reports whether the user deleted the findings file after

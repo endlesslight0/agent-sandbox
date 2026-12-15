@@ -34,11 +34,6 @@ type RunInput struct {
 // Wi-Fi), and a running sandbox cannot learn new ones anyway (spec 4.4).
 const hostAddrFlag = "--host-addr="
 
-// hashBinarySrc replaces the content-addressed staged binary path in
-// ConfigHash: a new binary is stale (the binary label), not a configuration
-// change (spec 2.4).
-const hashBinarySrc = "/agent-sandbox-binary/agent-sandbox"
-
 // ConfigHash identifies everything a running sandbox enforces: the podman
 // run argv without the labels, the image, the staged binary's path and the
 // host addresses (network mode, allowed CIDRs and domains, idle timeout,
@@ -48,12 +43,7 @@ const hashBinarySrc = "/agent-sandbox-binary/agent-sandbox"
 // labels.
 func ConfigHash(in RunInput) string {
 	in.Image = ""
-	in.Mounts = slices.Clone(in.Mounts)
-	for i := range in.Mounts {
-		if !in.Mounts[i].Volume && in.Mounts[i].Dst == mounts.BinaryPath {
-			in.Mounts[i].Src = hashBinarySrc
-		}
-	}
+	in.Mounts = mounts.NormalizeForHash(in.Mounts)
 	h := sha256.New()
 	for _, a := range runArgs(in, nil) {
 		if strings.HasPrefix(a, hostAddrFlag) {
@@ -156,15 +146,6 @@ type ExecInput struct {
 	Cmd         []string
 }
 
-// passEnv are taken from the host environment when set there. ZELLIJ is a
-// bare marker (the zellij socket is not mounted): agents need it to know they
-// run inside zellij, e.g. Claude Code must not use DECSTBM scroll regions
-// there, or scrolling leaves stale lines on screen.
-var passEnv = []string{"TERM", "COLORTERM", "LANG", "ZELLIJ"}
-
-// sessionEnv keeps agents from waiting on blocked telemetry (spec 3.1).
-var sessionEnv = []string{"DISABLE_TELEMETRY=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"}
-
 // SessionEnv orders session env: config env sorted by key, then the
 // wrapper's own entries, which therefore win.
 func SessionEnv(cfgEnv map[string]string, wrapperEnv []string) []string {
@@ -228,15 +209,21 @@ func ExecArgs(in ExecInput) []string {
 // SessionEnvArgs returns the --env flags every engine's session argv shares:
 // the host's terminal variables, the wrapper's anti-telemetry defaults, then
 // the caller's env (config env first, wrapper env last, see SessionEnv).
+// Caller entries for the wrapper's own default keys are dropped, so config
+// env or a secret can never override them.
 func SessionEnvArgs(env []string) []string {
 	var args []string
-	for _, k := range passEnv {
+	for _, k := range config.PassEnvKeys() {
 		args = append(args, "--env", k)
 	}
-	for _, kv := range sessionEnv {
+	for _, kv := range config.SessionEnvDefaults() {
 		args = append(args, "--env", kv)
 	}
 	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		if config.SessionDefaultKey(key) {
+			continue
+		}
 		args = append(args, "--env", kv)
 	}
 	return args

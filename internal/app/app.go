@@ -7,19 +7,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 
 	"golang.org/x/term"
 
-	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/trust"
 	"k8c.io/agent-sandbox/internal/worktree"
@@ -33,14 +31,8 @@ type env struct {
 	pm    engine.Engine
 }
 
-// newEngine picks the container runtime: Apple container on macOS, podman
-// everywhere else (spec 3.1). There is no podman path on macOS.
-func newEngine() engine.Engine {
-	if runtime.GOOS == "darwin" {
-		return applecontainer.Client{R: engine.CLI{Bin: "container"}}
-	}
-	return podman.Client{R: podman.CLI{}}
-}
+// hostVolumes asks the host about project volumes (spec 5.3).
+var hostVolumes = worktree.Volumes{CaseSensitive: hostfs.CaseSensitive, MountPoint: hostfs.MountPoint}
 
 // canonicalHostPath resolves symlinks and the on-disk case/firmlink spelling
 // of p, keeping missing trailing components.
@@ -48,10 +40,12 @@ func canonicalHostPath(p string) string {
 	return fspath.Canonical(fspath.Real(p))
 }
 
-// canonicalPaths canonicalizes every host directory in p so one on-disk
-// spelling is used for project IDs, trust, baselines, volumes and mounts.
+// canonicalPaths canonicalizes the host config, data and runtime directories
+// so one on-disk spelling is used for project IDs, trust, baselines, volumes
+// and mounts. Home is kept as the raw $HOME spelling because it is the guest
+// home path (the home-volume mount destination and session HOME); host-side
+// comparisons and protected-path checks canonicalize it where needed.
 func canonicalPaths(p paths.Paths) paths.Paths {
-	p.Home = canonicalHostPath(p.Home)
 	p.ConfigHome = canonicalHostPath(p.ConfigHome)
 	p.DataHome = canonicalHostPath(p.DataHome)
 	p.XDGRuntime = canonicalHostPath(p.XDGRuntime)
@@ -61,13 +55,23 @@ func canonicalPaths(p paths.Paths) paths.Paths {
 	return p
 }
 
+// hostPaths is paths.FromEnv canonicalized (canonicalPaths): every command,
+// in a project or not, uses the one on-disk spelling of the config, data and
+// runtime directories, which the no-follow volume store walks require.
+func hostPaths(getenv func(string) string) (paths.Paths, error) {
+	p, err := paths.FromEnv(getenv)
+	if err != nil {
+		return paths.Paths{}, err
+	}
+	return canonicalPaths(p), nil
+}
+
 // resolve finds the paths and the project for the current directory.
 func resolve() (*env, error) {
-	p, err := paths.FromEnv(os.Getenv)
+	p, err := hostPaths(os.Getenv)
 	if err != nil {
 		return nil, err
 	}
-	p = canonicalPaths(p)
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, err
@@ -80,20 +84,18 @@ func resolve() (*env, error) {
 	proj := project.Resolve(cwd)
 	proj.Root = canonicalHostPath(proj.Root)
 	proj.ID = project.ComputeID(proj.Root)
-	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(p.Home, ".ssh"), filepath.Join(p.Home, ".gnupg")}
-	if runtime.GOOS == "darwin" {
-		// $TMPDIR is protected even when XDG_RUNTIME_DIR points elsewhere.
-		protected = append(protected, os.TempDir())
-	}
+	resolvedHome := canonicalHostPath(p.Home)
+	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(resolvedHome, ".ssh"), filepath.Join(resolvedHome, ".gnupg")}
+	protected = append(protected, hostProtectedPaths()...)
 	// Worktrees on the project's volume (spec 5.3).
-	vb, err := worktree.VolumeBase(p.DataDir, proj.Root, worktree.HostVolumes)
+	vb, err := worktree.VolumeBase(p.DataDir, proj.Root, hostVolumes)
 	if err != nil {
 		return nil, err
 	}
 	if vb != "" {
 		protected = append(protected, vb)
 	}
-	if err := project.CheckRoot(proj.Root, p.Home, protected); err != nil {
+	if err := project.CheckRoot(proj.Root, resolvedHome, protected); err != nil {
 		return nil, err
 	}
 	return &env{paths: p, cwd: cwd, proj: proj, pm: newEngine()}, nil
@@ -127,7 +129,7 @@ var errUntrusted = errors.New("untrusted sandbox config; run 'agent-sandbox trus
 
 // checkTrust gates .agent-sandbox/ (spec 3.4): trusted or absent passes; an
 // untrusted one is shown and prompted for on a terminal, refused otherwise.
-func (e *env) checkTrust() (trust.State, error) {
+func (e *env) checkTrust(ctx context.Context) (trust.State, error) {
 	c, err := trust.Evaluate(e.proj.Root, e.trustStore())
 	if err != nil {
 		return 0, err
@@ -139,11 +141,7 @@ func (e *env) checkTrust() (trust.State, error) {
 	if !interactive() {
 		return 0, errUntrusted
 	}
-	context := ""
-	if g, err := e.loadConfig(trust.Implicit); err == nil && g.AllowCaseInsensitiveFS {
-		context = "  allow_case_insensitive_fs = true (global): protected files on a case-insensitive volume are hashed before the session and changes are reported afterwards, not prevented.\n"
-	}
-	ok, err := trust.PromptContext(c, e.proj.Root, context, os.Stdin, os.Stderr)
+	ok, err := trust.PromptContext(ctx, c, e.proj.Root, e.trustPromptContext(), os.Stdin, os.Stderr)
 	if err != nil {
 		return 0, err
 	}
@@ -154,6 +152,16 @@ func (e *env) checkTrust() (trust.State, error) {
 		return 0, fmt.Errorf("recording approval: %w", err)
 	}
 	return trust.Trusted, nil
+}
+
+// trustPromptContext returns the global-only settings shown alongside the
+// project config diff in both the implicit run prompt and `agent-sandbox
+// trust` (spec 3.4).
+func (e *env) trustPromptContext() string {
+	if g, err := e.loadConfig(trust.Implicit); err == nil && g.AllowCaseInsensitiveFS {
+		return "  allow_case_insensitive_fs = true (global): protected files on a case-insensitive volume are hashed before the session and changes are reported afterwards, not prevented.\n"
+	}
+	return ""
 }
 
 // projectConfig is the project config file to load for a checkTrust state:
@@ -167,11 +175,10 @@ func (e *env) projectConfig(state trust.State) string {
 	return filepath.Join(e.trustStore().SnapshotDir(), "config.toml")
 }
 
-// loadConfig loads the global config and, if the project is trusted, the
-// approved project config.
-func (e *env) loadConfig(state trust.State) (config.Config, error) {
+// configEnv is the host context used to validate config mounts.
+func (e *env) configEnv() config.Env {
 	p := e.paths
-	return config.Load(p.GlobalConfig(), e.projectConfig(state), config.Env{
+	return config.Env{
 		Home:        p.Home,
 		ConfigHome:  p.ConfigHome,
 		DataHome:    p.DataHome,
@@ -179,8 +186,15 @@ func (e *env) loadConfig(state trust.State) (config.Config, error) {
 		DataDir:     p.DataDir,
 		ProjectRoot: e.proj.Root,
 		PathDirs:    filepath.SplitList(os.Getenv("PATH")),
-		MountPoint:  fspath.MountPoint,
-	})
+		MountPoint:  hostfs.MountPoint,
+	}
+}
+
+// loadConfig loads the global config and, if the project is trusted, the
+// approved project config.
+func (e *env) loadConfig(state trust.State) (config.Config, error) {
+	p := e.paths
+	return config.Load(p.GlobalConfig(), e.projectConfig(state), e.configEnv())
 }
 
 // interactive reports whether a person can answer a prompt.

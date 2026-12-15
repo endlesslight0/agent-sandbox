@@ -3,6 +3,7 @@ package trust
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -61,14 +62,14 @@ func (c *Check) Summary() string {
 }
 
 // Prompt shows the diff and summary on out and asks for approval on in.
-func Prompt(c *Check, root string, in io.Reader, out io.Writer) (bool, error) {
-	return PromptContext(c, root, "", in, out)
+func Prompt(ctx context.Context, c *Check, root string, in io.Reader, out io.Writer) (bool, error) {
+	return PromptContext(ctx, c, root, "", in, out)
 }
 
 // PromptContext is Prompt with extra context appended to the security
 // summary: global settings that cannot appear in the project config, such as
-// allow_case_insensitive_fs (spec 3.4).
-func PromptContext(c *Check, root, context string, in io.Reader, out io.Writer) (bool, error) {
+// allow_case_insensitive_fs (spec 3.4). Reading the answer stops with ctx.
+func PromptContext(ctx context.Context, c *Check, root, context string, in io.Reader, out io.Writer) (bool, error) {
 	diff, err := c.Diff()
 	if err != nil {
 		return false, err
@@ -80,7 +81,7 @@ func PromptContext(c *Check, root, context string, in io.Reader, out io.Writer) 
 	fmt.Fprintf(out, "agent-sandbox: %s %s:\n\n%s\nSecurity-relevant settings:\n%s%s\n",
 		filepath.Join(root, DirName), what, diff, c.Summary(), context)
 	fmt.Fprint(out, "Trust this sandbox config? [y/N] ")
-	line, err := bufio.NewReader(in).ReadString('\n')
+	line, err := readLine(ctx, in)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
@@ -89,4 +90,28 @@ func PromptContext(c *Check, root, context string, in io.Reader, out io.Writer) 
 		return true, nil
 	}
 	return false, nil
+}
+
+// readLine reads one line from in, returning ctx.Err if the context ends
+// first. A blocked ReadString cannot be interrupted portably; the goroutine
+// is left to finish with the stream, while the caller returns promptly.
+func readLine(ctx context.Context, in io.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(in).ReadString('\n')
+		ch <- result{line, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-ch:
+		return r.line, r.err
+	}
 }

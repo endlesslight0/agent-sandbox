@@ -43,6 +43,11 @@ func (e *ExitError) Error() string {
 type Runner interface {
 	// Output runs the command and returns its stdout. A non-zero exit is an *ExitError.
 	Output(ctx context.Context, args ...string) ([]byte, error)
+	// OutputTail is Output keeping only the last max bytes of stdout (and of
+	// stderr for an *ExitError), starting at a line boundary when anything
+	// was dropped (TailBuffer), so an unbounded output such as a sandbox's
+	// logs costs O(max) host memory.
+	OutputTail(ctx context.Context, max int, args ...string) ([]byte, error)
 	// Stream runs the command attached to stdio and returns its exit code. The
 	// error is non-nil only if the command could not be run at all.
 	Stream(ctx context.Context, stdio Stdio, args ...string) (int, error)
@@ -116,6 +121,17 @@ type ExecSpec struct {
 // Engine is the container runtime agent-sandbox drives (spec 3.1).
 type Engine interface {
 	Name() string
+	// RetriesExecOn125 reports whether container exec exit code 125 means the
+	// engine itself failed (the container vanished) and the wrapper may retry
+	// once. Podman reserves 125 for its own failures; Apple container passes a
+	// command's own exit code through unchanged and reports a missing/stopped
+	// container as exit 1, so retrying exit 125 there could run a command
+	// twice (spec 2.4, 12.3).
+	RetriesExecOn125() bool
+	// ContainerIDsAreNames reports whether Container.ID is a name rather than
+	// a hash, so status must show it in full instead of abbreviating it.
+	// Podman IDs are hashes; Apple container IDs are names (spec 12.3).
+	ContainerIDsAreNames() bool
 	// Check verifies that the runtime is installed, new enough, and (for
 	// Apple container) that its service is running.
 	Check(ctx context.Context) error
@@ -133,10 +149,16 @@ type Engine interface {
 	// copied and ownership fixed. An already-initialized volume (marker
 	// present) is left untouched: podman checks the marker on the host
 	// mountpoint and starts no container; Apple container's one-shot script
-	// starts, checks the marker first and exits 0. Any one-shot init
-	// container gets labels, so leftovers from an interrupted init can be
-	// found and removed (spec 2.1, 3.5, 12.3).
-	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string) error
+	// starts, checks the marker first and exits 0. existing reports that the
+	// volume already existed before this start, so its seed is not copied and
+	// the initializer only restores the marker without recursively changing
+	// ownership of existing files; any non-regular marker entry (including
+	// non-empty read-only marker directories) is removed/replaced without
+	// following symlinks before the regular marker is written last. Any
+	// one-shot init container gets labels,
+	// so leftovers from an interrupted init can be found and removed (spec
+	// 2.1, 3.5, 12.3).
+	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string, existing bool) error
 	// CopyVolumeToDir copies an initialized named volume's contents into the
 	// host directory dir (bind-mounted read-write by the one-shot helper) so
 	// an old named volume can be migrated to host-directory-backed state
@@ -149,12 +171,19 @@ type Engine interface {
 	ListVolumes(ctx context.Context, labels map[string]string) ([]Volume, error)
 
 	// EnsureNetwork creates the sandbox's own network if it is missing and
-	// returns its IPv4 gateway. Apple container needs one network per
-	// sandbox for the isolation pasta gives each Linux sandbox; podman
-	// returns "" and creates nothing.
-	EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, error)
-	// NetworkRemove removes a sandbox network; a missing one is not an error.
-	NetworkRemove(ctx context.Context, name string) error
+	// returns its IPv4 gateway and whether this call created it. Apple
+	// container needs one network per sandbox for the isolation pasta gives
+	// each Linux sandbox; podman returns "" and false and creates nothing.
+	// With an error, created reports a network this call may have created
+	// and did not remove (an ambiguous create error with the labelled
+	// network present); the caller removes it under the sandbox lock only
+	// when no container of the sandbox remains. Callers hold the sandbox
+	// lock through the container start.
+	EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, bool, error)
+	// NetworkRemove removes a sandbox network carrying every expected label.
+	// A same-named network with missing or foreign labels is refused; a
+	// missing network is not an error.
+	NetworkRemove(ctx context.Context, name string, labels map[string]string) error
 	ListNetworks(ctx context.Context, labels map[string]string) ([]Network, error)
 
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)

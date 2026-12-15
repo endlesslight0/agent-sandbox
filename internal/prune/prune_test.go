@@ -356,6 +356,87 @@ func TestMakeNetworks(t *testing.T) {
 	}
 }
 
+// Every Network removal item carries the complete expected labels.Network set
+// for its project root and sandbox name; a network with incomplete ownership
+// metadata is kept rather than deleted.
+func TestMakeNetworkLabelsAndUnknownRoot(t *testing.T) {
+	inv := inventory()
+	inv.Networks = []engine.Network{net(liveRoot, "default")}
+	p := Make(inv, Options{Kinds: Kinds{Containers: true}, ProjectID: live, Force: true})
+	found := false
+	for _, it := range p.Remove {
+		if it.Kind != Network {
+			continue
+		}
+		found = true
+		want := labels.Network(project.Project{Root: liveRoot, ID: live}, "default")
+		if diff := cmp.Diff(want, it.NetworkLabels); diff != "" {
+			t.Errorf("network NetworkLabels (-want +got):\n%s", diff)
+		}
+	}
+	if !found {
+		t.Fatal("owned network not selected for removal")
+	}
+
+	// A network whose project root is unknown (only managed + ID + name) is
+	// kept conservatively under --all-projects: NetworkRemove could not prove
+	// ownership without the root label.
+	bad := engine.Network{Name: "asb-" + live + "-default", Labels: map[string]string{
+		labels.Managed: labels.ManagedValue, labels.ProjectID: live, labels.Name: "default",
+	}}
+	plan := Make(Inventory{Networks: []engine.Network{bad}}, Options{
+		Kinds: Kinds{Containers: true}, Scope: ScopeAll,
+	})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 1 || !strings.Contains(plan.Keep[0].Reason, "incomplete") {
+		t.Errorf("unknown-root network plan = remove %+v keep %+v", plan.Remove, plan.Keep)
+	}
+
+	// A name/label mismatch is kept too.
+	wrongName := net(liveRoot, "other")
+	wrongName.Name = "asb-" + live + "-default"
+	plan = Make(Inventory{Networks: []engine.Network{wrongName}}, Options{
+		Kinds: Kinds{Containers: true}, Scope: ScopeAll,
+	})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 1 || !strings.Contains(plan.Keep[0].Reason, "incomplete") {
+		t.Errorf("mismatched network name plan = remove %+v keep %+v", plan.Remove, plan.Keep)
+	}
+
+	// The network's own labels must carry the complete labels.Network set
+	// matching the root supplied by another object (here a container): a
+	// missing managed label, missing project root or foreign root is kept.
+	for name, netLabels := range map[string]map[string]string{
+		"missing managed": {labels.Project: liveRoot, labels.ProjectID: live, labels.Name: "default"},
+		"missing project": {labels.Managed: labels.ManagedValue, labels.ProjectID: live, labels.Name: "default"},
+		"foreign project": {
+			labels.Managed: labels.ManagedValue, labels.Project: "/src/other",
+			labels.ProjectID: live, labels.Name: "default",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv := inventory()
+			inv.Networks = []engine.Network{{
+				Name:   "asb-" + live + "-default",
+				Labels: netLabels,
+			}}
+			plan := Make(inv, Options{Kinds: Kinds{Containers: true}, ProjectID: live, Force: true})
+			for _, it := range plan.Remove {
+				if it.Kind == Network {
+					t.Errorf("planned network removal with incomplete own labels: %+v", it)
+				}
+			}
+			found := false
+			for _, it := range plan.Keep {
+				if it.Kind == Network && strings.Contains(it.Reason, "incomplete") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("network not kept with incomplete-label reason: keep %+v", plan.Keep)
+			}
+		})
+	}
+}
+
 // Incomplete/staging host-volume state follows the same keep/remove rules as
 // complete host volume dirs and carries its validated entry.
 func TestMakeStaleHostVolumeDirs(t *testing.T) {
@@ -387,5 +468,65 @@ func TestMakeStaleHostVolumeDirs(t *testing.T) {
 	})
 	if len(plan.Remove) != 1 || plan.Remove[0].Stale == nil {
 		t.Errorf("orphaned stale plan = %+v", plan)
+	}
+}
+
+// Staged file copies (Apple) whose container no longer exists are left by a
+// start killed between Stage and container run, or by a container removed
+// outside agent-sandbox. Prune containers removes them; copies of a container
+// that still exists stay (a listed container's copies go with it).
+func TestMakeOrphanedStagedCopies(t *testing.T) {
+	inv := inventory()
+	inv.Staged = []string{
+		"asb-" + live + "-default", // its container is running
+		"asb-" + live + "-dev",     // its container is listed
+		"asb-" + live + "-killed",  // no container: orphaned
+		"asb-" + gone + "-x",       // no container, deleted project
+		"asb-unknown-0badc0de-y",   // no container, unknown project
+	}
+	for _, tc := range []struct {
+		name   string
+		opts   Options
+		remove []string
+	}{
+		{
+			name:   "project",
+			opts:   Options{Kinds: Kinds{Containers: true}, ProjectID: live},
+			remove: []string{"container asb-" + live + "-dev", "staged asb-" + live + "-killed"},
+		},
+		{
+			name:   "orphaned",
+			opts:   Options{Kinds: Kinds{Containers: true}, Scope: ScopeOrphaned},
+			remove: []string{"container asb-" + gone + "-default", "staged asb-" + gone + "-x"},
+		},
+		{
+			name: "all projects",
+			opts: Options{Kinds: Kinds{Containers: true}, Scope: ScopeAll},
+			remove: []string{
+				"container asb-" + gone + "-default", "container asb-" + live + "-dev",
+				"staged asb-" + gone + "-x", "staged asb-" + live + "-killed", "staged asb-unknown-0badc0de-y",
+			},
+		},
+		{
+			name: "volumes only: staged copies untouched",
+			opts: Options{Kinds: Kinds{Volumes: true}, Scope: ScopeAll},
+		},
+	} {
+		tc.opts.Exists = exists
+		p := Make(inv, tc.opts)
+		var got []string
+		for _, s := range render(p.Remove) {
+			if strings.HasPrefix(s, "container ") || strings.HasPrefix(s, "staged ") {
+				got = append(got, s)
+			}
+		}
+		if diff := cmp.Diff(tc.remove, got); diff != "" {
+			t.Errorf("%s: remove (-want +got):\n%s", tc.name, diff)
+		}
+		for _, it := range p.Remove {
+			if it.Kind == Staged && it.Ref != it.Name {
+				t.Errorf("%s: staged item ref %q != name %q", tc.name, it.Ref, it.Name)
+			}
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
@@ -66,7 +67,13 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 			return err
 		}
 		if err := s.Engine.VolumeRemoveUnused(ctx, v.Name); err != nil {
-			return fmt.Errorf("removing old named volume %s after migration: %w", v.Name, err)
+			err = fmt.Errorf("removing old named volume %s after migration: %w", v.Name, err)
+			// Apple refuses to delete a volume any container uses, a stopped
+			// one too: name the sandboxes that may still hold it.
+			if cs, lerr := s.projectSandboxes(ctx, projectID); lerr == nil && len(cs) > 0 {
+				return fmt.Errorf("%w; %s", err, sandboxesInTheWay(cs))
+			}
+			return err
 		}
 		return nil
 	}
@@ -86,7 +93,7 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 	cleanupStaging := true
 	defer func() {
 		if cleanupStaging {
-			_ = os.RemoveAll(staging)
+			_ = volstore.RemoveTreeAt(projectDir, filepath.Base(staging))
 		}
 	}()
 
@@ -101,17 +108,20 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 	}
 	migrated := false
 	if oldExists {
-		// Do not copy a volume out from under a running old sandbox: it
-		// could keep writing to the old volume after the copy and the two
-		// copies would diverge.
-		cs, err := s.Engine.ListContainers(ctx, map[string]string{labels.ProjectID: projectID})
+		// No sandbox of this project may exist while its old volume is
+		// migrated. A running one could keep writing to the old volume after
+		// the copy, and the two copies would diverge. A stopped one may
+		// still reference the old volume, which Apple then refuses to
+		// delete: the host directory would be published and every later
+		// start would fail removing the old volume. Neither can be told
+		// apart from a sandbox that does not use it, so all are refused
+		// before anything is copied or published.
+		cs, err := s.projectSandboxes(ctx, projectID)
 		if err != nil {
 			return err
 		}
-		for _, c := range cs {
-			if c.State == "running" && c.Labels[labels.VolumeName] == "" {
-				return fmt.Errorf("migrating volume %s: sandbox %s of this project is still running; stop all sandboxes of this project first", v.Name, c.ID)
-			}
+		if len(cs) > 0 {
+			return fmt.Errorf("migrating volume %s to a host directory: %s", v.Name, sandboxesInTheWay(cs))
 		}
 		if err := s.Engine.CopyVolumeToDir(ctx, v.Name, staging, s.VolumeImage, labels.VolumeInit(v.Name, s.VolumeLabels)); err != nil {
 			return fmt.Errorf("migrating volume %s: %w", v.Name, err)
@@ -130,7 +140,7 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 			if err := s.Engine.VolumeRemoveUnused(ctx, v.Name); err != nil {
 				return fmt.Errorf("removing uninitialized volume %s: %w", v.Name, err)
 			}
-			if err := os.RemoveAll(staging); err != nil {
+			if err := volstore.RemoveTreeAt(projectDir, filepath.Base(staging)); err != nil {
 				return err
 			}
 			if staging, err = os.MkdirTemp(projectDir, "."+suffix+".tmp-"); err != nil {
@@ -163,6 +173,46 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 		}
 	}
 	return nil
+}
+
+// projectSandboxes lists the project's sandbox containers in any state,
+// without volume helpers (removeVolumeHelpers handles those).
+func (s *Sandbox) projectSandboxes(ctx context.Context, projectID string) ([]engine.Container, error) {
+	cs, err := s.Engine.ListContainers(ctx, map[string]string{labels.ProjectID: projectID})
+	if err != nil {
+		return nil, err
+	}
+	var out []engine.Container
+	for _, c := range cs {
+		if c.Labels[labels.VolumeName] == "" {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// sandboxesInTheWay tells the user which sandboxes of the project still exist
+// and how to remove them before the old named volume can be migrated or
+// removed.
+func sandboxesInTheWay(cs []engine.Container) string {
+	var names, cmds []string
+	for _, c := range cs {
+		id := c.ID
+		if len(c.Names) > 0 {
+			id = c.Names[0]
+		}
+		name := c.Labels[labels.Name]
+		names = append(names, fmt.Sprintf("%q (%s, container %s)", name, c.State, id))
+		if name != "" {
+			cmds = append(cmds, "'agent-sandbox stop -n "+name+"'")
+		}
+	}
+	how := "'agent-sandbox prune containers'"
+	if len(cmds) > 0 {
+		how = strings.Join(cmds, ", ") + " or " + how + " (--force for running ones)"
+	}
+	return fmt.Sprintf("sandbox(es) %s of this project still exist and may use the old named volume; remove them with %s first",
+		strings.Join(names, ", "), how)
 }
 
 // verifyOldVolume refuses a same-named volume that is not an agent-sandbox
@@ -214,9 +264,10 @@ func touchHostMarker(dir string) error {
 	if fi, err := os.Lstat(p); err == nil {
 		if !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
 			if fi.IsDir() {
-				return fmt.Errorf("volume marker %s is a directory", p)
-			}
-			if err := os.Remove(p); err != nil {
+				if err := volstore.RemoveTreeAt(dir, engine.VolumeMarker); err != nil {
+					return err
+				}
+			} else if err := os.Remove(p); err != nil {
 				return err
 			}
 		}

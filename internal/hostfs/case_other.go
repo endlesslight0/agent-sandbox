@@ -1,6 +1,6 @@
 //go:build !darwin
 
-package fspath
+package hostfs
 
 import "errors"
 

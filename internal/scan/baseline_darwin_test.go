@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 )
 
 // TreeBaselinePath must key a tree by its canonical path on macOS, so a
@@ -23,7 +23,7 @@ func TestTreeBaselinePathDarwinAlias(t *testing.T) {
 	if base, err = filepath.EvalSymlinks(base); err != nil {
 		t.Fatal(err)
 	}
-	if cs, err := fspath.CaseSensitive(base); err != nil {
+	if cs, err := hostfs.CaseSensitive(base); err != nil {
 		t.Fatal(err)
 	} else if cs {
 		t.Skip("home is on a case-sensitive volume")

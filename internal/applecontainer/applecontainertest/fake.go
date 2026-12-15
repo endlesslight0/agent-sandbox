@@ -22,8 +22,9 @@ type Result struct {
 type Fake struct {
 	Handler func(args []string) Result
 
-	mu    sync.Mutex
-	calls [][]string
+	mu         sync.Mutex
+	calls      [][]string
+	tailLimits []int
 }
 
 var _ engine.Runner = (*Fake)(nil)
@@ -49,6 +50,32 @@ func (f *Fake) Output(_ context.Context, args ...string) ([]byte, error) {
 		return []byte(r.Out), &engine.ExitError{Command: "container", Args: args, Code: r.Code, Stderr: r.Out}
 	}
 	return []byte(r.Out), nil
+}
+
+// OutputTail implements engine.Runner: Out is cut to its last max bytes, without
+// the leading partial line, as engine.TailBuffer does. The limits passed are
+// recorded (TailLimits).
+func (f *Fake) OutputTail(_ context.Context, max int, args ...string) ([]byte, error) {
+	r := f.handle(args)
+	f.mu.Lock()
+	f.tailLimits = append(f.tailLimits, max)
+	f.mu.Unlock()
+	if r.Err != nil {
+		return nil, r.Err
+	}
+	tb := &engine.TailBuffer{Max: max}
+	_, _ = tb.Write([]byte(r.Out))
+	if r.Code != 0 {
+		return tb.Bytes(), &engine.ExitError{Command: "container", Args: args, Code: r.Code, Stderr: r.Out}
+	}
+	return tb.Bytes(), nil
+}
+
+// TailLimits returns the max of every OutputTail call, in order.
+func (f *Fake) TailLimits() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.tailLimits)
 }
 
 // Stream implements engine.Runner; Out is written to stdio.Out.

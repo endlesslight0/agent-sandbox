@@ -39,6 +39,10 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   `internal/applecontainer/testdata/*.golden` or `restricted-vmnet.golden`). The one intentional change already made is
   the `agent-sandbox.config` policy-hash label in `internal/sandbox/testdata/run-{ro,worktree}.golden`, because the
   policy hash no longer includes the staged binary path (spec 12.8); the podman mount plan itself is unchanged.
+  The Apple `run-worktree.golden` intentionally gained guest `--lock-ancestor` flags, `--ro-runtime` flags for
+  runtime read-only directory mount targets, and a hash change for host-volume-covered overlays; Linux
+  `run-worktree.golden` remains unchanged from `62b99fa` (no Linux `--lock-ancestor`/`--ro-runtime` flags, because
+  Linux containers drop CAP_SYS_ADMIN and Linux lowers no Apple runtime directory mounts).
 - The Linux files are rewritten with `go test ./internal/sandbox ./internal/initd -update` (flag after the package
   list) only when a Linux behaviour intentionally changes. Review the diff: these are the podman mount plan and
   nftables rulesets, both security-critical. The Apple goldens are updated the same way in `internal/applecontainer`.
@@ -47,6 +51,21 @@ agent: a change that weakens isolation is a bug even if the tests pass.
 
 - `internal/mounts` and `internal/initd/netrules.go` must stay pure: no engine, syscalls or host probing, so their
   plans remain golden-testable. Treat changes there as security changes and update the integration escape tests.
+  Host platform probes and shared host fd-relative no-follow helpers live in `internal/hostfs`; `internal/volstore`
+  uses those shared descriptor primitives (keeping only mutation-specific wrappers such as `RemoveTree`/chmod repair)
+  and opens parent components no-follow from `/`. Ancestor locks for
+  read-only overlays on Apple container are security-critical: keep `mounts.OverlayAncestors` and
+  `_init --lock-ancestor` guest self-binds for host-bind providers and host-directory-backed volumes (Apple
+  containers have CAP_SYS_ADMIN). Linux containers drop CAP_SYS_ADMIN and the podman plan has no ancestor-lock
+  mounts; runtime named-volume overlays (home/cache) live only inside the session-owned volume, not host files.
+- Wrapper-set session env keys (pass-through and anti-telemetry) have one definition in `internal/config` shared by
+  `ReservedEnv` and `sandbox.SessionEnvArgs`; secrets and config env must never override them. Mount sources that
+  contain protected paths (including `/System`, `/System/Volumes`, bare `/System/Volumes/Data` on macOS) are refused;
+  guest mount destinations are not host-canonicalized, and `$HOME` keeps its raw host spelling as the guest home
+  mount destination/session HOME while the project stays at its real host path (a project under the resolved real
+  home is therefore not lexically under the raw guest `$HOME`; host checks canonicalize the resolved path). Network operations validate the full `labels.Network` label
+  set (managed plus project root, project ID and sandbox name) and never delete unlabelled, foreign or
+  incomplete-ownership networks; `NetworkRemove` takes the expected labels and refuses incomplete expectations.
 - Never invoke host `git` for project discovery or inspection; root discovery is pure Go. Every host `git` call must
   go through `internal/hostgit.Runner`, which disables system config, hooks and fsmonitor.
 - Fail closed. `_init` must exit non-zero before writing `/run/asb/ready` if the network rules, read-only binds or
@@ -55,8 +74,8 @@ agent: a change that weakens isolation is a bug even if the tests pass.
 - The project is mounted at its real host absolute path and the cwd is mapped into it. Do not switch to
   `/workspace`-style paths: error messages and `file:line` links depend on the host paths.
 - Adding a config key touches several places: `internal/config/config.go`, `validate.go`, `README.md`, the design
-  spec, and `configTemplate` in `internal/app/manage.go`. `allow_case_insensitive_fs` is the exception: it is global
-  only, so the scaffold only mentions it in a comment (a project config setting it is an error).
+  spec, and `configTemplate` in `internal/app/manage.go`. `allow_case_insensitive_fs` is global only (a project
+  config setting it is an error), so the scaffold only mentions it in a comment.
 - On macOS secrets go to `container exec --env NAME` only, never `container run`: PID 1 and the allowlist proxy must
   not receive them. Values live only in the exec process environment; argv carries the names. Linux keeps
   `podman run --env-file`.
@@ -74,6 +93,19 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   every sandbox has its own network, never `default`, created before the run and removed by stop and prune;
   single-file mounts are impossible, so read-only files are guest binds and a read-write file
   is bound from its shared parent directory, which `_init` detaches (fail closed) before the ready file; that directory
-  must pass `config.checkShare` (a valid read-write directory mount containing nothing protected); never stage a
-  read-write file as a copy or hard link (Apple resolves hard links by the host's last-used name); `_init` has
-  `CAP_DAC_OVERRIDE` while creating mount targets and loses it at the drop. Do not weaken these.
+  must pass `config.CheckShare` (a valid read-write directory mount containing nothing protected), and lowering
+  verifies `Resolve(src) == src` without re-resolving, re-runs `CheckShare`, and hashes staged read-only sources;
+  read-only overlay ancestors on Apple container are locked as mountpoints via `_init --lock-ancestor` recursive
+  self-binds for host-bind providers and host-directory-backed volumes (Linux containers drop CAP_SYS_ADMIN and
+  Linux plans have no ancestor-lock mounts), and lowering passes every runtime read-only directory mount target as
+  `_init --ro-runtime` so `_init` verifies each is present and `ro` in `/proc/self/mountinfo` after the locks and
+  guest binds (fail closed before ready); the concurrent same-project session rename window between Apple applying a
+  runtime directory mount and `_init` installing the lock remains a documented residual risk, not fully closed; every host directory
+  bind destination nested under another host-directory bind (home/cache volumes and any writable external mount) is
+  validated no-follow before `container run`, file mounts stay staged/created no-follow by `_init`, Apple mount
+  sources are revalidated immediately before `container run` and the documented path-based bind TOCTOU window must
+  not be described as fully closed; snapshots/walks of protected files are component-wise fd-relative no-follow;
+  `_session` checks `CapInh` too; never stage a read-write file as a copy or hard link (Apple resolves hard links by
+  the host's last-used name); `_init` has `CAP_DAC_OVERRIDE` while creating mount targets and loses it at the drop;
+  on macOS never prune a staged binary directory still referenced by any existing container's binary label. Do not
+  weaken these.

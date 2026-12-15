@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -38,11 +42,20 @@ type pruneWorld struct {
 	states []string
 }
 
+func pruneTempDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func newPruneWorld(t *testing.T, states ...string) *pruneWorld {
 	t.Helper()
 	root := "/src/p"
 	id := project.ComputeID(root)
-	data := t.TempDir()
+	data := pruneTempDir(t)
 	w := &pruneWorld{
 		e: &env{
 			paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
@@ -211,7 +224,7 @@ func TestPruneForceStopsRunning(t *testing.T) {
 }
 
 func TestPruneDirs(t *testing.T) {
-	data := t.TempDir()
+	data := pruneTempDir(t)
 	for _, d := range []string{trust.NewStore(data, "a-1").Dir(), filepath.Dir(scan.StatePath(data, "b-2")), filepath.Join(worktree.ProjectsDir(data), "c-3")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -230,12 +243,92 @@ func TestPruneDirs(t *testing.T) {
 	}
 }
 
+// Mount-derived worktree roots are best-effort: ordinary macOS local mounts
+// such as /System/Volumes/Preboot are inaccessible or not directories for a
+// normal user and must not abort prune. Configured data-dir errors remain fatal.
+func TestPruneDirsSkipsUnreadableMountDerivedRoots(t *testing.T) {
+	old := localMountPoints
+	t.Cleanup(func() { localMountPoints = old })
+
+	data := pruneTempDir(t)
+	goodMount := t.TempDir()
+	goodProject := filepath.Join(goodMount, worktree.VolumeDirName, "p-1")
+	if err := os.MkdirAll(goodProject, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goodProject, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonDirMount := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonDirMount, worktree.VolumeDirName), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unreadableMount := t.TempDir()
+	unreadableRoot := filepath.Join(unreadableMount, worktree.VolumeDirName)
+	if err := os.MkdirAll(filepath.Join(unreadableRoot, "p-2"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadableRoot, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableRoot, 0o755) })
+	localMountPoints = func() ([]string, error) {
+		return []string{goodMount, nonDirMount, unreadableMount}, nil
+	}
+	got, err := pruneDirs(data)
+	if err != nil {
+		t.Fatalf("mount-derived unreadable/non-directory roots must be skipped: %v", err)
+	}
+	want := []prune.Dir{{Kind: prune.Worktrees, ProjectID: "p-1", Path: goodProject}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("pruneDirs (-want +got):\n%s", diff)
+	}
+	if os.Geteuid() != 0 {
+		// The unreadable temp root really did fail with EACCES; it was not
+		// silently skipped for another reason.
+		if _, err := os.ReadDir(unreadableRoot); err == nil {
+			t.Fatal("test setup: unreadable root was readable")
+		}
+	}
+
+	// A configured data-dir error is still fatal.
+	badData := t.TempDir()
+	if err := os.WriteFile(trust.StoresDir(badData), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pruneDirs(badData); err == nil {
+		t.Error("configured trust dir error was skipped")
+	}
+}
+
 func TestAskYesNo(t *testing.T) {
 	for in, want := range map[string]bool{"y\n": true, "YES\n": true, "n\n": false, "\n": false, "": false} {
 		var out bytes.Buffer
-		if got, err := askYesNo(strings.NewReader(in), &out, "ok? "); got != want || err != nil || out.String() != "ok? " {
+		if got, err := askYesNo(context.Background(), strings.NewReader(in), &out, "ok? "); got != want || err != nil || out.String() != "ok? " {
 			t.Errorf("askYesNo(%q) = %v, %v", in, got, err)
 		}
+	}
+}
+
+// A context cancellation stops the confirmation prompt even when stdin blocks.
+func TestAskYesNoStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r, w := io.Pipe()
+	defer func() { _ = r.Close(); _ = w.Close() }()
+	done := make(chan error, 1)
+	go func() {
+		_, err := askYesNo(ctx, r, io.Discard, "ok? ")
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("askYesNo = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("askYesNo blocked after context cancellation")
 	}
 }
 
@@ -248,7 +341,7 @@ func TestPruneBaseNeedsImages(t *testing.T) {
 
 func newHostPruneEnv(t *testing.T, root string, containers []string) *env {
 	t.Helper()
-	data := t.TempDir()
+	data := pruneTempDir(t)
 	p := project.Project{Root: root, ID: project.ComputeID(root)}
 	e := &env{
 		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
@@ -361,7 +454,7 @@ func makeHostVolumeIn(t *testing.T, dataDir, root, suffix string) (volstore.Entr
 
 func TestPruneOrphanedHostVolumeDirs(t *testing.T) {
 	const root = "/deleted/project"
-	data := t.TempDir()
+	data := pruneTempDir(t)
 	entry, err := makeHostVolumeIn(t, data, root, "home")
 	if err != nil {
 		t.Fatal(err)
@@ -392,6 +485,91 @@ func TestPruneOrphanedHostVolumeDirs(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "removed volume "+mounts.VolumeName(entry.ProjectID, "home")) {
 		t.Errorf("orphaned output = %s", out.String())
+	}
+}
+
+// Prune outside a project (--all-projects, --orphaned) uses the same
+// canonical host paths as every other command: with a symlinked $HOME or
+// AGENT_SANDBOX_DATA_DIR, the no-follow volume store walks would otherwise
+// refuse the symlink component and prune could list or remove nothing.
+func TestNonProjectPruneCanonicalizesSymlinkedPaths(t *testing.T) {
+	for _, tc := range []string{"symlinked home", "symlinked data dir"} {
+		t.Run(tc, func(t *testing.T) {
+			base := pruneTempDir(t)
+			realHome := filepath.Join(base, "real-home")
+			homeLink := filepath.Join(base, "home")
+			if err := os.MkdirAll(realHome, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realHome, homeLink); err != nil {
+				t.Fatal(err)
+			}
+			vars := map[string]string{"HOME": homeLink, "XDG_RUNTIME_DIR": filepath.Join(base, "run")}
+			realData := filepath.Join(realHome, ".local", "share", "agent-sandbox")
+			if tc == "symlinked data dir" {
+				vars["HOME"] = realHome
+				realData = filepath.Join(base, "real-data")
+				if err := os.MkdirAll(realData, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				link := filepath.Join(base, "data-link")
+				if err := os.Symlink(realData, link); err != nil {
+					t.Fatal(err)
+				}
+				vars["AGENT_SANDBOX_DATA_DIR"] = link
+			}
+			getenv := func(k string) string { return vars[k] }
+
+			const root = "/deleted/project"
+			entry, err := makeHostVolumeIn(t, realData, root, "home")
+			if err != nil {
+				t.Fatal(err)
+			}
+			trustFile := filepath.Join(trust.NewStore(realData, entry.ProjectID).Dir(), "hash")
+			writeTestFile(t, trustFile, "x\n")
+
+			fake := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+				switch args[0] {
+				case "ps", "images":
+					return podmantest.Result{Out: "[]"}
+				case "volume":
+					if args[1] == "ls" {
+						return podmantest.Result{Out: "[]"}
+					}
+				}
+				return podmantest.Result{}
+			}}
+			// The raw environment spelling goes through the symlink, which
+			// the no-follow volume store refuses.
+			raw, err := paths.FromEnv(getenv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (&env{paths: raw, pm: podman.Client{R: fake}}).pruneInventory(context.Background()); err == nil {
+				t.Fatal("raw symlinked data dir listed; the test no longer covers the canonicalization")
+			}
+
+			p, err := hostPaths(getenv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.DataDir != realData {
+				t.Errorf("DataDir = %s, want the canonical %s", p.DataDir, realData)
+			}
+			e := &env{paths: p, pm: podman.Client{R: fake}}
+			var out bytes.Buffer
+			if err := e.prune(context.Background(), PruneOptions{
+				Kinds: prune.Kinds{Volumes: true, State: true}, Scope: prune.ScopeOrphaned, Yes: true,
+			}, &out, &bytes.Buffer{}, func(int) (bool, error) { return true, nil }); err != nil {
+				t.Fatalf("prune: %v", err)
+			}
+			if _, err := os.Lstat(entry.Path); !os.IsNotExist(err) {
+				t.Errorf("orphaned host volume survived: %v\n%s", err, out.String())
+			}
+			if _, err := os.Lstat(trustFile); !os.IsNotExist(err) {
+				t.Errorf("orphaned trust record survived: %v\n%s", err, out.String())
+			}
+		})
 	}
 }
 
@@ -431,9 +609,37 @@ func TestPruneContainerRemovesStagedFiles(t *testing.T) {
 	}
 }
 
+// Staged copies whose container no longer exists (a start killed between
+// Stage and container run, or a container deleted outside agent-sandbox) are
+// removed by prune containers; copies of an existing container stay.
+func TestPruneRemovesOrphanedStagedCopies(t *testing.T) {
+	w := newPruneWorld(t, "running")
+	data := w.e.paths.DataDir
+	id := w.e.proj.ID
+	liveName := "asb-" + id + "-default"
+	orphan := "asb-" + id + "-killed"
+	for _, name := range []string{liveName, orphan} {
+		writeTestFile(t, filepath.Join(engine.StagedDir(data, name), "0", "config"), "kubeconfig")
+	}
+	var out, log bytes.Buffer
+	if err := w.e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Containers: true}}, &out, &log,
+		func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("prune: %v\n%s", err, log.String())
+	}
+	if _, err := os.Lstat(engine.StagedDir(data, orphan)); !os.IsNotExist(err) {
+		t.Errorf("orphaned staged copies survived: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "removed staged "+orphan) {
+		t.Errorf("output lacks the staged removal:\n%s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(engine.StagedDir(data, liveName), "0", "config")); err != nil {
+		t.Errorf("staged copies of the running sandbox removed: %v", err)
+	}
+}
+
 func TestPruneKeepsHostVolumeAndRemovesStagedOnContainerFailure(t *testing.T) {
 	const root = "/src/prune-fail"
-	data := t.TempDir()
+	data := pruneTempDir(t)
 	p := project.Project{Root: root, ID: project.ComputeID(root)}
 	e := &env{
 		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
@@ -488,7 +694,7 @@ func TestPruneKeepsHostVolumeAndRemovesStagedOnContainerFailure(t *testing.T) {
 
 func TestPruneAppleKeepsHostVolumeAndNetworkOnContainerFailure(t *testing.T) {
 	const root = "/src/apple-prune"
-	data := t.TempDir()
+	data := pruneTempDir(t)
 	p := project.Project{Root: root, ID: project.ComputeID(root)}
 	name := project.ContainerName(p.ID, "default")
 	entry, err := makeHostVolumeIn(t, data, root, "home")
@@ -543,6 +749,210 @@ func TestPruneAppleKeepsHostVolumeAndNetworkOnContainerFailure(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "kept volume") || !strings.Contains(log.String(), "kept network") {
 		t.Errorf("log lacking kept volume/network:\n%s", log.String())
+	}
+}
+
+// Even when a failed container removal no longer appears in the container
+// listing, the project's host volume and network are kept conservatively.
+func TestPruneAppleKeepsHostVolumeAndNetworkWhenFailedContainerNoLongerListed(t *testing.T) {
+	const root = "/src/apple-prune-gone"
+	data := pruneTempDir(t)
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	name := project.ContainerName(p.ID, "default")
+	entry, err := makeHostVolumeIn(t, data, root, "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labelsJSON, _ := json.Marshal(labels.Container(p, "default", "ro", "img", ""))
+	networkLabels, _ := json.Marshal(labels.Network(p, "default"))
+	netDelete := 0
+	deleteAttempted := false
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "delete":
+			deleteAttempted = true
+			return applecontainertest.Result{Code: 1, Out: "Error: delete failed"}
+		case args[0] == "list":
+			if deleteAttempted {
+				return applecontainertest.Result{Out: "[]"}
+			}
+			return applecontainertest.Result{Out: fmt.Sprintf(
+				`[{"id":%q,"configuration":{"labels":%s},"status":{"state":"exited"}}]`, name, labelsJSON)}
+		case args[0] == "volume" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: fmt.Sprintf(
+				`[{"id":%q,"configuration":{"name":%q,"labels":%s},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`, name, name, networkLabels)}
+		case args[0] == "network" && args[1] == "delete":
+			netDelete++
+			return applecontainertest.Result{}
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  p,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	var out, log bytes.Buffer
+	err = e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Containers: true, Volumes: true}, Force: true,
+	}, &out, &log, func(int) (bool, error) { return true, nil })
+	if err == nil {
+		t.Fatalf("prune succeeded despite container removal failure\n%s", log.String())
+	}
+	if deleteAttempted != true {
+		t.Fatal("container delete was not attempted")
+	}
+	if _, err := os.Stat(entry.Path); err != nil {
+		t.Errorf("host volume removed although container removal failed: %v", err)
+	}
+	if netDelete != 0 {
+		t.Errorf("network delete called %d times after failed container removal", netDelete)
+	}
+	if strings.Contains(out.String(), "removed network") || strings.Contains(out.String(), "removed volume") {
+		t.Errorf("prune reported removals it did not do:\n%s", out.String())
+	}
+	if !strings.Contains(log.String(), "kept volume") || !strings.Contains(log.String(), "kept network") {
+		t.Errorf("log lacking kept volume/network:\n%s", log.String())
+	}
+}
+
+// Prune passes each network's complete expected labels.Network set to
+// NetworkRemove; a foreign-labelled network with the project's name is kept
+// by the planner as incomplete ownership metadata and never deleted.
+func TestPruneNetworkUsesExpectedLabels(t *testing.T) {
+	const root = "/src/apple-net"
+	data := pruneTempDir(t)
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	containerName := project.ContainerName(p.ID, "default")
+	ctrLabels, _ := json.Marshal(labels.Container(p, "default", "ro", "img", ""))
+	networkJSON := func(l map[string]string) string {
+		lb, _ := json.Marshal(l)
+		return `[{"id":"` + containerName + `","configuration":{"name":"` + containerName + `","labels":` + string(lb) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`
+	}
+	for name, networkLabels := range map[string]map[string]string{
+		"owned": labels.Network(p, "default"),
+		"foreign": {
+			labels.Managed: labels.ManagedValue, labels.Project: "/src/other",
+			labels.ProjectID: p.ID, labels.Name: "default",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			deleteCalls := 0
+			f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+				switch {
+				case args[0] == "list":
+					return applecontainertest.Result{Out: `[{"id":` + strconv.Quote(containerName) + `,"configuration":{"labels":` + string(ctrLabels) + `},"status":{"state":"exited"}}]`}
+				case args[0] == "volume" && args[1] == "list":
+					return applecontainertest.Result{Out: "[]"}
+				case args[0] == "image" && args[1] == "list":
+					return applecontainertest.Result{Out: "[]"}
+				case args[0] == "network" && args[1] == "list":
+					return applecontainertest.Result{Out: networkJSON(networkLabels)}
+				case args[0] == "network" && args[1] == "inspect":
+					return applecontainertest.Result{Out: networkJSON(networkLabels)}
+				case args[0] == "network" && args[1] == "delete":
+					deleteCalls++
+					return applecontainertest.Result{}
+				}
+				return applecontainertest.Result{}
+			}}
+			e := &env{
+				paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+				proj:  p,
+				pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+			}
+			var out, log bytes.Buffer
+			err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Containers: true}},
+				&out, &log, func(int) (bool, error) { return true, nil })
+			if name == "owned" {
+				if err != nil {
+					t.Fatalf("prune owned network: %v\n%s", err, log.String())
+				}
+				if deleteCalls != 1 {
+					t.Errorf("owned network delete calls = %d, want 1", deleteCalls)
+				}
+				if !strings.Contains(out.String(), "removed network "+containerName) {
+					t.Errorf("output lacks removed network:\n%s", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prune with foreign-labelled network: %v\n%s", err, log.String())
+			}
+			if deleteCalls != 0 {
+				t.Errorf("foreign network deleted %d times", deleteCalls)
+			}
+			if !strings.Contains(out.String(), "network labels are incomplete") || !strings.Contains(out.String(), "network") {
+				t.Errorf("plan output lacks incomplete-label keep:\n%s", out.String())
+			}
+			if strings.Contains(out.String(), "removed network "+containerName) {
+				t.Errorf("foreign network reported removed:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// Removing a project's sole complete host volume also removes its same-suffix
+// stale temp entries and metadata/project directory; the separately planned
+// stale item must then succeed idempotently instead of failing prune.
+func TestPruneAppleSoleCompleteVolumeAndSameSuffixStaleTemp(t *testing.T) {
+	const root = "/src/apple-sole"
+	data := pruneTempDir(t)
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	volRoot := volstore.Root(data)
+	entry, err := makeHostVolumeIn(t, data, root, "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectDir, err := volstore.ProjectDir(volRoot, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleDir := filepath.Join(projectDir, ".home.tmp-leftover")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	staleReady := filepath.Join(projectDir, ".home.ready-leftover")
+	if err := os.WriteFile(staleReady, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "volume" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  p,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	var out, log bytes.Buffer
+	if err := e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Volumes: true},
+	}, &out, &log, func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("prune volumes with sole complete volume and stale temp failed: %v\n%s", err, log.String())
+	}
+	for _, path := range []string{entry.Path, staleDir, staleReady, projectDir} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("%s survived prune: %v", path, err)
+		}
+	}
+	for _, want := range []string{"removed volume " + mounts.VolumeName(p.ID, "home"), p.ID + "/.home.tmp-leftover"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
 	}
 }
 

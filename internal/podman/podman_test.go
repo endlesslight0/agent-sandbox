@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,6 +26,17 @@ func fakeBin(t *testing.T, script string) podman.CLI {
 		t.Fatal(err)
 	}
 	return podman.CLI{Bin: p}
+}
+
+// Podman reserves exit 125 for its own failures, so the sandbox may retry a
+// vanished container once.
+func TestPodmanRetriesExecOn125(t *testing.T) {
+	if !(podman.Client{}).RetriesExecOn125() {
+		t.Error("podman Client.RetriesExecOn125 = false, want true")
+	}
+	if (podman.Client{}).ContainerIDsAreNames() {
+		t.Error("podman Client.ContainerIDsAreNames = true, want false")
+	}
 }
 
 func TestCLIOutput(t *testing.T) {
@@ -296,31 +308,218 @@ func TestPruneCommands(t *testing.T) {
 }
 
 func TestVolumeInitArgs(t *testing.T) {
-	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "")
-	want := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
-		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("no seed (-want +got):\n%s", diff)
+	base := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
+		"--cap-drop=all", "--security-opt", "no-new-privileges"}
+	checkScript := func(t *testing.T, script string, wantSeed bool) {
+		t.Helper()
+		if !strings.HasPrefix(script, "set -e\n") {
+			t.Errorf("marker script lacks set -e: %q", script)
+		}
+		if got := strings.Contains(script, "cp -R --preserve=mode,timestamps /seed/. /v/\n"); got != wantSeed {
+			t.Errorf("marker script seed copy = %v, want %v: %q", got, wantSeed, script)
+		}
+		for _, want := range []string{"repair_tree()", "chmod u+rwx \"$1\"", "remove_marker()", "[ -L \"$1\" ]"} {
+			if !strings.Contains(script, want) {
+				t.Errorf("marker script lacks %q: %q", want, script)
+			}
+		}
+		if !strings.HasSuffix(script, "touch /v/.agent-sandbox-volume\n") {
+			t.Errorf("marker is not written last: %q", script)
+		}
+		if seedIdx, touchIdx := strings.Index(script, "cp -R"), strings.Index(script, "touch /v/.agent-sandbox-volume"); wantSeed && (seedIdx < 0 || seedIdx > touchIdx) {
+			t.Errorf("seed copy not before marker: %q", script)
+		}
 	}
-	got = podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1")
-	want = append(want[:len(want)-3], "-v", "/run/seed-1:/seed:ro,Z", "img",
-		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/.agent-sandbox-volume")
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("seed (-want +got):\n%s", diff)
+	checkArgv := func(t *testing.T, got, wantPrefix []string, wantSeed bool) {
+		t.Helper()
+		if len(got) != len(wantPrefix)+1 {
+			t.Fatalf("argv length = %d, want %d: %q", len(got), len(wantPrefix)+1, got)
+		}
+		if diff := cmp.Diff(wantPrefix, got[:len(got)-1]); diff != "" {
+			t.Errorf("argv prefix (-want +got):\n%s", diff)
+		}
+		checkScript(t, got[len(got)-1], wantSeed)
 	}
+	noSeedPrefix := append(slices.Clone(base), "-v", "vol:/v:U", "img", "sh", "-c")
+	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "", false), noSeedPrefix, false)
+	seedPrefix := append(slices.Clone(base), "-v", "vol:/v:U", "-v", "/run/seed-1:/seed:ro,Z", "img", "sh", "-c")
+	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1", false), seedPrefix, true)
+	// An existing volume gets no :U recursive chown and no seed copy, even if
+	// a seed argument is passed.
+	existingPrefix := append(slices.Clone(base), "-v", "vol:/v", "img", "sh", "-c")
+	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1", true), existingPrefix, false)
 }
 
 func TestVolumeInitArgsLabels(t *testing.T) {
-	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "", labels.VolumeInit("vol", map[string]string{
+	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "", false, labels.VolumeInit("vol", map[string]string{
 		labels.Managed: labels.ManagedValue,
 	}))
-	want := []string{"run", "--rm",
+	wantPrefix := []string{"run", "--rm",
 		"--label", labels.Managed + "=" + labels.ManagedValue,
 		"--label", labels.VolumeName + "=vol",
 		"--userns=keep-id", "--user", "1000:1001", "--network", "none",
-		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("(-want +got):\n%s", diff)
+		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img",
+		"sh", "-c"}
+	if len(got) != len(wantPrefix)+1 {
+		t.Fatalf("argv length = %d, want %d: %q", len(got), len(wantPrefix)+1, got)
+	}
+	if diff := cmp.Diff(wantPrefix, got[:len(got)-1]); diff != "" {
+		t.Errorf("argv prefix (-want +got):\n%s", diff)
+	}
+	if script := got[len(got)-1]; !strings.HasSuffix(script, "touch /v/.agent-sandbox-volume\n") {
+		t.Errorf("marker script does not write marker last: %q", script)
+	}
+}
+
+// Both the seed and no-seed init scripts replace a directory or symlink
+// marker with a regular file without following symlinks, including non-empty
+// read-only marker trees, and an existing volume's user files stay untouched.
+func TestVolumeInitScriptRecoversMarkers(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		seed     bool
+	}{
+		{name: "new no seed"},
+		{name: "new seed", seed: true},
+		{name: "existing", existing: true, seed: true},
+	} {
+		for _, markerKind := range []string{
+			"directory",
+			"directory 0555",
+			"directory 0000",
+			"nested read-only 0555",
+			"nested read-only 0000",
+			"symlink",
+		} {
+			t.Run(tc.name+"/"+markerKind, func(t *testing.T) {
+				base := t.TempDir()
+				volDir := filepath.Join(base, "v")
+				if err := os.MkdirAll(volDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				keep := filepath.Join(volDir, "keep")
+				if err := os.WriteFile(keep, []byte("mine\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				marker := filepath.Join(volDir, engine.VolumeMarker)
+				target := filepath.Join(base, "target")
+				if err := os.WriteFile(target, []byte("secret\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var readOnlyDirs []string
+				outsideDir := filepath.Join(base, "outside-dir")
+				if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				outsideKeep := filepath.Join(outsideDir, "keep")
+				if err := os.WriteFile(outsideKeep, []byte("outside\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if markerKind == "symlink" {
+					if err := os.Symlink(target, marker); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					deep := "sub"
+					if strings.HasPrefix(markerKind, "nested") {
+						deep = filepath.Join("sub", "deep")
+					}
+					contentDir := filepath.Join(marker, deep)
+					if err := os.MkdirAll(contentDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(contentDir, "f"), []byte("x"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(target, filepath.Join(marker, "link-out")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideDir, filepath.Join(marker, "link-dir")); err != nil {
+						t.Fatal(err)
+					}
+					readOnlyDirs = []string{marker, contentDir}
+					if strings.HasPrefix(markerKind, "nested") {
+						readOnlyDirs = []string{marker, filepath.Join(marker, "sub"), contentDir}
+					}
+					t.Cleanup(func() {
+						// Restore top-down: a 0000 parent blocks path lookup
+						// into its children.
+						for _, d := range readOnlyDirs {
+							_ = os.Chmod(d, 0o700)
+						}
+					})
+					switch markerKind {
+					case "directory 0555":
+						for i := len(readOnlyDirs) - 1; i >= 0; i-- {
+							if err := os.Chmod(readOnlyDirs[i], 0o555); err != nil {
+								t.Fatal(err)
+							}
+						}
+					case "directory 0000":
+						for i := len(readOnlyDirs) - 1; i >= 0; i-- {
+							if err := os.Chmod(readOnlyDirs[i], 0o000); err != nil {
+								t.Fatal(err)
+							}
+						}
+					case "nested read-only 0555":
+						for i := len(readOnlyDirs) - 1; i >= 1; i-- {
+							if err := os.Chmod(readOnlyDirs[i], 0o555); err != nil {
+								t.Fatal(err)
+							}
+						}
+					case "nested read-only 0000":
+						for i := len(readOnlyDirs) - 1; i >= 0; i-- {
+							if err := os.Chmod(readOnlyDirs[i], 0o000); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+				seedArg := ""
+				seedDir := ""
+				if tc.seed {
+					seedDir = filepath.Join(base, "seed")
+					if err := os.MkdirAll(seedDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(seedDir, "seeded"), []byte("seed\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					seedArg = seedDir
+				}
+				args := podman.VolumeInitArgs("vol", 1000, 1001, "img", seedArg, tc.existing)
+				script := args[len(args)-1]
+				// Replace the script's mount tokens before inserting real
+				// paths: on macOS both temp paths contain "/var", whose "/v"
+				// must not be rewritten again.
+				script = strings.ReplaceAll(script, "/seed", "@@SEED@@")
+				script = strings.ReplaceAll(script, "/v", "@@VOL@@")
+				script = strings.ReplaceAll(script, "@@SEED@@", seedDir)
+				script = strings.ReplaceAll(script, "@@VOL@@", volDir)
+				if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
+					t.Fatalf("init script failed: %v\n%s\nscript: %s", err, out, script)
+				}
+				fi, err := os.Lstat(marker)
+				if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+					t.Errorf("marker after recovery = %v, %v; want regular non-symlink file", fi, err)
+				}
+				if b, err := os.ReadFile(keep); err != nil || string(b) != "mine\n" {
+					t.Errorf("user file changed: %q, %v", b, err)
+				}
+				if b, err := os.ReadFile(target); err != nil || string(b) != "secret\n" {
+					t.Errorf("symlink target changed: %q, %v", b, err)
+				}
+				if b, err := os.ReadFile(outsideKeep); err != nil || string(b) != "outside\n" {
+					t.Errorf("symlinked directory target changed or removed: %q, %v", b, err)
+				}
+				_, seedErr := os.Lstat(filepath.Join(volDir, "seeded"))
+				wantSeed := tc.seed && !tc.existing
+				if (seedErr == nil) != wantSeed {
+					t.Errorf("seeded file exists = %v, want %v (err %v)", seedErr == nil, wantSeed, seedErr)
+				}
+			})
+		}
 	}
 }
 
@@ -344,7 +543,7 @@ func TestInitVolumeChecksMarker(t *testing.T) {
 	c := podman.Client{R: f}
 	ctx := context.Background()
 	l := labels.VolumeInit("vol", nil)
-	if err := c.InitVolume(ctx, "vol", 1000, 1001, "img", "", l); err != nil {
+	if err := c.InitVolume(ctx, "vol", 1000, 1001, "img", "", l, false); err != nil {
 		t.Fatal(err)
 	}
 	if run != 1 {
@@ -354,7 +553,7 @@ func TestInitVolumeChecksMarker(t *testing.T) {
 	if len(inits) != 1 || !slices.Contains(inits[0], labels.VolumeName+"=vol") {
 		t.Errorf("init argv lacks labels: %q", inits)
 	}
-	if err := c.InitVolume(ctx, "vol", 1000, 1001, "img", "", l); err != nil {
+	if err := c.InitVolume(ctx, "vol", 1000, 1001, "img", "", l, false); err != nil {
 		t.Fatal(err)
 	}
 	if run != 1 {

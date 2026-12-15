@@ -15,21 +15,53 @@ import (
 )
 
 // applyBinds binds the read-write file mounts (rwFrom), detaches their
-// shared parent directories (detach), then makes each
-// read-only path read-only inside the guest and verifies the result in
-// /proc/self/mountinfo before returning. Any failure is fatal: setup must
-// not write /run/asb/ready with a writable deny-list path. The read-only
-// overlays come last, so they win over a read-write file where they overlap.
-func applyBinds(ro, roFrom, rwFrom, detach []string) error {
+// shared parent directories (detach), makes the ancestor directories of
+// read-only overlays mountpoints (lockAncestors) so renaming a parent cannot
+// move an overlay away, then makes each read-only path read-only inside the
+// guest and verifies the result in /proc/self/mountinfo before returning.
+// Any failure is fatal: setup must not write /run/asb/ready with a writable
+// deny-list path. The read-only overlays come last, so they win over a
+// read-write file where they overlap.
+func applyBinds(ro, roFrom, rwFrom, detach, lockAncestors, roRuntime []string) error {
+	type bindPair struct{ src, dst string }
+	var rwPairs, roPairs []bindPair
 	for _, s := range rwFrom {
 		src, dst, err := SplitBindFrom("bind-from", s)
 		if err != nil {
 			return err
 		}
-		if err := ensureEmptyFile(dst); err != nil {
+		rwPairs = append(rwPairs, bindPair{src, dst})
+	}
+	for _, s := range roFrom {
+		src, dst, err := SplitBindFrom("ro-bind-from", s)
+		if err != nil {
 			return err
 		}
-		if err := bind(src, dst); err != nil {
+		roPairs = append(roPairs, bindPair{src, dst})
+	}
+	// Create every missing file-bind target before locking ancestors, so a
+	// missing parent directory (for example ~/.kube for ~/.kube/config) exists
+	// and is itself locked read-only-overlay style.
+	for _, p := range rwPairs {
+		if err := ensureEmptyFile(p.dst); err != nil {
+			return err
+		}
+	}
+	for _, p := range roPairs {
+		if err := ensureEmptyFile(p.dst); err != nil {
+			return err
+		}
+	}
+	for _, d := range lockAncestors {
+		if err := ensureBindDir(d); err != nil {
+			return err
+		}
+		if err := bindMountpoint(d); err != nil {
+			return err
+		}
+	}
+	for _, p := range rwPairs {
+		if err := bind(p.src, p.dst); err != nil {
 			return err
 		}
 	}
@@ -49,34 +81,34 @@ func applyBinds(ro, roFrom, rwFrom, detach []string) error {
 			return err
 		}
 	}
-	if len(ro) == 0 && len(roFrom) == 0 {
-		return nil
-	}
-	targets := make([]string, 0, len(ro)+len(roFrom))
+	targets := make([]string, 0, len(ro)+len(roPairs))
 	for _, p := range ro {
 		if err := bindRO(p, p); err != nil {
 			return err
 		}
 		targets = append(targets, p)
 	}
-	for _, s := range roFrom {
-		src, dst, err := SplitBindFrom("ro-bind-from", s)
-		if err != nil {
+	for _, p := range roPairs {
+		if err := bindRO(p.src, p.dst); err != nil {
 			return err
 		}
-		if err := ensureEmptyFile(dst); err != nil {
-			return err
-		}
-		if err := bindRO(src, dst); err != nil {
-			return err
-		}
-		targets = append(targets, dst)
+		targets = append(targets, p.dst)
 	}
 	mi, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
 		return err
 	}
-	return CheckReadOnlyMounts(mi, targets)
+	if err := CheckMountPoints(mi, lockAncestors); err != nil {
+		return err
+	}
+	if err := CheckReadOnlyMounts(mi, targets); err != nil {
+		return err
+	}
+	// Apple container applies runtime read-only directory mounts before
+	// _init runs. Verify they are still attached and read-only after the
+	// ancestor locks and guest binds, so a concurrent rename in the startup
+	// window cannot leave a writable directory at a protected runtime path.
+	return CheckReadOnlyMounts(mi, roRuntime)
 }
 
 func procFD(fd int) string { return "/proc/self/fd/" + fmt.Sprint(fd) }
@@ -89,68 +121,28 @@ func closeFDs(fds ...int) {
 	}
 }
 
-// openNoFollow opens path without following a symlink in any component and
-// returns an O_PATH descriptor for the final entry. A final symlink is
-// detected by its mode and refused too.
-func openNoFollow(path string) (int, error) {
+// walkNoFollow opens path component by component from /, never following a
+// symlink in any component, and calls final with the directory descriptor of
+// the parent and the last component. It closes the parent descriptor.
+func walkNoFollow(path string, final func(dirfd int, comp string) (int, error)) (int, error) {
 	if !filepath.IsAbs(path) {
 		return -1, fmt.Errorf("%s is not an absolute path", path)
 	}
 	clean := filepath.Clean(path)
 	if clean == "/" {
-		return unix.Open("/", unix.O_PATH|unix.O_CLOEXEC, 0)
+		return final(-1, "/")
 	}
 	comps := strings.Split(strings.TrimPrefix(clean, "/"), "/")
 	dirfd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
-	defer func() { _ = unix.Close(dirfd) }()
 	for i, comp := range comps {
 		if i == len(comps)-1 {
-			fd, err := unix.Openat(dirfd, comp, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return -1, err
-			}
-			var st unix.Stat_t
-			if err := unix.Fstat(fd, &st); err != nil {
-				_ = unix.Close(fd)
-				return -1, err
-			}
-			if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-				_ = unix.Close(fd)
-				return -1, fmt.Errorf("%s is a symlink", path)
-			}
-			return fd, nil
+			fd, err := final(dirfd, comp)
+			_ = unix.Close(dirfd)
+			return fd, err
 		}
-		next, err := unix.Openat(dirfd, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if err != nil {
-			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-				return -1, fmt.Errorf("%s is a symlink or not a directory: %w", path, err)
-			}
-			return -1, err
-		}
-		_ = unix.Close(dirfd)
-		dirfd = next
-	}
-	return -1, fmt.Errorf("empty path %q", path)
-}
-
-// openDirNoFollow opens an existing directory without following symlinks.
-func openDirNoFollow(path string) (int, error) {
-	if !filepath.IsAbs(path) {
-		return -1, fmt.Errorf("%s is not an absolute path", path)
-	}
-	clean := filepath.Clean(path)
-	if clean == "/" {
-		return unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	}
-	comps := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	dirfd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, err
-	}
-	for _, comp := range comps {
 		next, err := unix.Openat(dirfd, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			_ = unix.Close(dirfd)
@@ -162,7 +154,49 @@ func openDirNoFollow(path string) (int, error) {
 		_ = unix.Close(dirfd)
 		dirfd = next
 	}
-	return dirfd, nil
+	return -1, fmt.Errorf("empty path %q", path)
+}
+
+// openNoFollow opens path without following a symlink in any component and
+// returns an O_PATH descriptor for the final entry. A final symlink is
+// detected by its mode and refused too.
+func openNoFollow(path string) (int, error) {
+	if filepath.IsAbs(path) && filepath.Clean(path) == "/" {
+		return unix.Open("/", unix.O_PATH|unix.O_CLOEXEC, 0)
+	}
+	return walkNoFollow(path, func(dirfd int, comp string) (int, error) {
+		fd, err := unix.Openat(dirfd, comp, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return -1, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			_ = unix.Close(fd)
+			return -1, err
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+			_ = unix.Close(fd)
+			return -1, fmt.Errorf("%s is a symlink", path)
+		}
+		return fd, nil
+	})
+}
+
+// openDirNoFollow opens an existing directory without following symlinks.
+func openDirNoFollow(path string) (int, error) {
+	if filepath.IsAbs(path) && filepath.Clean(path) == "/" {
+		return unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	}
+	return walkNoFollow(path, func(dirfd int, comp string) (int, error) {
+		fd, err := unix.Openat(dirfd, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				return -1, fmt.Errorf("%s is a symlink or not a directory: %w", path, err)
+			}
+			return -1, err
+		}
+		return fd, nil
+	})
 }
 
 func sameStat(fd1, fd2 int) (bool, error) {
@@ -174,6 +208,28 @@ func sameStat(fd1, fd2 int) (bool, error) {
 		return false, err
 	}
 	return a.Dev == b.Dev && a.Ino == b.Ino, nil
+}
+
+// bindMountpoint recursively bind-mounts the directory path onto itself so
+// it becomes a mount point: renaming or unlinking it fails with EBUSY, which
+// keeps a read-only overlay below it attached at the protected path. MS_REC
+// preserves any nested mounts already present (Apple runtime directory
+// mounts are applied before _init).
+func bindMountpoint(path string) error {
+	srcfd, err := openDirNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("lock ancestor %s: %w", path, err)
+	}
+	defer closeFDs(srcfd)
+	dstfd, err := openDirNoFollow(path)
+	if err != nil {
+		return fmt.Errorf("lock ancestor %s: %w", path, err)
+	}
+	defer closeFDs(dstfd)
+	if err := unix.Mount(procFD(srcfd), procFD(dstfd), "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		return fmt.Errorf("locking ancestor %s: %w", path, err)
+	}
+	return nil
 }
 
 func bind(src, dst string) error {
@@ -307,6 +363,80 @@ func ensureEmptyFile(path string) error {
 	return asOwner(uid, gid, func() error {
 		return createFileAt(dirfd, base, path)
 	})
+}
+
+// ensureBindDir makes sure the lock-ancestor directory exists, creating
+// missing components relative to the nearest existing parent with that
+// parent's filesystem owner (so a session-writable home volume gets a
+// session-owned directory for ~/.kube or similar). The walk is fd-relative
+// with O_NOFOLLOW on every component; a symlink or non-directory component is
+// refused, and existing components are left untouched.
+func ensureBindDir(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("lock ancestor %s is not an absolute path", path)
+	}
+	clean := filepath.Clean(path)
+	if clean == "/" {
+		return nil
+	}
+	comps := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	dirfd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(dirfd) }()
+	for i, comp := range comps {
+		next, err := unix.Openat(dirfd, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err == nil {
+			_ = unix.Close(dirfd)
+			dirfd = next
+			continue
+		}
+		if errors.Is(err, unix.ENOENT) {
+			var st unix.Stat_t
+			if err := unix.Fstat(dirfd, &st); err != nil {
+				return err
+			}
+			uid, gid := int(st.Uid), int(st.Gid)
+			remaining := comps[i:]
+			return asOwner(uid, gid, func() error {
+				return createBindDir(dirfd, remaining, path)
+			})
+		}
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return fmt.Errorf("lock ancestor %s: %s is a symlink or not a directory", path, comp)
+		}
+		return err
+	}
+	return nil
+}
+
+// createBindDir creates the missing directory components relative to parent
+// (the nearest existing directory), accepting EEXIST only after reopening the
+// entry no-follow and verifying it is a directory.
+func createBindDir(parent int, comps []string, path string) error {
+	cur := parent
+	var opened []int
+	defer func() {
+		for _, fd := range opened {
+			_ = unix.Close(fd)
+		}
+	}()
+	for _, comp := range comps {
+		if err := unix.Mkdirat(cur, comp, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			return fmt.Errorf("creating %s for lock ancestor %s: %w", comp, path, err)
+		}
+		next, err := unix.Openat(cur, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+				return fmt.Errorf("lock ancestor %s: %s is a symlink or not a directory", path, comp)
+			}
+			return fmt.Errorf("opening %s for lock ancestor %s: %w", comp, path, err)
+		}
+		opened = append(opened, next)
+		cur = next
+	}
+	return nil
 }
 
 // verifyExistingRegular opens name relative to dirfd without following a

@@ -1,6 +1,6 @@
 //go:build darwin
 
-package fspath
+package hostfs
 
 import (
 	"errors"
@@ -21,40 +21,68 @@ const pcCaseSensitive = 11
 // CaseSensitive reports whether dir lies on a case-sensitive filesystem.
 // It uses pathconf(_PC_CASE_SENSITIVE), which works without cgo (verified on
 // macOS 26), and falls back to a read-only name probe on filesystems that do
-// not support the key. It never writes into dir.
+// not support the key or return an indeterminate -1. It never writes into dir.
 func CaseSensitive(dir string) (bool, error) {
 	v, err := unix.Pathconf(dir, pcCaseSensitive)
-	if err == nil {
-		return v != 0, nil
+	if cs, ok := pathconfResult(v, err); ok {
+		return cs, nil
 	}
 	return probeCaseSensitive(dir)
 }
 
 // probeCaseSensitive looks for a path component with a letter, then stats its
-// case-swapped sibling. It never creates anything.
+// case-swapped sibling in the same directory. It never creates anything and
+// never crosses a mount boundary to probe an unrelated filesystem.
 func probeCaseSensitive(dir string) (bool, error) {
 	p := filepath.Clean(dir)
+	var target unix.Stat_t
+	if err := unix.Stat(p, &target); err != nil {
+		return false, err
+	}
 	for {
 		base := filepath.Base(p)
-		if hasLetter(base) {
-			orig, err := os.Lstat(p)
-			if err != nil {
+		parent := filepath.Dir(p)
+		if hasLetter(base) && parent != p {
+			var parentSt unix.Stat_t
+			if err := unix.Stat(parent, &parentSt); err != nil {
 				return false, err
 			}
-			alt := filepath.Join(filepath.Dir(p), swapCase(base))
-			other, err := os.Lstat(alt)
-			switch {
-			case err == nil:
-				return !os.SameFile(orig, other), nil
-			case errors.Is(err, fs.ErrNotExist):
-				return true, nil
-			default:
+			if parentSt.Dev != target.Dev {
+				// p is a mount point root or its parent crosses a mount
+				// boundary; a swapped sibling in parent would describe the
+				// parent filesystem, not the target one. Fail closed.
+				return false, fmt.Errorf("%w on the volume of %s without crossing its mount boundary", errNoLetter, dir)
+			}
+			var pst unix.Stat_t
+			if err := unix.Lstat(p, &pst); err != nil {
 				return false, err
+			}
+			if pst.Dev == target.Dev {
+				orig, err := os.Lstat(p)
+				if err != nil {
+					return false, err
+				}
+				alt := filepath.Join(parent, swapCase(base))
+				other, err := os.Lstat(alt)
+				switch {
+				case err == nil:
+					return !os.SameFile(orig, other), nil
+				case errors.Is(err, fs.ErrNotExist):
+					return true, nil
+				default:
+					return false, err
+				}
 			}
 		}
-		parent := filepath.Dir(p)
 		if parent == p {
 			return false, fmt.Errorf("%w in %s", errNoLetter, dir)
+		}
+		var parentSt unix.Stat_t
+		if err := unix.Stat(parent, &parentSt); err != nil {
+			return false, err
+		}
+		if parentSt.Dev != target.Dev {
+			return false, fmt.Errorf("%w on the volume of %s without crossing its mount boundary", errNoLetter, dir)
 		}
 		p = parent
 	}

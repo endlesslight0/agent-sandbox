@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -30,19 +29,48 @@ var appleReservedDsts = []string{"/opt/agent-sandbox/bin", "/run/asb-files", "/r
 // AppleReservedDsts returns a copy of the Apple-only reserved guest paths.
 func AppleReservedDsts() []string { return slices.Clone(appleReservedDsts) }
 
+// guestPathAlias normalizes known guest path aliases before reserved-path
+// checks. On the Linux images /var/run is a symlink to /run, so a mount at
+// /var/run/asb shadows /run/asb/ready just as /run/asb does.
+func guestPathAlias(p string) string {
+	p = filepath.Clean(p)
+	if p == "/var/run" {
+		return "/run"
+	}
+	if rest, ok := strings.CutPrefix(p, "/var/run/"); ok {
+		return "/run/" + rest
+	}
+	return p
+}
+
 // checkReserved refuses a dst on, under or above a reserved path of goos.
 func checkReserved(goos, dst string) error {
 	rs := reservedDsts
 	if goos == "darwin" {
 		rs = append(slices.Clone(rs), appleReservedDsts...)
 	}
+	dst = guestPathAlias(dst)
 	// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
 	// shadows the reserved path too (a host dir on /run could hold a stale
 	// /run/asb/ready that lets a session start before the network rules).
 	for _, r := range rs {
-		if fspath.Overlap(dst, r) {
+		if fspath.Overlap(dst, guestPathAlias(r)) {
 			return fmt.Errorf("%s is reserved by agent-sandbox", r)
 		}
+	}
+	return nil
+}
+
+// checkMountPathChars refuses characters the engine's mount syntax cannot
+// express after expansion/resolution. On macOS '=' is also refused because
+// Apple container's --mount parser would split or misread it (lowering keeps
+// the same fail-closed check).
+func checkMountPathChars(p string) error {
+	if strings.ContainsAny(p, ":,") {
+		return fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", p)
+	}
+	if hostOS() == "darwin" && strings.Contains(p, "=") {
+		return fmt.Errorf("%q: '=' is not allowed in mount paths on macOS (Apple container's --mount syntax cannot express it)", p)
 	}
 	return nil
 }
@@ -54,8 +82,8 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 		return Mount{}, errors.New("src and dst are required")
 	}
 	for _, p := range []string{m.Src, m.Dst} {
-		if strings.ContainsAny(p, ":,") {
-			return Mount{}, fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", p)
+		if err := checkMountPathChars(p); err != nil {
+			return Mount{}, err
 		}
 	}
 	src, err := expandHome(m.Src, env.Home)
@@ -69,13 +97,13 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	// Canonical resolves the on-disk case and macOS firmlink aliases, so a
 	// protected path cannot be reached under another spelling.
 	real = fspath.Canonical(real)
-	if strings.ContainsAny(real, ":,") {
-		return Mount{}, fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", real)
+	if err := checkMountPathChars(real); err != nil {
+		return Mount{}, err
 	}
 	if err := checkSrc(real, !m.RO, env); err != nil {
 		return Mount{}, fmt.Errorf("src %q (resolves to %s): %w", m.Src, real, err)
 	}
-	if !m.RO && runtime.GOOS == "darwin" {
+	if !m.RO && hostOS() == "darwin" {
 		if fi, err := os.Stat(real); err == nil && !fi.IsDir() {
 			dir := filepath.Dir(real)
 			if err := checkShare(dir, env); err != nil {
@@ -87,10 +115,13 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	if err != nil {
 		return Mount{}, fmt.Errorf("dst %w", err)
 	}
-	dst = fspath.Canonical(dst)
-	if strings.ContainsAny(dst, ":,") {
-		return Mount{}, fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", dst)
+	if err := checkMountPathChars(dst); err != nil {
+		return Mount{}, err
 	}
+	// dst is a guest path: validate a canonicalized copy so host on-disk
+	// case or firmlink aliases cannot bypass reserved/protected checks, but
+	// return the clean expanded destination unchanged (the guest filesystem
+	// is case-sensitive).
 	if err := checkDst(dst, env); err != nil {
 		return Mount{}, fmt.Errorf("dst %q: %w", m.Dst, err)
 	}
@@ -118,7 +149,10 @@ func checkSrc(real string, rw bool, env Env) error {
 	if real == "/" || real == home {
 		return errors.New("mounting / or $HOME is not allowed")
 	}
-	if runtime.GOOS == "darwin" {
+	if fspath.Within(home, real) {
+		return fmt.Errorf("it contains $HOME (%s), which is protected", home)
+	}
+	if hostOS() == "darwin" {
 		if real == "/Volumes" {
 			return errors.New("/Volumes is protected; mount a volume's directory instead")
 		}
@@ -130,8 +164,12 @@ func checkSrc(real string, rw bool, env Env) error {
 		if !filepath.IsAbs(d) {
 			continue
 		}
-		if fspath.Within(real, fspath.Canonical(fspath.Real(d))) {
+		protected := fspath.Canonical(fspath.Real(d))
+		if fspath.Within(real, protected) {
 			return fmt.Errorf("%s is protected", d)
+		}
+		if fspath.Within(protected, real) {
+			return fmt.Errorf("it contains %s, which is protected", d)
 		}
 	}
 	for _, d := range []string{env.ProjectRoot, env.DataDir} {
@@ -148,9 +186,16 @@ func checkSrc(real string, rw bool, env Env) error {
 		}
 	}
 	if rw {
-		rel, err := filepath.Rel(home, real)
-		if err == nil && rel != ".." && !strings.HasPrefix(rel, "../") && strings.HasPrefix(rel, ".") {
-			return errors.New("read-write mounts of dotfiles or anything inside dot-directories under $HOME are not allowed")
+		// Every component below $HOME counts, not only the first: a
+		// dot-directory such as ~/notes/.hidden or ~/src/x/.aws is as
+		// sensitive as ~/.aws, and on Apple container a read-write file's
+		// whole folder is shared with the VM (checkShare).
+		if rel, err := filepath.Rel(home, real); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			for _, comp := range strings.Split(rel, string(filepath.Separator)) {
+				if strings.HasPrefix(comp, ".") {
+					return errors.New("read-write mounts of dotfiles or anything inside dot-directories under $HOME are not allowed")
+				}
+			}
 		}
 		for _, d := range env.PathDirs {
 			if !filepath.IsAbs(d) {
@@ -164,22 +209,19 @@ func checkSrc(real string, rw bool, env Env) error {
 	return nil
 }
 
+// CheckShare exposes the share-directory validation for the Apple lowering
+// path, which re-checks the directory it is about to share.
+func CheckShare(dir string, env Env) error { return checkShare(dir, env) }
+
 // checkShare decides whether dir may be shared read-write with an Apple
 // container VM for a read-write file mount (security-critical): it must pass
 // as a read-write directory mount, and it must not contain $HOME or any
 // protected path either, since the VM sees the whole folder.
 func checkShare(dir string, env Env) error {
 	dir = fspath.Canonical(dir)
-	if err := checkSrc(dir, true, env); err != nil {
-		return err
-	}
-	contained := append(deniedPaths(env), env.Home)
-	for _, d := range contained {
-		if filepath.IsAbs(d) && fspath.Within(fspath.Canonical(fspath.Real(d)), dir) {
-			return fmt.Errorf("it contains %s", d)
-		}
-	}
-	return nil
+	// checkSrc already refuses a directory containing $HOME or any protected
+	// path (canonicalized, including symlink and firmlink aliases).
+	return checkSrc(dir, true, env)
 }
 
 // deniedPaths are the host paths no mount may reach.
@@ -194,7 +236,7 @@ func deniedPaths(env Env) []string {
 		filepath.Join(env.DataHome, "containers"),
 		env.DataDir,
 	)
-	if runtime.GOOS == "darwin" {
+	if hostOS() == "darwin" {
 		// Keychains, cookies and Apple container's volume images (under
 		// Library/Application Support/com.apple.container), and the whole
 		// $TMPDIR subtree even when XDG_RUNTIME_DIR points elsewhere.
@@ -205,7 +247,9 @@ func deniedPaths(env Env) []string {
 
 func checkDst(dst string, env Env) error {
 	dst = fspath.Canonical(dst)
-	if dst == "/" || dst == fspath.Canonical(fspath.Real(env.Home)) {
+	home := fspath.Canonical(fspath.Real(env.Home))
+	rawHome := fspath.Canonical(filepath.Clean(env.Home))
+	if dst == "/" || dst == home || dst == rawHome {
 		return errors.New("must not replace / or the home volume")
 	}
 	if env.ProjectRoot != "" && fspath.Within(dst, fspath.Canonical(fspath.Real(env.ProjectRoot))) {
@@ -217,5 +261,5 @@ func checkDst(dst string, env Env) error {
 	if worktree.InVolumeDir(dst) {
 		return fmt.Errorf("must not shadow a worktree in %s", worktree.VolumeDirName)
 	}
-	return checkReserved(runtime.GOOS, dst)
+	return checkReserved(hostOS(), dst)
 }

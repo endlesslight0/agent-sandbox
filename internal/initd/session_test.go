@@ -32,6 +32,21 @@ func TestCheckSessionStatus(t *testing.T) {
 	if err := CheckSessionStatus([]byte(strings.Replace(goodSessionStatus, "Uid:\t502\t502\t502\t502", "Uid:\t0\t0\t0\t0", 1)), 0, 20); err == nil {
 		t.Error("root session uid accepted")
 	}
+	if err := CheckSessionStatus([]byte(goodSessionStatus), 502, 0); err == nil {
+		t.Error("requested gid 0 accepted")
+	}
+	if err := CheckSessionStatus([]byte(goodSessionStatus), 502, 21); err == nil {
+		t.Error("mismatched requested gid accepted")
+	}
+	// A process that actually started with gid 0 is rejected even if the
+	// requested gid was non-zero, and vice versa.
+	gidZero := strings.Replace(goodSessionStatus, "Gid:\t20\t20\t20\t20", "Gid:\t0\t0\t0\t0", 1)
+	if err := CheckSessionStatus([]byte(gidZero), 502, 20); err == nil {
+		t.Error("actual gid 0 accepted for requested gid 20")
+	}
+	if err := CheckSessionStatus([]byte(gidZero), 502, 0); err == nil {
+		t.Error("requested and actual gid 0 accepted")
+	}
 
 	cases := map[string]string{
 		"root uid":        strings.Replace(goodSessionStatus, "Uid:\t502\t502\t502\t502", "Uid:\t0\t0\t0\t0", 1),
@@ -47,6 +62,7 @@ func TestCheckSessionStatus(t *testing.T) {
 		"gid missing":     strings.Replace(goodSessionStatus, "Gid:\t20\t20\t20\t20\n", "", 1),
 		"groups extra":    strings.Replace(goodSessionStatus, "Groups:\t20", "Groups:\t0", 1),
 		"groups missing":  strings.Replace(goodSessionStatus, "Groups:\t20\n", "", 1),
+		"inheritable cap": strings.Replace(goodSessionStatus, "CapInh:\t0000000000000000", "CapInh:\t0000000000000001", 1),
 		"permitted cap":   strings.Replace(goodSessionStatus, "CapPrm:\t0000000000000000", "CapPrm:\t0000000000000001", 1),
 		"effective cap":   strings.Replace(goodSessionStatus, "CapEff:\t0000000000000000", "CapEff:\t0000000000000002", 1),
 		"ambient cap":     strings.Replace(goodSessionStatus, "CapAmb:\t0000000000000000", "CapAmb:\t0000000000000004", 1),

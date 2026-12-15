@@ -83,6 +83,8 @@ func TestReadEnvFileRejectsReservedNames(t *testing.T) {
 		"HOME", "PATH", "USER", "GIT_CONFIG_COUNT", "HTTP_PROXY", "HTTPS_PROXY",
 		"http_proxy", "https_proxy", "NO_PROXY", "no_proxy",
 		"GOMODCACHE", "GOCACHE", "npm_config_cache", "PIP_CACHE_DIR",
+		"TERM", "COLORTERM", "LANG", "ZELLIJ",
+		"DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 	}
 	for _, name := range reserved {
 		path := writeEnv(t, "GOOD=1\n"+name+"=SECRETVALUE\n")

@@ -1,7 +1,7 @@
 // Package applecontainer is a thin wrapper around Apple's `container` CLI
-// (macOS 26+, Apple silicon, one lightweight VM per container). It
-// implements engine.Engine; the argv builders and mount lowering live in
-// lower.go so they stay pure and golden-testable.
+// (macOS 26+, Apple silicon, one lightweight VM per container; spec 12.1,
+// 12.3, 12.5). It implements engine.Engine; the argv builders and mount
+// lowering live in lower.go so they stay pure and golden-testable.
 package applecontainer
 
 import (
@@ -48,6 +48,16 @@ var _ engine.Engine = Client{}
 
 // Name implements engine.Engine.
 func (c Client) Name() string { return "container" }
+
+// RetriesExecOn125 implements engine.Engine: Apple's CLI passes a command's
+// own exit code through unchanged and never uses 125 for a stopped/missing
+// container, so an exit 125 must not be retried.
+func (c Client) RetriesExecOn125() bool { return false }
+
+// ContainerIDsAreNames implements engine.Engine: Apple container IDs are
+// full container names such as asb-<project-id>-<name>, so truncating them
+// would collide between sandboxes of one project.
+func (c Client) ContainerIDsAreNames() bool { return true }
 
 func (c Client) hostOS() string {
 	if c.HostOS != "" {
@@ -183,7 +193,10 @@ type containerJSON struct {
 	Configuration struct {
 		Labels map[string]string `json:"labels"`
 		Image  struct {
-			Reference string `json:"reference"`
+			Reference  string `json:"reference"`
+			Descriptor struct {
+				Digest string `json:"digest"`
+			} `json:"descriptor"`
 		} `json:"image"`
 		Mounts []struct {
 			Destination string `json:"destination"`
@@ -263,11 +276,19 @@ func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]e
 	return out, nil
 }
 
+// exitLogTail bounds how much of a stopped container's log exitFromLogs
+// keeps in memory. _init's exit line is the last thing PID 1 writes, so the
+// tail holds it; the rest of the log is under the sandbox's control (an
+// allowlist sandbox can make the proxy log a denial line per request) and is
+// never read whole into host memory.
+const exitLogTail = 64 << 10
+
 // exitFromLogs reads a stopped container's exit code from _init's last log
-// line (initd.ExitMarker): Apple's CLI does not report it. Without the line
-// (_init was killed) or the logs, the code is engine.ExitUnknown.
+// line (initd.ExitMarker): Apple's CLI does not report it. Only the last
+// exitLogTail bytes of the log are kept. Without the line (_init was killed)
+// or the logs, the code is engine.ExitUnknown.
 func (c Client) exitFromLogs(ctx context.Context, id string) int {
-	logs, err := c.R.Output(ctx, "logs", id)
+	logs, err := c.R.OutputTail(ctx, exitLogTail, "logs", id)
 	if err != nil {
 		return engine.ExitUnknown
 	}
@@ -311,7 +332,7 @@ func (c Client) ImageRemove(ctx context.Context, ref string) error {
 		return err
 	}
 	for _, im := range ims {
-		if (im.ID == ref || slices.Contains(im.RepoTags, ref)) && im.Containers > 0 {
+		if (normalizeImageID(im.ID) == normalizeImageID(ref) || slices.Contains(im.RepoTags, ref)) && im.Containers > 0 {
 			return fmt.Errorf("image %s is in use by %d container(s); remove them first", ref, im.Containers)
 		}
 	}
@@ -319,26 +340,45 @@ func (c Client) ImageRemove(ctx context.Context, ref string) error {
 	return err
 }
 
-// ImageTags implements engine.Engine: every name with this image ID. No
-// names means a newer build took them over.
+// ImageTags implements engine.Engine: every real tag name with this image ID,
+// skipping empty and <none> placeholders. No names means a newer build took
+// the tag over or the image is untagged.
 func (c Client) ImageTags(ctx context.Context, id string) ([]string, error) {
 	var ims []imageJSON
 	if err := c.listJSON(ctx, []string{"image", "list", "--format", "json"}, &ims); err != nil {
 		return nil, err
 	}
-	var tags []string
+	tags := []string{}
 	for _, im := range ims {
-		if im.ID == id {
-			tags = append(tags, im.Configuration.Name)
+		if normalizeImageID(im.ID) != normalizeImageID(id) {
+			continue
 		}
+		name := im.Configuration.Name
+		if !validImageTagName(name) {
+			continue
+		}
+		tags = append(tags, name)
 	}
 	return tags, nil
 }
 
 // ListImages implements engine.Engine. The CLI lists one entry per tag, so
 // an image with several tags appears several times; Containers counts the
-// containers using the image, any state: a container may reference another
-// tag of the same image ID, or carry the image ID label.
+// containers using the image, any state: by the container's parsed
+// configuration.image.descriptor.digest matched to image IDs (sha256
+// normalized), falling back to the image ID label and reference/tag matching.
+// normalizeImageID strips the sha256: prefix so container image descriptors
+// and image list IDs compare equal.
+func normalizeImageID(id string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "sha256:")
+}
+
+// validImageTagName reports whether name is a real image tag name rather than
+// an empty or <none> placeholder (including repo:<none>).
+func validImageTagName(name string) bool {
+	return name != "" && !strings.EqualFold(name, "<none>") && !strings.HasSuffix(strings.ToLower(name), ":<none>")
+}
+
 func (c Client) ListImages(ctx context.Context) ([]engine.Image, error) {
 	var ims []imageJSON
 	if err := c.listJSON(ctx, []string{"image", "list", "--format", "json"}, &ims); err != nil {
@@ -351,29 +391,37 @@ func (c Client) ListImages(ctx context.Context) ([]engine.Image, error) {
 	refsByID := map[string]map[string]bool{}
 	ids := map[string]bool{}
 	for _, im := range ims {
-		ids[im.ID] = true
-		if refsByID[im.ID] == nil {
-			refsByID[im.ID] = map[string]bool{}
+		key := normalizeImageID(im.ID)
+		ids[key] = true
+		if refsByID[key] == nil {
+			refsByID[key] = map[string]bool{}
 		}
-		if im.Configuration.Name != "" {
-			refsByID[im.ID][im.Configuration.Name] = true
+		if validImageTagName(im.Configuration.Name) {
+			refsByID[key][im.Configuration.Name] = true
 		}
 	}
 	counts := map[string]int{}
 	for _, cj := range cs {
+		// A container's descriptor digest identifies the image it actually
+		// runs even after its tag has moved to a newer image, so it takes
+		// precedence over the reference/tag fallback.
+		if digest := normalizeImageID(cj.Configuration.Image.Descriptor.Digest); digest != "" && ids[digest] {
+			counts[digest]++
+			continue
+		}
 		used := map[string]bool{}
-		if id := cj.Configuration.Labels[labels.ImageID]; id != "" {
-			if ids[id] {
-				used[id] = true
-			}
+		if id := normalizeImageID(cj.Configuration.Labels[labels.ImageID]); id != "" && ids[id] {
+			used[id] = true
 		}
 		ref := cj.Configuration.Image.Reference
-		if ids[ref] {
-			used[ref] = true
-		}
-		for id, refs := range refsByID {
-			if refs[ref] {
-				used[id] = true
+		if validImageTagName(ref) {
+			if key := normalizeImageID(ref); key != "" && ids[key] {
+				used[key] = true
+			}
+			for id, refs := range refsByID {
+				if refs[ref] {
+					used[id] = true
+				}
 			}
 		}
 		for id := range used {
@@ -382,9 +430,14 @@ func (c Client) ListImages(ctx context.Context) ([]engine.Image, error) {
 	}
 	out := make([]engine.Image, len(ims))
 	for i, im := range ims {
+		var repoTags []string
+		name := im.Configuration.Name
+		if validImageTagName(name) {
+			repoTags = []string{name}
+		}
 		out[i] = engine.Image{
-			ID: im.ID, RepoTags: []string{im.Configuration.Name},
-			Labels: im.labels(), Containers: counts[im.ID],
+			ID: im.ID, RepoTags: repoTags,
+			Labels: im.labels(), Containers: counts[normalizeImageID(im.ID)],
 		}
 	}
 	return out, nil
@@ -430,8 +483,12 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 // InitVolume implements engine.Engine. The one-shot script checks the marker
 // itself, so an already-initialized volume is left untouched and an
 // interrupted initialization is retried on the next start.
-func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string) error {
-	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, l)})
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string, existing bool) error {
+	args, err := VolumeInitArgs(volume, uid, gid, image, seedDir, existing, l)
+	if err != nil {
+		return err
+	}
+	return c.Run(ctx, engine.RunSpec{Args: args})
 }
 
 // CopyVolumeToDir implements engine.Engine with the labelled one-shot helper
@@ -520,17 +577,47 @@ func (c Client) Exec(ctx context.Context, stdio engine.Stdio, spec engine.ExecSp
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
 	code, cerr := engine.ExitCode(ctx, err)
-	if cerr == nil && code == 1 {
-		var ee *engine.ExitError
-		if errors.As(err, &ee) {
-			low := strings.ToLower(ee.Stderr)
-			if strings.Contains(low, "container") &&
-				(strings.Contains(low, "is not running") || strings.Contains(low, "not found")) {
-				return 125, nil
-			}
-		}
+	if cerr == nil && code == 1 && (isNotFound(err, "container") || isContainerNotRunning(err)) {
+		return 125, nil
 	}
 	return code, cerr
+}
+
+// isContainerNotRunning reports the CLI's exit-1 "container <name> is not
+// running" diagnostic, excluding non-object names such as "helper".
+func isContainerNotRunning(err error) bool {
+	var ee *engine.ExitError
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(diagnosticText(ee), "container ")
+	if !ok {
+		return false
+	}
+	i := strings.Index(rest, " is not running")
+	if i <= 0 {
+		return false
+	}
+	tail := rest[i+len(" is not running"):]
+	if tail != "" && !strings.HasPrefix(tail, ":") && !strings.HasPrefix(tail, " ") {
+		return false
+	}
+	name := strings.TrimSpace(rest[:i])
+	return name != "" && !nonObjectName(name)
+}
+
+// diagnosticText normalizes a CLI exit-error diagnostic for structured
+// parsing: lower-cased with the optional "Error:" and "get failed:" prefixes
+// removed.
+func diagnosticText(ee *engine.ExitError) string {
+	low := strings.ToLower(strings.TrimSpace(ee.Stderr))
+	if rest, ok := strings.CutPrefix(low, "error:"); ok {
+		low = strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(low, "get failed:"); ok {
+		low = strings.TrimSpace(rest)
+	}
+	return low
 }
 
 // Stop implements engine.Engine. A missing container is not an error.
@@ -556,20 +643,55 @@ func ignoreNotFound(err error, kind string) error {
 
 // isNotFound reports whether err is the CLI's exit-1 "not found" diagnostic
 // for the given object kind ("image", "volume", "network" or "container").
-// Other exit codes, or unrelated "not found" messages (a missing config file,
+// Only the diagnostic shape "Error: <kind> [name] not found[: name]" counts;
+// other exit codes, or unrelated "not found" messages (a missing config file,
 // helper or wrapper error), are not a missing object.
 func isNotFound(err error, kind string) bool {
 	var ee *engine.ExitError
 	if !errors.As(err, &ee) || ee.Code != 1 {
 		return false
 	}
-	low := strings.ToLower(ee.Stderr)
-	i := strings.Index(low, kind+" ")
-	if i < 0 {
+	low := diagnosticText(ee)
+	kind = strings.ToLower(kind)
+	if !strings.HasPrefix(low, kind) {
 		return false
 	}
-	j := strings.Index(low, "not found")
-	return j > i
+	after := low[len(kind):]
+	if after == "" || (after[0] != ' ' && after[0] != '\t') {
+		return false
+	}
+	rest := strings.TrimSpace(after)
+	if notFoundTail(rest) {
+		return true
+	}
+	// The CLI may name the object between the kind and "not found":
+	// "container c not found". Exactly one name token is allowed, so
+	// "image config file not found" is not mistaken for a missing image.
+	name, tail, ok := strings.Cut(rest, " ")
+	if !ok || name == "" || nonObjectName(name) {
+		return false
+	}
+	return notFoundTail(strings.TrimSpace(tail))
+}
+
+// nonObjectName reports words that can follow the kind in a CLI diagnostic
+// without naming an object, so "<kind> helper not found" (or a config/file
+// diagnostic) is never mistaken for a missing object.
+func nonObjectName(name string) bool {
+	switch name {
+	case "helper", "config", "file", "binary", "blob", "plugin":
+		return true
+	}
+	return false
+}
+
+func notFoundTail(s string) bool {
+	const nf = "not found"
+	if !strings.HasPrefix(s, nf) {
+		return false
+	}
+	rest := strings.TrimSpace(s[len(nf):])
+	return rest == "" || (strings.HasPrefix(rest, ":") && strings.TrimSpace(rest[1:]) != "")
 }
 
 // Logs implements engine.Engine.
@@ -652,11 +774,14 @@ func (c Client) networkOutput(ctx context.Context, args ...string) ([]byte, erro
 
 // networkTimeoutError explains a hung `container network` call. Every
 // subcommand but list ends in the name of the one network it works on, which
-// names the helper to restart.
+// names the helper to restart; list has no single network, so it names the
+// launchctl command generically.
 func networkTimeoutError(args []string) error {
 	if args[0] == "list" {
 		return fmt.Errorf("`container network list` did not finish in %s: Apple's network helpers may be wedged; "+
-			"try `container system stop` and `container system start`, then retry", networkTimeout)
+			"find the stuck helper with `launchctl list | grep container-network-vmnet` and remove it with "+
+			"`launchctl bootout gui/%d/<label>` (or `container system stop` and `container system start`), then retry",
+			networkTimeout, os.Getuid())
 	}
 	return fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
 		"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
@@ -694,16 +819,83 @@ func (c Client) listNetworks(ctx context.Context) ([]networkJSON, error) {
 	return ns, nil
 }
 
+// validateNetworkOwnership refuses a same-named network that is not an
+// agent-sandbox network of this sandbox (managed plus matching labels such as
+// project ID/name), so an unlabelled or foreign network is never joined,
+// reused or deleted.
+func validateNetworkOwnership(n networkJSON, name string, want map[string]string) error {
+	if !labels.IsOwned(n.Configuration.Labels) {
+		return fmt.Errorf("network %s exists but is not an agent-sandbox network; refusing to use or remove it", name)
+	}
+	if !matches(n.Configuration.Labels, want) {
+		return fmt.Errorf("network %s exists but does not have this sandbox's labels; refusing to use or remove it", name)
+	}
+	return nil
+}
+
+// requireCompleteNetworkLabels refuses expectations that do not carry the
+// complete labels.Network set: managed value plus non-empty project root,
+// project ID and sandbox name.
+func requireCompleteNetworkLabels(want map[string]string) error {
+	if !labels.IsOwned(want) || want[labels.Project] == "" || want[labels.ProjectID] == "" || want[labels.Name] == "" {
+		return errors.New("expected agent-sandbox network labels are incomplete (managed, project root, project ID and sandbox name are required)")
+	}
+	return nil
+}
+
+// cleanupCreatedNetwork removes a network this call created after a later
+// step failed, using a non-cancelled context so a cancelled start still
+// cleans up. NetworkRemove re-inspects and re-validates full ownership before
+// deleting, so a swapped or foreign network is refused rather than removed.
+func (c Client) cleanupCreatedNetwork(ctx context.Context, name string, want map[string]string, created bool, cause error) error {
+	if !created {
+		return cause
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), networkTimeout)
+	defer cancel()
+	if err := c.NetworkRemove(cleanupCtx, name, want); err != nil {
+		return errors.Join(cause, fmt.Errorf("removing network %s created by this start: %w", name, err))
+	}
+	return cause
+}
+
+// parallel create outcomes: an already-existing or pending network belongs to
+// another invocation (or may still be being created by one), so it is adopted
+// only after inspect proves it carries our labels. Any other create error may
+// have committed and is probed with a non-cancelled context.
+func parallelCreateError(err error) (pending, parallel bool) {
+	if err == nil {
+		return false, false
+	}
+	msg := err.Error()
+	var ee *engine.ExitError
+	if errors.As(err, &ee) {
+		msg = ee.Stderr
+	}
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "has a pending operation") {
+		return true, true
+	}
+	if strings.Contains(low, "already exists") {
+		return false, true
+	}
+	return false, false
+}
+
 // EnsureNetwork implements engine.Engine.
-func (c Client) EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, error) {
+func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]string) (string, bool, error) {
+	if err := requireCompleteNetworkLabels(want); err != nil {
+		return "", false, fmt.Errorf("network %s: refusing to ensure a network: %w", name, err)
+	}
 	n, ok, err := c.inspectNetwork(ctx, name)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
+	created := false
 	if !ok {
 		all, err := c.listNetworks(ctx)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		inPool := 0
 		for _, n := range all {
@@ -712,54 +904,96 @@ func (c Client) EnsureNetwork(ctx context.Context, name string, labels map[strin
 			}
 		}
 		if inPool >= vmnetPoolSize {
-			return "", fmt.Errorf("the Apple container network pool is full (%d networks in %s); "+
+			return "", false, fmt.Errorf("the Apple container network pool is full (%d networks in %s); "+
 				"remove unused sandboxes with `agent-sandbox prune` or `agent-sandbox stop`", inPool, vmnetPool)
 		}
 		args := []string{"create"}
-		for _, k := range slices.Sorted(maps.Keys(labels)) {
-			args = append(args, "--label", k+"="+labels[k])
+		for _, k := range slices.Sorted(maps.Keys(want)) {
+			args = append(args, "--label", k+"="+want[k])
 		}
 		_, createErr := c.networkOutput(ctx, append(args, name)...)
+		pending, parallel := parallelCreateError(createErr)
+		switch {
+		case createErr == nil:
+			created = true
+		case !parallel:
+			// The create may have committed before returning an error
+			// (cancellation, timeout or a lost response). Probe with a
+			// non-cancelled short context; if the network exists with our
+			// complete labels, report it as possibly created by this call
+			// with the original error. It is not deleted here: labels do
+			// not prove this call created it, so the caller removes it
+			// under the sandbox lock only when no container of the sandbox
+			// remains (spec 12.5).
+			original := fmt.Errorf("creating network %s: %w", name, createErr)
+			probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), networkTimeout)
+			probed, exists, perr := c.inspectNetwork(probeCtx, name)
+			cancel()
+			if perr != nil {
+				return "", false, errors.Join(original, fmt.Errorf("checking whether network %s was created: %w", name, perr))
+			}
+			if !exists {
+				return "", false, original
+			}
+			if verr := validateNetworkOwnership(probed, name, want); verr != nil {
+				return "", false, errors.Join(original, verr)
+			}
+			return "", true, original
+		}
 		// A parallel invocation may have created it first: then it exists.
 		// While that create is still running, ours fails with "pending
 		// operation" and inspect says "not found" for a moment longer.
-		pending := createErr != nil && strings.Contains(createErr.Error(), "has a pending operation")
 		deadline := time.Now().Add(networkSettle)
 		for {
 			if n, ok, err = c.inspectNetwork(ctx, name); err != nil {
-				return "", err
+				return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, err)
 			}
 			if ok || !pending || time.Now().After(deadline) {
 				break
 			}
 			select {
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, ctx.Err())
 			case <-time.After(networkPoll):
 			}
 		}
 		if !ok {
 			if createErr != nil {
-				return "", fmt.Errorf("creating network %s: %w", name, createErr)
+				return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, fmt.Errorf("creating network %s: %w", name, createErr))
 			}
-			return "", fmt.Errorf("network %s missing after create", name)
+			return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, fmt.Errorf("network %s missing after create", name))
 		}
+	}
+	if err := validateNetworkOwnership(n, name, want); err != nil {
+		return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, err)
 	}
 	gw, err := netip.ParseAddr(n.Status.IPv4Gateway)
 	if err != nil || !gw.Is4() {
-		return "", fmt.Errorf("network %s has no IPv4 gateway (%q)", name, n.Status.IPv4Gateway)
+		err = fmt.Errorf("network %s has no IPv4 gateway (%q)", name, n.Status.IPv4Gateway)
+		return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, err)
 	}
-	return gw.String(), nil
+	return gw.String(), created, nil
 }
 
 // NetworkRemove implements engine.Engine. Apple's delete exits 1 both for a
-// missing network and one still in use, so existence is checked first.
-func (c Client) NetworkRemove(ctx context.Context, name string) error {
-	if _, ok, err := c.inspectNetwork(ctx, name); err != nil || !ok {
+// missing network and one still in use, so expected labels, existence and
+// full ownership are checked first; an unlabelled network or one with another
+// sandbox's labels is never deleted. The expected labels are validated as the
+// complete labels.Network set (managed plus project root, project ID and
+// sandbox name) before inspecting anything.
+func (c Client) NetworkRemove(ctx context.Context, name string, want map[string]string) error {
+	if err := requireCompleteNetworkLabels(want); err != nil {
+		return fmt.Errorf("refusing to remove network %s: %w", name, err)
+	}
+	n, ok, err := c.inspectNetwork(ctx, name)
+	if err != nil || !ok {
 		return err
 	}
-	_, err := c.networkOutput(ctx, "delete", name)
-	return err
+	if err := validateNetworkOwnership(n, name, want); err != nil {
+		return err
+	}
+	_, err = c.networkOutput(ctx, "delete", name)
+	return ignoreNotFound(err, "network")
 }
 
 // ListNetworks implements engine.Engine. Apple's list has no --filter.

@@ -51,6 +51,7 @@ const (
 	Volume    Kind = "volume"
 	Image     Kind = "image"
 	Network   Kind = "network"   // an Apple container sandbox's own network
+	Staged    Kind = "staged"    // staged file copies (Apple) of a container that no longer exists
 	Trust     Kind = "trust"     // trust record: the approved snapshot and its hash
 	Findings  Kind = "findings"  // post-session scan findings
 	Worktrees Kind = "worktrees" // a project's worktree dir: listed, never removed
@@ -72,6 +73,9 @@ type Inventory struct {
 	Networks   []engine.Network   // every network matching labels.Owned (Apple container)
 	Images     []engine.Image     // every local image
 	Dirs       []Dir
+	// Staged are the container names that have staged file copies in the
+	// data dir (engine.ListStaged; Apple container only).
+	Staged []string
 }
 
 // Options select what to remove.
@@ -100,11 +104,15 @@ type Item struct {
 	// validated removal target; Ref is then its path.
 	HostVolume *volstore.Entry
 	Stale      *volstore.Stale
+	// NetworkLabels is the complete labels.Network set a Network item must
+	// carry before NetworkRemove may delete it. Networks with incomplete
+	// ownership metadata are kept instead.
+	NetworkLabels map[string]string
 }
 
 // Plan is the outcome of Make.
 type Plan struct {
-	Remove []Item // in removal order: containers, networks, volumes, images, state
+	Remove []Item // in removal order: containers, networks, staged copies, volumes, images, state
 	Keep   []Item // selected but staying, with a reason
 	// Unknown are project IDs whose root is not recorded on anything left
 	// of them. ScopeOrphaned cannot tell whether they still exist, so it
@@ -184,7 +192,49 @@ func Make(inv Inventory, o Options) Plan {
 			if !selected(id) || staying[n.Name] {
 				continue
 			}
-			p.Remove = append(p.Remove, item(Network, n.Name, n.Name, id))
+			it := item(Network, n.Name, n.Name, id)
+			root := roots[id]
+			sandboxName := n.Labels[labels.Name]
+			expected := labels.Network(project.Project{Root: root, ID: id}, sandboxName)
+			complete := root != "" && sandboxName != "" && project.ContainerName(id, sandboxName) == n.Name
+			for k, v := range expected {
+				if n.Labels[k] != v {
+					complete = false
+					break
+				}
+			}
+			if !complete {
+				it.Reason = "network labels are incomplete; not removing it"
+				p.Keep = append(p.Keep, it)
+				continue
+			}
+			it.NetworkLabels = expected
+			p.Remove = append(p.Remove, it)
+		}
+	}
+
+	// Staged file copies (Apple; they can hold a kubeconfig) of containers
+	// that no longer exist: a start killed between staging and container
+	// run, or a container removed outside agent-sandbox, leaves them behind.
+	// A listed container's copies go with it; those of an existing container
+	// stay with it (spec 2.5, 12.3).
+	if o.Containers {
+		exist := map[string]bool{}
+		for _, c := range inv.Containers {
+			exist[c.ID] = true
+			for _, n := range c.Names {
+				exist[n] = true
+			}
+		}
+		for _, name := range slices.Sorted(slices.Values(inv.Staged)) {
+			if exist[name] {
+				continue
+			}
+			id := stagedProjectID(name, roots, o.ProjectID)
+			if o.Scope != ScopeAll && !selected(id) {
+				continue
+			}
+			p.Remove = append(p.Remove, item(Staged, name, name, id))
 		}
 	}
 
@@ -353,6 +403,28 @@ func projectRoots(inv Inventory) map[string]string {
 		add(img.Labels)
 	}
 	return roots
+}
+
+// stagedProjectID returns the project ID of a staged copy directory named
+// after its container (project.ContainerName): the longest known project ID
+// (one with a recorded root, or the current project's) such that the name is
+// asb-<id>-<valid sandbox name>; "" if none matches.
+func stagedProjectID(name string, roots map[string]string, current string) string {
+	best := ""
+	try := func(id string) {
+		if id == "" || len(id) <= len(best) {
+			return
+		}
+		rest, ok := strings.CutPrefix(name, "asb-"+id+"-")
+		if ok && project.ValidateName(rest) == nil {
+			best = id
+		}
+	}
+	try(current)
+	for id := range roots {
+		try(id)
+	}
+	return best
 }
 
 // stopped reports whether a container in this state runs nothing, so

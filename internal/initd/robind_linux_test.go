@@ -3,12 +3,16 @@
 package initd
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestEnsureEmptyFile(t *testing.T) {
@@ -250,5 +254,87 @@ func TestEnsureEmptyFileSymlinkSwapNeverEscapes(t *testing.T) {
 		if ents, err := os.ReadDir(outside); err != nil || len(ents) != 0 {
 			t.Fatalf("created outside the home through a symlink: %v, %v", ents, err)
 		}
+	}
+}
+
+// Lock ancestor directories are created fd-relative no-follow when missing,
+// refusing symlinked or non-directory components.
+func TestEnsureBindDirCreatesMissingNoFollow(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "a", "b")
+	if err := ensureBindDir(target); err != nil {
+		t.Fatalf("ensureBindDir missing: %v", err)
+	}
+	if fi, err := os.Lstat(target); err != nil || !fi.IsDir() {
+		t.Fatalf("lock ancestor dir not created: %v, %v", fi, err)
+	}
+	if err := ensureBindDir(target); err != nil {
+		t.Errorf("ensureBindDir existing: %v", err)
+	}
+	outside := t.TempDir()
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBindDir(filepath.Join(link, "x")); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("symlinked lock ancestor parent = %v, want symlink refusal", err)
+	}
+	if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+		t.Errorf("created through symlink: %v", ents)
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBindDir(filepath.Join(file, "x")); err == nil {
+		t.Error("non-directory lock ancestor parent accepted")
+	}
+}
+
+// Renaming a parent directory of a read-only overlay would move the mount
+// with it and leave a writable path on the host (the original critical
+// bypass). With the ancestor lock applied, the parent is a mount point and
+// rename fails with EBUSY. Run in a private mount namespace via unshare.
+func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
+	if os.Getenv("ASB_MOUNT_LOCK_HELPER") == "1" {
+		base := t.TempDir()
+		claude := filepath.Join(base, ".claude")
+		hooks := filepath.Join(claude, "hooks")
+		if err := os.MkdirAll(hooks, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		settings := filepath.Join(claude, "settings.json")
+		if err := os.WriteFile(settings, []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyBinds([]string{hooks, settings}, nil, nil, nil, []string{claude}, nil); err != nil {
+			t.Fatalf("applyBinds: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = unix.Unmount(settings, unix.MNT_DETACH)
+			_ = unix.Unmount(hooks, unix.MNT_DETACH)
+			_ = unix.Unmount(claude, unix.MNT_DETACH)
+		})
+		if err := os.Rename(claude, filepath.Join(base, ".claude2")); !errors.Is(err, syscall.EBUSY) {
+			t.Fatalf("rename parent = %v, want EBUSY", err)
+		}
+		if _, err := os.Lstat(claude); err != nil {
+			t.Errorf("protected parent disappeared: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte("evil\n"), 0o755); !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.EACCES) {
+			t.Errorf("writing a new hook in the read-only directory = %v, want EROFS/EACCES", err)
+		}
+		if b, err := os.ReadFile(settings); err != nil || string(b) != "{}\n" {
+			t.Errorf("protected settings changed: %q, %v", b, err)
+		}
+		return
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		t.Skip("unshare unavailable")
+	}
+	cmd := exec.Command("unshare", "-rm", "--propagation", "private", os.Args[0], "-test.run=^TestApplyBindsLocksAncestorAgainstParentRename$")
+	cmd.Env = append(os.Environ(), "ASB_MOUNT_LOCK_HELPER=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mount-namespace helper failed: %v\n%s", err, out)
 	}
 }

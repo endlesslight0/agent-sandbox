@@ -111,7 +111,7 @@ func HooksPathsInside(cfg Config, root, home string) []string {
 			continue
 		}
 		rel, err := filepath.Rel(root, p)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
 			continue
 		}
 		out = append(out, rel)
@@ -136,7 +136,7 @@ func IncludesInside(cfg Config, root string) []string {
 			continue
 		}
 		rel, err := filepath.Rel(root, p)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
 			continue
 		}
 		out = append(out, rel)

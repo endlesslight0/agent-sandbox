@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"k8c.io/agent-sandbox/internal/hostfs"
 )
 
 func TestCanonicalCaseDarwin(t *testing.T) {
@@ -17,7 +19,7 @@ func TestCanonicalCaseDarwin(t *testing.T) {
 	if base, err = filepath.EvalSymlinks(base); err != nil {
 		t.Fatal(err)
 	}
-	if cs, err := CaseSensitive(base); err != nil {
+	if cs, err := hostfs.CaseSensitive(base); err != nil {
 		t.Fatal(err)
 	} else if cs {
 		t.Skip("home is on a case-sensitive volume")
@@ -39,6 +41,19 @@ func TestCanonicalCaseDarwin(t *testing.T) {
 	want := filepath.Join(dir, "Missing", "Child")
 	if got := Canonical(missing); got != want {
 		t.Errorf("Canonical(%q) = %q, want %q", missing, got, want)
+	}
+}
+
+func TestCanonicalDataVolumeRootAliasesDarwin(t *testing.T) {
+	for _, p := range []string{
+		"/System",
+		"/System/Volumes",
+		"/System/Volumes/Data",
+		"/system/volumes/data",
+	} {
+		if got := Canonical(p); got != "/" {
+			t.Errorf("Canonical(%q) = %q, want /", p, got)
+		}
 	}
 }
 

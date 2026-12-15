@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -44,6 +45,71 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 	return out, err
 }
 
+// OutputTail implements Runner. stdout and stderr stream through
+// TailBuffers, so the memory used is bounded by max however much the
+// command prints.
+func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return stdout.Bytes(), &ExitError{Command: c.command(), Args: args, Code: ee.ExitCode(), Stderr: string(stderr.Bytes())}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+// TailBuffer is an io.Writer that keeps only the last Max bytes written
+// (Max must be positive) in a buffer of at most 2*Max bytes. Once anything
+// was dropped, Bytes leaves out the first kept line, which may be partial,
+// so a cut line is never mistaken for a whole one.
+type TailBuffer struct {
+	Max       int
+	buf       []byte
+	truncated bool
+}
+
+// Write implements io.Writer; it never fails.
+func (t *TailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.buf == nil {
+		t.buf = make([]byte, 0, 2*t.Max)
+	}
+	if len(p) >= t.Max {
+		t.truncated = t.truncated || len(t.buf) > 0 || len(p) > t.Max
+		t.buf = append(t.buf[:0], p[len(p)-t.Max:]...)
+		return n, nil
+	}
+	if len(t.buf)+len(p) > 2*t.Max {
+		// Keep the last Max bytes; then len(buf)+len(p) < 2*Max.
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-t.Max:]...)
+		t.truncated = true
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+// Bytes returns a copy of the kept tail: at most Max bytes, without the
+// leading (possibly partial) line if anything was dropped.
+func (t *TailBuffer) Bytes() []byte {
+	b, truncated := t.buf, t.truncated
+	if len(b) > t.Max {
+		b, truncated = b[len(b)-t.Max:], true
+	}
+	if truncated {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			return nil
+		}
+		b = b[i+1:]
+	}
+	return bytes.Clone(b)
+}
+
 // Stream implements Runner. It is meant for long-running interactive
 // commands: SIGINT and SIGQUIT reach the child directly through the
 // terminal's process group, so the wrapper ignores them; SIGTERM and SIGHUP
@@ -52,7 +118,7 @@ func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
 	cmd := exec.Command(c.bin(), args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.In, s.Out, s.Err
 	if len(s.Env) > 0 {
-		cmd.Env = append(os.Environ(), s.Env...)
+		cmd.Env = mergeEnv(os.Environ(), s.Env)
 	}
 
 	sigs := make(chan os.Signal, 1)
@@ -84,6 +150,30 @@ func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
 		return -1, err
 	}
 	return 0, nil
+}
+
+// mergeEnv returns base with entries from over replacing same-named entries
+// instead of duplicating them, so a secret or wrapper value cannot be
+// shadowed by a host environment entry with the same name.
+func mergeEnv(base, over []string) []string {
+	out := make([]string, 0, len(base)+len(over))
+	index := make(map[string]int, len(base)+len(over))
+	add := func(kv string) {
+		key, _, _ := strings.Cut(kv, "=")
+		if i, ok := index[key]; ok {
+			out[i] = kv
+			return
+		}
+		index[key] = len(out)
+		out = append(out, kv)
+	}
+	for _, kv := range base {
+		add(kv)
+	}
+	for _, kv := range over {
+		add(kv)
+	}
+	return out
 }
 
 // ExitCode turns the result of Runner.Output into a probe's exit code: 0 on

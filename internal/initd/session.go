@@ -1,18 +1,25 @@
 package initd
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
 	"strconv"
 	"strings"
 )
 
-// parseIDLine parses the four ids of a Uid or Gid /proc status line.
-func parseIDLine(fields map[string]string, key string) ([]int, error) {
-	val, ok := fields[key]
+// require returns the trimmed value of key, or the standard missing-line error.
+func (s procStatus) require(key string) (string, error) {
+	val, ok := s.value(key)
 	if !ok {
-		return nil, fmt.Errorf("/proc/self/status has no %s line", key)
+		return "", fmt.Errorf("/proc/self/status has no %s line", key)
+	}
+	return val, nil
+}
+
+// parseIDLine parses the four ids of a Uid or Gid /proc status line.
+func parseIDLine(fields procStatus, key string) ([]int, error) {
+	val, err := fields.require(key)
+	if err != nil {
+		return nil, err
 	}
 	f := strings.Fields(val)
 	if len(f) != 4 {
@@ -29,33 +36,73 @@ func parseIDLine(fields map[string]string, key string) ([]int, error) {
 	return out, nil
 }
 
+// checkZeroCapabilities requires every listed capability set to be present
+// as a hexadecimal bitmap and zero.
+func checkZeroCapabilities(fields procStatus, keys ...string) error {
+	for _, key := range keys {
+		val, err := fields.require(key)
+		if err != nil {
+			return err
+		}
+		n, err := strconv.ParseUint(val, 16, 64)
+		if err != nil {
+			return fmt.Errorf("parsing %s %q: %w", key, val, err)
+		}
+		if n != 0 {
+			return fmt.Errorf("%s is %s, want 0", key, val)
+		}
+	}
+	return nil
+}
+
+func checkNoNewPrivs(fields procStatus) error {
+	val, err := fields.require("NoNewPrivs")
+	if err != nil {
+		return err
+	}
+	switch val {
+	case "1":
+		return nil
+	default:
+		return fmt.Errorf("NoNewPrivs is %s, want 1", val)
+	}
+}
+
+func checkSeccomp(fields procStatus) error {
+	val, err := fields.require("Seccomp")
+	if err != nil {
+		return err
+	}
+	switch val {
+	case "2": // SECCOMP_MODE_FILTER
+		return nil
+	default:
+		return fmt.Errorf("seccomp mode is %s, want 2 (filter)", val)
+	}
+}
+
 // CheckSessionStatus verifies the process state the `_session` shim requires
 // before it execs the agent: all four Uid fields are the requested non-root
 // session uid, all four Gid fields are the requested gid, there are no
-// supplementary groups other than that gid, no permitted/effective/ambient
-// capabilities, no_new_privs set, and a seccomp filter (podman's default
-// profile, which Apple container does not apply). Apple container has no
+// supplementary groups other than that gid, no inheritable/permitted/
+// effective/ambient capabilities, no_new_privs set, and a seccomp filter
+// (podman's default profile, which Apple container does not apply). Apple container has no
 // user namespace, so this is what stops a setuid-root binary from regaining
 // the sandbox's added capabilities (spec 4.3, 12.4).
 //
 // The bounding set may stay non-empty: dropping it needs CAP_SETPCAP, and
 // no_new_privs prevents any exec from gaining anything back.
 func CheckSessionStatus(status []byte, uid, gid int) error {
-	fields := map[string]string{}
-	sc := bufio.NewScanner(bytes.NewReader(status))
-	for sc.Scan() {
-		key, val, ok := strings.Cut(sc.Text(), ":")
-		if !ok {
-			continue
-		}
-		fields[key] = strings.TrimSpace(val)
-	}
-	if err := sc.Err(); err != nil {
+	fields, err := parseProcStatus(status)
+	if err != nil {
 		return err
 	}
 
-	if uid == 0 {
-		return fmt.Errorf("the session shim runs as root")
+	if uid <= 0 {
+		return fmt.Errorf("the requested session uid %d is not a valid non-root uid", uid)
+	}
+	if gid <= 0 {
+		return fmt.Errorf("the requested session gid %d is not a valid gid", gid)
 	}
 	uids, err := parseIDLine(fields, "Uid")
 	if err != nil {
@@ -75,9 +122,9 @@ func CheckSessionStatus(status []byte, uid, gid int) error {
 			return fmt.Errorf("gid field %d is %d, want %d", i, got, gid)
 		}
 	}
-	groupsVal, ok := fields["Groups"]
-	if !ok {
-		return fmt.Errorf("/proc/self/status has no Groups line")
+	groupsVal, err := fields.require("Groups")
+	if err != nil {
+		return err
 	}
 	for _, f := range strings.Fields(groupsVal) {
 		g, err := strconv.Atoi(f)
@@ -89,32 +136,11 @@ func CheckSessionStatus(status []byte, uid, gid int) error {
 		}
 	}
 
-	for _, key := range []string{"CapPrm", "CapEff", "CapAmb"} {
-		val, ok := fields[key]
-		if !ok {
-			return fmt.Errorf("/proc/self/status has no %s line", key)
-		}
-		n, err := strconv.ParseUint(val, 16, 64)
-		if err != nil {
-			return fmt.Errorf("parsing %s %q: %w", key, val, err)
-		}
-		if n != 0 {
-			return fmt.Errorf("%s is %s, want 0", key, val)
-		}
+	if err := checkZeroCapabilities(fields, "CapInh", "CapPrm", "CapEff", "CapAmb"); err != nil {
+		return err
 	}
-	switch fields["NoNewPrivs"] {
-	case "1":
-	case "":
-		return fmt.Errorf("/proc/self/status has no NoNewPrivs line")
-	default:
-		return fmt.Errorf("NoNewPrivs is %s, want 1", fields["NoNewPrivs"])
+	if err := checkNoNewPrivs(fields); err != nil {
+		return err
 	}
-	switch fields["Seccomp"] {
-	case "2": // SECCOMP_MODE_FILTER
-	case "":
-		return fmt.Errorf("/proc/self/status has no Seccomp line")
-	default:
-		return fmt.Errorf("seccomp mode is %s, want 2 (filter)", fields["Seccomp"])
-	}
-	return nil
+	return checkSeccomp(fields)
 }

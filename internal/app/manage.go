@@ -35,6 +35,20 @@ func shortID(id string) string {
 	return id
 }
 
+// sandboxContainers filters out one-shot volume helper containers (init and
+// migration), which carry the project labels but are not sandboxes (spec 2.1,
+// 3.5).
+func sandboxContainers(cs []engine.Container) []engine.Container {
+	out := make([]engine.Container, 0, len(cs))
+	for _, c := range cs {
+		if c.Labels[labels.VolumeName] != "" {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 // Status lists the sandboxes of this project, or of all projects, with
 // their volumes in the latter case (spec 2.3, 3.5).
 func Status(ctx context.Context, all bool, out io.Writer) error {
@@ -45,6 +59,10 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	if err := e.prepare(ctx); err != nil {
 		return err
 	}
+	return e.status(ctx, all, out)
+}
+
+func (e *env) status(ctx context.Context, all bool, out io.Writer) error {
 	filter := labels.Owned()
 	if !all {
 		filter[labels.ProjectID] = e.proj.ID
@@ -53,6 +71,7 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	cs = sandboxContainers(cs)
 	binHash := ""
 	if exe, err := executable(); err == nil {
 		binHash, _ = selfbin.HashForHost(exe)
@@ -79,8 +98,12 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 			if e.isStale(ctx, c, binHash) {
 				stale = "yes"
 			}
+			id := c.ID
+			if !e.pm.ContainerIDsAreNames() {
+				id = shortID(id)
+			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				c.Labels[labels.Name], shortID(c.ID), c.State, uptime, sessions, stale,
+				c.Labels[labels.Name], id, c.State, uptime, sessions, stale,
 				c.Labels[labels.GitMode], c.Labels[labels.Project])
 		}
 		if err := tw.Flush(); err != nil {
@@ -183,17 +206,29 @@ func Stop(ctx context.Context, name string, all bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	cs = sandboxContainers(cs)
 	if len(cs) == 0 {
 		fmt.Fprintln(out, "no sandbox to stop")
 		return nil
 	}
+	return e.stopContainers(ctx, cs, out)
+}
+
+// stopContainers stops every given container, collecting per-container
+// errors so one sandbox's cleanup failure does not leave the others running.
+func (e *env) stopContainers(ctx context.Context, cs []engine.Container, out io.Writer) error {
+	var errs []error
 	for _, c := range cs {
 		if err := e.stopContainer(ctx, c); err != nil {
-			return err
+			errs = append(errs, err)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
 		}
 		fmt.Fprintf(out, "stopped %s\n", c.Labels[labels.Name])
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
@@ -227,11 +262,23 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 		}
 	}
 	if gone {
-		if err := e.pm.NetworkRemove(ctx, name); err != nil {
+		if err := e.pm.NetworkRemove(ctx, name, containerNetworkLabels(c)); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// containerNetworkLabels returns the full labels.Network expectation for the
+// network named after c. Missing container labels stay empty so NetworkRemove
+// refuses to delete a network whose ownership cannot be proven.
+func containerNetworkLabels(c engine.Container) map[string]string {
+	return map[string]string{
+		labels.Managed:   labels.ManagedValue,
+		labels.Project:   c.Labels[labels.Project],
+		labels.ProjectID: c.Labels[labels.ProjectID],
+		labels.Name:      c.Labels[labels.Name],
+	}
 }
 
 // containerPresent reports whether a container with id or name still exists.
@@ -257,7 +304,7 @@ func WorktreeList(ctx context.Context, out io.Writer) error {
 	if err := e.prepare(ctx); err != nil {
 		return err
 	}
-	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, worktree.HostVolumes)
+	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, hostVolumes)
 	if err != nil {
 		return err
 	}
@@ -352,7 +399,7 @@ func WorktreeRm(ctx context.Context, name string, force, deleteBranch bool, out 
 	}
 
 	git := hostgit.Runner{}
-	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, worktree.HostVolumes)
+	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, hostVolumes)
 	if err != nil {
 		return err
 	}

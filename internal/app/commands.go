@@ -22,7 +22,7 @@ func Build(ctx context.Context, opts image.BuildOptions) error {
 		return err
 	}
 	defer release()
-	state, err := e.checkTrust()
+	state, err := e.checkTrust(ctx)
 	if err != nil {
 		return err
 	}
@@ -39,7 +39,7 @@ func Build(ctx context.Context, opts image.BuildOptions) error {
 
 // Trust shows the project's .agent-sandbox/ against the last approved
 // snapshot and asks for approval (spec 3.4).
-func Trust(_ context.Context) error {
+func Trust(ctx context.Context) error {
 	e, err := resolve()
 	if err != nil {
 		return err
@@ -66,7 +66,7 @@ func Trust(_ context.Context) error {
 	if !interactive() {
 		return fmt.Errorf("approving %s needs a terminal", dir)
 	}
-	ok, err := trust.Prompt(c, e.proj.Root, os.Stdin, os.Stderr)
+	ok, err := trust.PromptContext(ctx, c, e.proj.Root, e.trustPromptContext(), os.Stdin, os.Stderr)
 	if err != nil {
 		return err
 	}

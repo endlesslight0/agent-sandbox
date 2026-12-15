@@ -89,6 +89,19 @@ func (s *Sandbox) Ensure(ctx context.Context) error {
 	return nil
 }
 
+// EnsureHeld is Ensure for a caller that already holds the sandbox lock
+// (<LockDir>/<Container>.lock) and, if PruneLock is set, the prune lock
+// shared. It takes neither: Apple starts hold the sandbox lock from the
+// network ensure through the container start, so a concurrent failed start's
+// network cleanup cannot remove the network in between (spec 12.5).
+func (s *Sandbox) EnsureHeld(ctx context.Context) error {
+	if err := s.ensure(ctx); err != nil {
+		return err
+	}
+	s.ensured = true
+	return nil
+}
+
 // Exec ensures the container runs and execs execArgv (ExecArgs) in it,
 // returning the session's exit code. If the container vanished between the
 // check and the exec (it went idle), it is started again and the exec
@@ -111,11 +124,15 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 		return code, err
 	}
 	// 125 is podman's own failure code. Retry only if the container is gone.
-	// Apple's CLI never uses it for this: exec on a stopped or missing
-	// container exits 1 (verified on 1.7.1), which cannot be told from the
-	// command's own exit 1, and retrying that could run the command twice.
-	// So on Apple a lost idle race surfaces as the CLI's error and the user
-	// runs the command again (spec 2.4, 12.3).
+	// Other engines (Apple container) pass a command's own exit code through
+	// unchanged, so a command exiting 125 must never be retried there. Apple's
+	// CLI also never uses 125 for a stopped/missing container: exec exits 1
+	// (verified on 1.7.1), which cannot be told from the command's own exit 1,
+	// and retrying could run the command twice. A lost idle race surfaces as
+	// the CLI's error and the user runs the command again (spec 2.4, 12.3).
+	if !s.Engine.RetriesExecOn125() {
+		return code, nil
+	}
 	running, err := s.running(ctx)
 	if err != nil || running {
 		return code, nil
@@ -155,6 +172,7 @@ reuse:
 			continue
 		}
 		var reason string
+		var warnStale bool
 		switch mode := c.Labels[labels.GitMode]; {
 		case s.GitMode != "" && mode != s.GitMode:
 			if s.GitOverride {
@@ -170,35 +188,32 @@ reuse:
 			}
 			reason = "it was started with a different configuration"
 		case s.stale(c):
-			if !s.Replace {
+			if s.Replace {
+				reason = "it runs an older image or agent-sandbox binary"
+			} else {
 				// Used anyway: an older image or binary enforces the same policy.
-				fmt.Fprintf(s.Log, "agent-sandbox: the sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n %s' or --replace to pick up the new one\n", c.Labels[labels.Name])
-				if err := s.waitReady(ctx, false); errors.Is(err, errReusedGone) {
-					fmt.Fprintln(s.Log, "agent-sandbox: the reused sandbox stopped before it was ready; starting it again")
-					cs, err = s.Engine.ListContainers(ctx, s.Lookup)
-					if err != nil {
-						return err
-					}
-					break reuse
-				} else {
-					return err
-				}
+				warnStale = true
 			}
-			reason = "it runs an older image or agent-sandbox binary"
-		default:
+		}
+		if warnStale {
+			fmt.Fprintf(s.Log, "agent-sandbox: the sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n %s' or --replace to pick up the new one\n", c.Labels[labels.Name])
+		}
+		if reason == "" {
 			// The container may still be starting: a previous invocation can
 			// have been interrupted before _init finished its setup. Never
 			// reuse it until the ready check proves setup completed.
-			if err := s.waitReady(ctx, false); errors.Is(err, errReusedGone) {
-				fmt.Fprintln(s.Log, "agent-sandbox: the reused sandbox stopped before it was ready; starting it again")
-				cs, err = s.Engine.ListContainers(ctx, s.Lookup)
-				if err != nil {
-					return err
-				}
-				break reuse
-			} else {
+			retry, err := s.waitReused(ctx)
+			if err != nil {
 				return err
 			}
+			if !retry {
+				return nil
+			}
+			cs, err = s.Engine.ListContainers(ctx, s.Lookup)
+			if err != nil {
+				return err
+			}
+			break reuse
 		}
 		fmt.Fprintf(s.Log, "agent-sandbox: replacing the running sandbox (%s); its sessions end\n", reason)
 		if err := s.Engine.Stop(ctx, c.ID, 10); err != nil {
@@ -242,15 +257,26 @@ reuse:
 		// Staged copies can hold config mounts (a kubeconfig); a failed start
 		// must not leave them behind. If the context was cancelled (Ctrl-C),
 		// also remove a container the runtime may already have created.
-		s.removeStaged()
 		if ctx.Err() != nil {
-			if rerr := s.Engine.Remove(context.WithoutCancel(ctx), s.Container); rerr != nil {
-				fmt.Fprintf(s.Log, "agent-sandbox: removing the cancelled start: %v\n", rerr)
-			}
+			s.removeCancelledStart(ctx)
+		} else {
+			s.removeStaged()
 		}
 		return fmt.Errorf("starting the sandbox: %w", err)
 	}
 	return s.waitReady(ctx, true)
+}
+
+// waitReused waits for a running container to be ready. It returns
+// retry=true when the container stopped before ready, so ensure lists
+// containers again and starts fresh; otherwise it returns the wait result.
+func (s *Sandbox) waitReused(ctx context.Context) (retry bool, err error) {
+	err = s.waitReady(ctx, false)
+	if !errors.Is(err, errReusedGone) {
+		return false, err
+	}
+	fmt.Fprintln(s.Log, "agent-sandbox: the reused sandbox stopped before it was ready; starting it again")
+	return true, nil
 }
 
 // waitReady polls for _init's ready file. For a freshly started container,
@@ -271,11 +297,7 @@ func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 	// its sessions and mounts may still need it.
 	cancelCleanup := func() error {
 		if fresh {
-			cleanupCtx := context.WithoutCancel(ctx)
-			if err := s.Engine.Remove(cleanupCtx, s.Container); err != nil {
-				fmt.Fprintf(s.Log, "agent-sandbox: removing the cancelled start: %v\n", err)
-			}
-			s.removeStaged()
+			s.removeCancelledStart(ctx)
 		}
 		return ctx.Err()
 	}
@@ -291,6 +313,9 @@ func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 			if ctx.Err() != nil {
 				return cancelCleanup()
 			}
+			if fresh {
+				return s.failStart(ctx, "the ready check failed", err)
+			}
 			return err
 		}
 		if code == 0 {
@@ -302,23 +327,34 @@ func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 				if ctx.Err() != nil {
 					return cancelCleanup()
 				}
+				if fresh {
+					return s.failStart(ctx, "checking whether the sandbox is still running", err)
+				}
 				return err
 			}
 			if !running {
 				if !fresh {
 					return errReusedGone
 				}
-				return s.failStart(ctx, "the sandbox exited during startup")
+				return s.failStart(ctx, "the sandbox exited during startup", nil)
 			}
 		}
 		if time.Now().After(deadline) {
+			if ctx.Err() != nil {
+				return cancelCleanup()
+			}
 			if !fresh {
-				if n, err := s.Engine.SessionCount(ctx, s.Container); err == nil && n > 0 {
+				n, err := s.Engine.SessionCount(ctx, s.Container)
+				if err != nil {
+					fmt.Fprintf(s.Log, "agent-sandbox: the running sandbox did not become ready within %v and its session count could not be read (%v); not removing it\n", timeout, err)
+					return fmt.Errorf("the sandbox did not become ready within %v; cannot count sessions: %w", timeout, err)
+				}
+				if n > 0 {
 					fmt.Fprintf(s.Log, "agent-sandbox: the running sandbox has %d active session(s) but did not become ready within %v; not removing it\n", n, timeout)
 					return fmt.Errorf("the sandbox did not become ready within %v", timeout)
 				}
 			}
-			return s.failStart(ctx, fmt.Sprintf("the sandbox did not become ready within %v", timeout))
+			return s.failStart(ctx, fmt.Sprintf("the sandbox did not become ready within %v", timeout), nil)
 		}
 		select {
 		case <-ctx.Done():
@@ -328,15 +364,37 @@ func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 	}
 }
 
-func (s *Sandbox) failStart(ctx context.Context, msg string) error {
-	fmt.Fprintf(s.Log, "agent-sandbox: %s; its logs:\n", msg)
-	if err := s.Engine.Logs(ctx, s.Container, s.Log); err != nil {
-		fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
-	}
-	if err := s.Engine.Remove(ctx, s.Container); err != nil {
-		fmt.Fprintf(s.Log, "agent-sandbox: removing the failed sandbox: %v\n", err)
+// removeForCleanup removes a container this start created, using a
+// non-cancelled context, and then removes its staged copies. Staged copies
+// are removed even when container removal fails: they can hold config mounts.
+func (s *Sandbox) removeForCleanup(ctx context.Context, description string) {
+	if err := s.Engine.Remove(context.WithoutCancel(ctx), s.Container); err != nil {
+		fmt.Fprintf(s.Log, "agent-sandbox: %s: %v\n", description, err)
 	}
 	s.removeStaged()
+}
+
+func (s *Sandbox) removeCancelledStart(ctx context.Context) {
+	s.removeForCleanup(ctx, "removing the cancelled start")
+}
+
+func (s *Sandbox) failStart(ctx context.Context, msg string, cause error) error {
+	// A failed fresh start is cleaned up even if the wait context was
+	// cancelled or nearly expired; never abandon the container or staged
+	// copies because of a cancelled context.
+	cleanupCtx := context.WithoutCancel(ctx)
+	if cause != nil {
+		fmt.Fprintf(s.Log, "agent-sandbox: %s: %v; its logs:\n", msg, cause)
+	} else {
+		fmt.Fprintf(s.Log, "agent-sandbox: %s; its logs:\n", msg)
+	}
+	if err := s.Engine.Logs(cleanupCtx, s.Container, s.Log); err != nil {
+		fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
+	}
+	s.removeForCleanup(ctx, "removing the failed sandbox")
+	if cause != nil {
+		return fmt.Errorf("%s: %w", msg, cause)
+	}
 	return errors.New(msg)
 }
 
@@ -416,7 +474,7 @@ func (s *Sandbox) ensureRuntimeVolume(ctx context.Context, v mounts.Volume) erro
 	if err := s.removeVolumeHelpers(ctx, v.Name); err != nil {
 		return s.failedVolumeInit(ctx, v.Name, created, err)
 	}
-	if err := s.initVolume(ctx, v); err != nil {
+	if err := s.initVolume(ctx, v, created); err != nil {
 		return s.failedVolumeInit(ctx, v.Name, created, err)
 	}
 	return nil
@@ -426,12 +484,17 @@ func (s *Sandbox) ensureRuntimeVolume(ctx context.Context, v mounts.Volume) erro
 // by this invocation is removed, and without --force; a pre-existing volume
 // is left intact so state (and other running sandboxes using it) survives.
 func (s *Sandbox) failedVolumeInit(ctx context.Context, volume string, created bool, cause error) error {
+	// Cleanup must run even when ctx was cancelled (Ctrl-C/SIGTERM during
+	// first-time initialization); use a non-cancelled short-timeout context
+	// like the other failed-start cleanup paths.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 	problems := []error{cause}
-	if err := s.removeVolumeHelpers(ctx, volume); err != nil {
+	if err := s.removeVolumeHelpers(cleanupCtx, volume); err != nil {
 		problems = append(problems, err)
 	}
 	if created {
-		if err := s.Engine.VolumeRemoveUnused(ctx, volume); err != nil {
+		if err := s.Engine.VolumeRemoveUnused(cleanupCtx, volume); err != nil {
 			problems = append(problems, err)
 		}
 	}
@@ -462,8 +525,16 @@ type volumeMarkerChecker interface {
 	VolumeInitialized(ctx context.Context, volume string) (bool, error)
 }
 
-func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
+// initVolume initializes one runtime volume. created reports whether this
+// start created the volume: only a newly created home volume receives the
+// home seed; an existing volume without its marker is repaired by restoring
+// the marker alone, without copying the seed or recursively chowning its
+// existing files. The engine's repair script removes or replaces any
+// non-regular marker entry without following symlinks, including non-empty
+// read-only marker directory trees (spec 3.5).
+func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume, created bool) error {
 	seed := ""
+	existing := !created
 	if v.Home {
 		if mc, ok := s.Engine.(volumeMarkerChecker); ok {
 			initialized, err := mc.VolumeInitialized(ctx, v.Name)
@@ -474,14 +545,16 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 				return nil
 			}
 		}
-		dir, cleanup, err := stageSeed(s.SeedDir, s.TmpDir)
-		if err != nil {
-			return err
+		if created {
+			dir, cleanup, err := stageSeed(s.SeedDir, s.TmpDir)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+			seed = dir
 		}
-		defer cleanup()
-		seed = dir
 	}
-	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels))
+	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels), existing)
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

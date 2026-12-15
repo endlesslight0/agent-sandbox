@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 )
 
 // darwinAliasEnv builds a temp home with protected paths and a project on
@@ -83,7 +83,7 @@ func dataVolumeAlias(path string) (string, bool) {
 
 func TestDarwinMountAliasesRefused(t *testing.T) {
 	env := darwinAliasEnv(t)
-	if cs, err := fspath.CaseSensitive(env.Home); err != nil {
+	if cs, err := hostfs.CaseSensitive(env.Home); err != nil {
 		t.Fatal(err)
 	} else if cs {
 		t.Skip("home is on a case-sensitive volume")
@@ -163,11 +163,40 @@ func TestDarwinMountAliasesRefused(t *testing.T) {
 	} else if got.Src != notes {
 		t.Errorf("resolved src = %q, want %q", got.Src, notes)
 	}
+
+	// The guest destination is not host-canonicalized: a case variant that
+	// happens to match a host directory must stay as configured.
+	dst := filepath.Join(env.Home, "notes", "config")
+	got, err = resolveMount(Mount{Src: notes, Dst: dst, RO: true}, env)
+	if err != nil {
+		t.Errorf("mount with case-variant guest dst: %v", err)
+	} else if got.Dst != dst {
+		t.Errorf("resolved dst = %q, want clean expanded %q", got.Dst, dst)
+	}
+}
+
+// On macOS both source and destination '=' are refused during config
+// validation because Apple container's --mount syntax cannot express them.
+func TestDarwinResolveMountRefusesEquals(t *testing.T) {
+	env := mountEnv(t)
+	srcWithEq := filepath.Join(env.Home, "data", "a=b")
+	if err := os.MkdirAll(srcWithEq, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveMount(Mount{Src: srcWithEq, Dst: "/x", RO: true}, env); err == nil ||
+		!strings.Contains(err.Error(), "'='") || !strings.Contains(err.Error(), "not allowed in mount paths") {
+		t.Errorf("source with '=' = %v, want clear macOS refusal", err)
+	}
+	src := filepath.Join(env.Home, "data")
+	if _, err := resolveMount(Mount{Src: src, Dst: "/x=a", RO: true}, env); err == nil ||
+		!strings.Contains(err.Error(), "'='") || !strings.Contains(err.Error(), "not allowed in mount paths") {
+		t.Errorf("destination with '=' = %v, want clear macOS refusal", err)
+	}
 }
 
 func TestDarwinReadWriteFileAliasesRefused(t *testing.T) {
 	env := darwinAliasEnv(t)
-	if cs, err := fspath.CaseSensitive(env.Home); err != nil {
+	if cs, err := hostfs.CaseSensitive(env.Home); err != nil {
 		t.Fatal(err)
 	} else if cs {
 		t.Skip("home is on a case-sensitive volume")

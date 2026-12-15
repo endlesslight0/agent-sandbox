@@ -1,13 +1,16 @@
 package scan
 
 import (
-	"k8c.io/agent-sandbox/internal/fspath"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"k8c.io/agent-sandbox/internal/hostfs"
 )
 
 func mk(t *testing.T, root string, files map[string]string) {
@@ -185,11 +188,63 @@ func TestScanFoldsDenyListCase(t *testing.T) {
 	// On a case-insensitive host the exact deny path resolves to the
 	// planted file too, so only assert the non-folding behavior where the
 	// filesystem can tell the names apart.
-	if cs, err := fspath.CaseSensitive(root); err == nil && cs {
+	if cs, err := hostfs.CaseSensitive(root); err == nil && cs {
 		in.CaseInsensitive = false
 		if got := Scan(in); len(got) != 0 {
 			t.Errorf("case-sensitive scan reported %+v", got)
 		}
+	}
+}
+
+// With CaseInsensitive enabled on a case-sensitive filesystem, a distinct
+// .ENVRC beside an overlaid .envrc must still be reported.
+func TestScanDistinctCaseSiblingDenyPath(t *testing.T) {
+	root := realTemp(t)
+	if err := os.WriteFile(filepath.Join(root, ".envrc"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".ENVRC"), []byte("planted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fa, errA := os.Lstat(filepath.Join(root, ".envrc"))
+	fb, errB := os.Lstat(filepath.Join(root, ".ENVRC"))
+	if errA == nil && errB == nil && os.SameFile(fa, fb) {
+		t.Skip("filesystem is case-insensitive; distinct-case siblings cannot coexist (the Apple integration suite covers this on a case-sensitive volume)")
+	}
+	in := Input{
+		Root: root, Deny: []string{".envrc"}, CaseInsensitive: true,
+		Overlaid: map[string]bool{filepath.Join(root, ".envrc"): true},
+	}
+	got := Scan(in)
+	want := []Finding{{Path: filepath.Join(root, ".ENVRC"), Reason: reasonUnprotected}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("distinct-case sibling (-want +got):\n%s", diff)
+	}
+}
+
+// A top-level .GIT beside an existing .git is a planted nested repository,
+// not the expected repository.
+func TestScanTopLevelUpperCaseGitBesideGit(t *testing.T) {
+	root := realTemp(t)
+	mk(t, root, map[string]string{
+		".git/config": "",
+		".GIT/config": "[core]\n\tfsmonitor = x\n",
+	})
+	fa, errA := os.Lstat(filepath.Join(root, ".git"))
+	fb, errB := os.Lstat(filepath.Join(root, ".GIT"))
+	if errA == nil && errB == nil && os.SameFile(fa, fb) {
+		t.Skip("filesystem is case-insensitive; distinct-case siblings cannot coexist (the Apple integration suite covers this on a case-sensitive volume)")
+	}
+	in := Input{
+		Root: root, RootHadGit: true, GitDir: filepath.Join(root, ".git"),
+		Deny:            []string{".git"},
+		Overlaid:        map[string]bool{filepath.Join(root, ".git"): true},
+		CaseInsensitive: true,
+	}
+	got := Scan(in)
+	want := []Finding{{Path: filepath.Join(root, ".GIT"), Reason: reasonNestedGit}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("top-level .GIT beside .git (-want +got):\n%s", diff)
 	}
 }
 
@@ -213,15 +268,48 @@ func TestScanNestedUpperCaseGitCaseInsensitive(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("folded .GIT scan (-want +got):\n%s", diff)
 	}
-	// Top-level .GIT is the expected repository on such a volume.
+	// A sole top-level .GIT is the expected repository only when the
+	// filesystem really is case-insensitive (.git and .GIT are one entry).
+	// With the opt-in on a case-sensitive volume, a sole .GIT is not the
+	// repository's .git and is reported.
 	if err := os.Rename(filepath.Join(root, ".git"), filepath.Join(root, ".GIT")); err != nil {
 		t.Fatal(err)
 	}
 	got = Scan(in)
 	want = []Finding{{Path: filepath.Join(root, "sub/.GIT"), Reason: reasonNestedGit}}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("top-level .GIT reported (-want +got):\n%s", diff)
+	if caseSensitiveDir(t, root) {
+		want = []Finding{{Path: filepath.Join(root, ".GIT"), Reason: reasonNestedGit}, want[0]}
 	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("sole top-level .GIT (case-sensitive=%v) (-want +got):\n%s", caseSensitiveDir(t, root), diff)
+	}
+}
+
+// A sole top-level .GIT on a case-sensitive filesystem is never the expected
+// repository, even with the case-insensitive opt-in.
+func TestExpectedTopGitNeedsCaseInsensitiveAlias(t *testing.T) {
+	root := realTemp(t)
+	if !caseSensitiveDir(t, root) {
+		t.Skip("filesystem is case-insensitive; .GIT is an alias of .git there")
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".GIT"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if isExpectedTopGit(filepath.Join(root, ".GIT"), root, filepath.Join(root, ".git"), true, true) {
+		t.Error("sole .GIT on a case-sensitive filesystem accepted as the expected .git")
+	}
+}
+
+// caseSensitiveDir probes whether dir's filesystem tells names apart by case.
+func caseSensitiveDir(t *testing.T, dir string) bool {
+	t.Helper()
+	probe := filepath.Join(dir, ".case-probe")
+	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(probe) }()
+	_, err := os.Lstat(filepath.Join(dir, ".CASE-PROBE"))
+	return err != nil
 }
 
 // External protected files (worktree admin files, a read-only file inside
@@ -242,11 +330,30 @@ func TestScanExternalProtectedFiles(t *testing.T) {
 	if got := Scan(in); len(got) != 0 {
 		t.Errorf("overlaid external file reported: %+v", got)
 	}
+	// An external protected file reached through a symlinked parent is not
+	// silently dropped: it is reported as unprotected, while a plain missing
+	// target stays absent. Snapshots still skip the target.
+	reach := filepath.Join(base, "reach")
+	if err := os.Symlink(base, reach); err != nil {
+		t.Fatal(err)
+	}
+	linkedExt := filepath.Join(reach, "x.conf")
+	in = Input{Root: root, External: []ExternalFile{{Path: linkedExt, Guest: "/data/x.conf"}}}
+	if got := Scan(in); len(got) != 1 || got[0].Path != linkedExt || got[0].Reason != reasonExternalSymlink {
+		t.Errorf("external file through symlinked parent = %+v, want %s finding", got, linkedExt)
+	}
+	in = Input{Root: root, External: []ExternalFile{{Path: filepath.Join(base, "missing.conf")}}}
+	if got := Scan(in); len(got) != 0 {
+		t.Errorf("missing external file reported: %+v", got)
+	}
+	if snap, err := Snapshot(root, nil, linkedExt); err != nil || len(snap) != 0 {
+		t.Errorf("Snapshot through symlinked external parent = %+v, %v; want empty", snap, err)
+	}
 }
 
 func TestSnapshotExtraFilesAndCompare(t *testing.T) {
-	root := t.TempDir()
-	base := t.TempDir()
+	root := realTemp(t)
+	base := realTemp(t)
 	ext := filepath.Join(base, "admin.conf")
 	if err := os.WriteFile(ext, []byte("v1"), 0o600); err != nil {
 		t.Fatal(err)
@@ -320,5 +427,299 @@ func TestSnapshotAndCompare(t *testing.T) {
 	got = Compare(before, after)
 	if len(got) != 1 || !strings.Contains(got[0].Reason, "deleted") {
 		t.Errorf("deleted file: %+v", got)
+	}
+}
+
+func TestScanFoldedDenyPathRecognizesOverlay(t *testing.T) {
+	root := realTemp(t)
+	envrc := filepath.Join(root, ".envrc")
+	folded := filepath.Join(root, ".ENVRC")
+	if err := os.WriteFile(envrc, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Model a case-insensitive alias: on a case-sensitive filesystem two
+	// names referring to one file can only be modeled by a hard link; on a
+	// case-insensitive filesystem the second stat already sees the same file.
+	if err := os.Link(envrc, folded); err != nil {
+		fa, errA := os.Stat(envrc)
+		fb, errB := os.Stat(folded)
+		if errA != nil || errB != nil || !os.SameFile(fa, fb) {
+			t.Skipf("cannot model an alias of one file on this filesystem: %v", err)
+		}
+	}
+	deny := []string{".envrc"}
+	in := Input{
+		Root: root, Deny: deny, CaseInsensitive: true,
+		Overlaid: map[string]bool{envrc: true},
+	}
+	if got := Scan(in); len(got) != 0 {
+		t.Errorf("overlaid deny path reported as unprotected: %+v", got)
+	}
+	// Overlaid under the folded spelling is equally protected.
+	in.Overlaid = map[string]bool{folded: true}
+	if got := Scan(in); len(got) != 0 {
+		t.Errorf("folded overlaid deny path reported as unprotected: %+v", got)
+	}
+}
+
+// A missing exact-spelling overlay key does not cover a distinct folded
+// sibling that exists on a case-sensitive filesystem (with the opt-in on).
+func TestScanMissingOverlayKeyDoesNotCoverDistinctFoldedSibling(t *testing.T) {
+	root := realTemp(t)
+	if cs, err := hostfs.CaseSensitive(root); err == nil && !cs {
+		t.Skip("filesystem is case-insensitive; a missing .envrc cannot coexist with .ENVRC")
+	}
+	if err := os.WriteFile(filepath.Join(root, ".ENVRC"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{
+		Root: root, Deny: []string{".envrc"}, CaseInsensitive: true,
+		Overlaid: map[string]bool{filepath.Join(root, ".envrc"): true},
+	}
+	got := Scan(in)
+	want := []Finding{{Path: filepath.Join(root, ".ENVRC"), Reason: reasonUnprotected}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("missing overlay key covered folded sibling (-want +got):\n%s", diff)
+	}
+}
+
+// Case-folded deny discovery and overlay lookup walk pinned descriptors, so
+// a symlinked parent component is never followed into another directory.
+func TestScanFoldDenyAndOverlayDoNotFollowSymlinkedParents(t *testing.T) {
+	root := realTemp(t)
+	outside := realTemp(t)
+	if err := os.MkdirAll(filepath.Join(outside, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "nested", ".ENVRC"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".envrc"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	// Discovery must not enter the symlinked parent's target, but reports
+	// the in-tree deny path reached through the symlink.
+	gotSymlink := Scan(Input{Root: root, Deny: []string{"linked/nested/.envrc"}, CaseInsensitive: true})
+	wantSymlink := []Finding{{Path: filepath.Join(root, "linked/nested/.envrc"), Reason: reasonSymlinkParent}}
+	if diff := cmp.Diff(wantSymlink, gotSymlink); diff != "" {
+		t.Errorf("folded deny discovery through symlinked parent (-want +got):\n%s", diff)
+	}
+	// An overlay path through a symlinked parent must not match the real
+	// file's identity either.
+	if err := os.Symlink(root, filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	got := Scan(Input{
+		Root: root, Deny: []string{".envrc"}, CaseInsensitive: true,
+		Overlaid: map[string]bool{filepath.Join(root, "alias", ".envrc"): true},
+	})
+	want := []Finding{{Path: filepath.Join(root, ".envrc"), Reason: reasonUnprotected}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("overlay through symlinked parent (-want +got):\n%s", diff)
+	}
+}
+
+// The expected top-level .GIT is decided from a pinned root descriptor whose
+// final component is opened no-follow; a symlinked root is not followed.
+func TestExpectedTopGitDoesNotFollowSymlinkedRoot(t *testing.T) {
+	base := realTemp(t)
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, ".GIT"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if isExpectedTopGit(filepath.Join(link, ".GIT"), link, filepath.Join(link, ".git"), true, true) {
+		t.Error("isExpectedTopGit followed a symlinked root")
+	}
+}
+
+// A symlink in a parent component must never be followed by Snapshot or the
+// deny-list scan: the host file outside the tree is not the protected path.
+func TestSnapshotAndScanDoNotFollowSymlinkedParent(t *testing.T) {
+	root := realTemp(t)
+	outside := realTemp(t)
+	if err := os.MkdirAll(filepath.Join(outside, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, ".claude", "settings.json"), []byte("host-secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := Snapshot(root, []string{"linked/.claude/settings.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap) != 0 {
+		t.Errorf("Snapshot followed a symlinked parent: %+v", snap)
+	}
+	linkedDeny := filepath.Join(root, "linked", ".claude", "settings.json")
+	got := Scan(Input{Root: root, Deny: []string{"linked/.claude/settings.json"}})
+	want := []Finding{{Path: linkedDeny, Reason: reasonSymlinkParent}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Scan through symlinked parent (-want +got):\n%s", diff)
+	}
+	// Extra absolute host paths also walk every component no-follow.
+	if snap, err := Snapshot(root, nil, linkedDeny); err != nil || len(snap) != 0 {
+		t.Errorf("Snapshot extra through symlinked parent = %+v, %v", snap, err)
+	}
+	// The same through a deny-list directory itself replaced by a symlink.
+	if err := os.Symlink(outside, filepath.Join(root, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := Snapshot(root, []string{".claude/settings.json"}); err != nil || len(snap) != 0 {
+		t.Errorf("Snapshot(.claude symlink) = %+v, %v", snap, err)
+	}
+	claudeDeny := filepath.Join(root, ".claude", "settings.json")
+	got = Scan(Input{Root: root, Deny: []string{".claude/settings.json"}})
+	want = []Finding{{Path: claudeDeny, Reason: reasonSymlinkParent}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Scan(.claude symlink follow) (-want +got):\n%s", diff)
+	}
+}
+
+// A deny-list directory replaced by a symlink (for example .claude -> .evil
+// with host hooks in the target) must be reported for the in-tree deny path,
+// in both exact-spelling and case-folded modes; the target is never hashed.
+func TestScanSymlinkedDenyParentReportsFindings(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		linkName  string
+		deny      []string
+		ci        bool
+		wantPaths []string
+	}{
+		{
+			name: "exact settings", linkName: ".claude", deny: []string{".claude/settings.json"},
+			wantPaths: []string{".claude/settings.json"},
+		},
+		{
+			name: "exact hooks", linkName: ".claude", deny: []string{".claude/hooks"},
+			wantPaths: []string{".claude/hooks"},
+		},
+		{
+			name: "folded settings", linkName: ".claude", deny: []string{".claude/settings.json"}, ci: true,
+			wantPaths: []string{".claude/settings.json"},
+		},
+		{
+			name: "folded hooks", linkName: ".claude", deny: []string{".claude/hooks"}, ci: true,
+			wantPaths: []string{".claude/hooks"},
+		},
+		{
+			name: "folded symlink spelling", linkName: ".CLAUDE", deny: []string{".claude/settings.json"}, ci: true,
+			wantPaths: []string{".CLAUDE/settings.json", ".claude/settings.json"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := realTemp(t)
+			mk(t, root, map[string]string{
+				".evil/settings.json":    "{\"hooks\":{}}",
+				".evil/hooks/pre-commit": "#!/bin/sh\n",
+			})
+			if err := os.Symlink(filepath.Join(root, ".evil"), filepath.Join(root, tc.linkName)); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := Snapshot(root, tc.deny)
+			if err != nil || len(snap) != 0 {
+				t.Errorf("Snapshot through symlinked parent = %+v, %v; want empty", snap, err)
+			}
+			got := Scan(Input{Root: root, Deny: tc.deny, CaseInsensitive: tc.ci})
+			var want []Finding
+			for _, rel := range tc.wantPaths {
+				want = append(want, Finding{Path: filepath.Join(root, rel), Reason: reasonSymlinkParent})
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("scan symlinked deny parent (-want +got):\n%s", diff)
+			}
+			// The symlinked target must never be modified or followed into
+			// snapshots.
+			if b, err := os.ReadFile(filepath.Join(root, ".evil", "settings.json")); err != nil || string(b) != "{\"hooks\":{}}" {
+				t.Errorf("target settings changed: %q, %v", b, err)
+			}
+		})
+	}
+}
+
+// A Unix-domain socket at a protected path is a non-regular entry: snapshots
+// skip it instead of failing on the nonblocking open's ENXIO.
+func TestSnapshotSkipsUnixSocket(t *testing.T) {
+	root := realTemp(t)
+	if err := os.MkdirAll(filepath.Join(root, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(root, ".claude", "settings.json")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("Unix sockets are not supported here: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	snap, err := Snapshot(root, []string{".claude/settings.json"})
+	if err != nil {
+		t.Fatalf("Snapshot(socket): %v", err)
+	}
+	if len(snap) != 0 {
+		t.Errorf("snapshot of socket = %+v, want empty", snap)
+	}
+}
+
+// Protected-file snapshots include setuid/setgid/sticky bits and never
+// follow a symlink planted at a protected path.
+func TestSnapshotModeBitsAndSymlinkBehavior(t *testing.T) {
+	root := t.TempDir()
+	env := filepath.Join(root, ".envrc")
+	if err := os.WriteFile(env, []byte("export A=1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before, err := Snapshot(root, []string{".envrc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before[env].Mode != 0o755 {
+		t.Fatalf("mode = %o, want 0755", before[env].Mode)
+	}
+	if err := os.Chmod(env, 0o755|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky); err != nil {
+		t.Skipf("cannot set special mode bits: %v", err)
+	}
+	after, err := Snapshot(root, []string{".envrc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMode := fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky | 0o755
+	if after[env].Mode != wantMode {
+		t.Errorf("mode = %v, want %v", after[env].Mode, wantMode)
+	}
+	got := Compare(before, after)
+	if len(got) != 1 || got[0].Path != env || !strings.Contains(got[0].Reason, "mode changed") {
+		t.Errorf("special-bit mode change = %+v", got)
+	}
+
+	// A protected path swapped for a symlink is skipped (not hashed via its
+	// target) and its target is never opened as the protected file.
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(env); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, env); err != nil {
+		t.Fatal(err)
+	}
+	linked, err := Snapshot(root, []string{".envrc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := linked[env]; ok {
+		t.Errorf("symlinked protected path was snapshotted: %+v", linked)
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "secret\n" {
+		t.Errorf("symlink target changed: %q, %v", b, err)
 	}
 }

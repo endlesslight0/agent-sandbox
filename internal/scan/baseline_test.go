@@ -244,3 +244,46 @@ func TestBaselineFindingsFlagRoundTrip(t *testing.T) {
 		t.Errorf("LoadBaseline = %+v, %v", got, err)
 	}
 }
+
+func TestLoadBaselineRejectsMalformedShapesAndRelativeLegacyKeys(t *testing.T) {
+	dir := t.TempDir()
+	bad := map[string]string{
+		"null document":       `null`,
+		"null files":          `{"files":null}`,
+		"null files findings": `{"files":null,"findings":false}`,
+		"array files":         `{"files":[],"findings":false}`,
+		"missing files":       `{"findings":false}`,
+		"unknown field":       `{"files":{},"findings":false,"extra":1}`,
+		"bad findings":        `{"files":{},"findings":"no"}`,
+		"bad file state":      `{"files":{"/p/.envrc":{"Hash":1}}}`,
+		"null file state":     `{"files":{"/p/.envrc":null}}`,
+		"empty hash":          `{"files":{"/p/.envrc":{"Hash":"","Mode":420}}}`,
+		"null findings":       `{"files":{},"findings":null}`,
+		"relative object":     `{"files":{"relative":{"Hash":"abc","Mode":420}}}`,
+		"relative legacy":     `{"relative":{"Hash":"abc","Mode":420}}`,
+		"object key legacy":   `{"files":{"Hash":"abc","Mode":420}}`,
+	}
+	for name, body := range bad {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := LoadBaseline(path); err == nil {
+			t.Errorf("%s: LoadBaseline accepted %+v", name, got)
+		}
+	}
+	valid := map[string]string{
+		"empty object": `{"files":{},"findings":false}`,
+		"files only":   `{"files":{}}`,
+	}
+	for name, body := range valid {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadBaseline(path)
+		if err != nil || got == nil || len(got.Files) != 0 || got.Findings {
+			t.Errorf("%s: LoadBaseline = %+v, %v", name, got, err)
+		}
+	}
+}

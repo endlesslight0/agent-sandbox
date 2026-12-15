@@ -1,0 +1,128 @@
+//go:build darwin
+
+package app
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/sandbox"
+	"k8c.io/agent-sandbox/internal/selfbin"
+	"k8c.io/agent-sandbox/internal/volstore"
+)
+
+// newEngine picks Apple container on macOS (spec 3.1). There is no podman
+// path on macOS.
+func newEngine() engine.Engine {
+	return applecontainer.Client{R: engine.CLI{Bin: "container"}}
+}
+
+// hostProtectedPaths includes $TMPDIR, which is protected on macOS even when
+// XDG_RUNTIME_DIR points elsewhere.
+func hostProtectedPaths() []string { return []string{os.TempDir()} }
+
+// volumesDir is the per-project host-directory volume store on Apple
+// container (spec 3.5, 12.3).
+func (e *env) volumesDir(dataDir string) string { return volstore.Root(dataDir) }
+
+// stageBinaryOptions keeps staged binary directories referenced by existing
+// containers: a running Apple sandbox shares its directory over virtiofs.
+func (e *env) stageBinaryOptions(ctx context.Context) []selfbin.StageOptions {
+	keep, ok := liveBinaryHashes(ctx, e.pm)
+	return []selfbin.StageOptions{{Keep: keep, SkipPrune: !ok}}
+}
+
+// lockBinStage serializes selfbin staging/pruning with container creation on
+// macOS so a concurrent start cannot prune a staged directory another
+// invocation is about to reference in `container run` (spec 3.1, 12.3).
+func (e *env) lockBinStage() (func(), error) {
+	return flock.Lock(filepath.Join(e.paths.DataDir, "bin-stage.lock"))
+}
+
+// buildRun builds the Apple container run and exec argv.
+func (e *env) buildRun(rs *runState) error {
+	if rs.hasSecrets {
+		for _, v := range rs.secretVars {
+			rs.sessionEnv = append(rs.sessionEnv, v.Name+"="+v.Value)
+			rs.execIn.SecretNames = append(rs.execIn.SecretNames, v.Name)
+		}
+	}
+	// The sandbox's own network outlives its container (a replaced
+	// container reuses it); stop and prune remove it. It is ensured before
+	// lowering, as spec 12.5 describes, so the gateway can enter the PID 1
+	// command in the single lowering pass. Run holds the sandbox lock from
+	// here through the container start (withSandboxLock), which removes a
+	// network this start created, or may have created (created is also set
+	// with an ambiguous create error), if the start fails.
+	gateway, created, err := e.pm.EnsureNetwork(rs.ctx, rs.container, labels.Network(rs.proj, rs.o.Name))
+	rs.networkCreated = created
+	if err != nil {
+		return err
+	}
+	hostname := project.Hostname(rs.proj.Root)
+	checkShare := func(dir string) error {
+		return config.CheckShare(dir, e.configEnv())
+	}
+	in := applecontainer.Input{
+		Container:  rs.container,
+		Labels:     labels.Container(rs.proj, rs.o.Name, rs.cfg.Git, rs.im.imageID, rs.binHash),
+		Resources:  rs.cfg.Resources,
+		Plan:       rs.plan,
+		Image:      rs.im.tag,
+		DataDir:    rs.dataDir,
+		Stat:       statPath,
+		Resolve:    filepath.EvalSymlinks,
+		CheckShare: checkShare,
+		CommandWithBinds: func(binds applecontainer.GuestBinds) []string {
+			return applecontainer.InitCommand(rs.cfg, rs.uid, rs.hostAddrs, hostname, gateway, binds)
+		},
+	}
+	lowered, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		return err
+	}
+	rs.stage = func() error {
+		if err := verifyAppleMountSources(lowered.Sources, checkShare); err != nil {
+			return err
+		}
+		if err := verifyAppleMountTargets(rs.plan, lowered.Sources); err != nil {
+			return err
+		}
+		if err := applecontainer.PrepareStaged(rs.dataDir, rs.container, lowered.Staged); err != nil {
+			return fmt.Errorf("staging file mounts: %w", err)
+		}
+		return nil
+	}
+	rs.runArgv, rs.cfgHash = lowered.Args, lowered.Hash
+	rs.guestOverlaid = slices.Clone(binds.Ro)
+	// Every mount destination counts, as podman lists them all on Linux.
+	for _, rf := range slices.Concat(binds.RoFrom, binds.RwFrom) {
+		if _, dst, ok := strings.Cut(rf, ":"); ok {
+			rs.guestOverlaid = append(rs.guestOverlaid, dst)
+		}
+	}
+	// Apple container starts exec processes without a passwd entry for the
+	// host uid, so HOME would be "/" (verified). The home volume is mounted
+	// at the host user's home: say so explicitly.
+	rs.execIn.Env = append(rs.execIn.Env, "HOME="+e.paths.Home)
+	// Right after the sandbox starts, the roots of the virtiofs mounts (the
+	// project, the main .git) show as owned by 0:0 in the guest; after about
+	// a second they show as the session user's (verified). git refuses a
+	// repository owned by another uid ("dubious ownership"), so an early
+	// session, such as the first command of a fresh sandbox, fails in both
+	// git modes. Inside the sandbox the host user owns everything the session
+	// can see, so trust every directory.
+	rs.execIn.Env = sandbox.GitConfigAdd(rs.execIn.Env, "safe.directory", "*")
+	rs.execArgv = applecontainer.ExecArgs(rs.execIn)
+	return nil
+}

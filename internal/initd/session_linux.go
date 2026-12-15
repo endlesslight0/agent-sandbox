@@ -19,7 +19,7 @@ import (
 // no_new_privs on every thread, installs podman's default seccomp filter on
 // every thread, verifies the uid, gid, capability and seccomp state, then
 // execs the command. Any failure exits 126 without running it.
-func SessionMain(cmd []string, log io.Writer) int {
+func SessionMain(uid, gid int, cmd []string, log io.Writer) int {
 	if len(cmd) == 0 {
 		fmt.Fprintln(log, "agent-sandbox _session: no command")
 		return 126
@@ -45,7 +45,7 @@ func SessionMain(cmd []string, log io.Writer) int {
 		fmt.Fprintf(log, "agent-sandbox _session: reading /proc/self/status: %v\n", err)
 		return 126
 	}
-	if err := CheckSessionStatus(status, os.Getuid(), os.Getgid()); err != nil {
+	if err := CheckSessionStatus(status, uid, gid); err != nil {
 		fmt.Fprintf(log, "agent-sandbox _session: refusing to start the command: %v\n", err)
 		return 126
 	}

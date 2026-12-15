@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -111,6 +112,10 @@ func TestLoadErrors(t *testing.T) {
 		{"env reserved", `env = { HOME = "/tmp" }`, []string{"env", "HOME", "reserved"}},
 		{"env git config", `env = { GIT_CONFIG_COUNT = "1" }`, []string{"GIT_CONFIG_COUNT"}},
 		{"env cache var", `env = { GOCACHE = "/tmp" }`, []string{"GOCACHE"}},
+		{"env telemetry", `env = { DISABLE_TELEMETRY = "0" }`, []string{"DISABLE_TELEMETRY", "reserved"}},
+		{"env telemetry traffic", `env = { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "0" }`, []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "reserved"}},
+		{"env term", `env = { TERM = "xterm" }`, []string{"TERM", "reserved"}},
+		{"env zellij", `env = { ZELLIJ = "0" }`, []string{"ZELLIJ", "reserved"}},
 		{"env bad name", `env = { "A-B" = "x" }`, []string{"A-B"}},
 		{"bad memory", `resources = { memory = "lots" }`, []string{"resources.memory"}},
 		{"bad cpus type", `resources = { cpus = "4" }`, []string{"cpus"}},
@@ -199,7 +204,18 @@ func TestAllowCaseInsensitiveFSGlobalOnly(t *testing.T) {
 	if err != nil || !c.AllowCaseInsensitiveFS {
 		t.Errorf("global opt-in: %+v, %v", c, err)
 	}
-	if _, err := load(t, "", "allow_case_insensitive_fs = true\n"); err == nil || !strings.Contains(err.Error(), "global") {
-		t.Errorf("project opt-in: %v, want a global-only error", err)
+	_, err = load(t, "", "allow_case_insensitive_fs = true\n")
+	if err == nil || !strings.Contains(err.Error(), "global") ||
+		!strings.Contains(err.Error(), "project.toml") ||
+		!strings.Contains(err.Error(), "allow_case_insensitive_fs") {
+		t.Errorf("project opt-in: %v, want a path/key/global-only validation error", err)
+	}
+}
+
+func TestVolumeSuffixes(t *testing.T) {
+	got := VolumeSuffixes()
+	want := []string{"go-build", "go-mod", "home", "npm", "pip"}
+	if !slices.Equal(got, want) {
+		t.Errorf("VolumeSuffixes = %q, want %q", got, want)
 	}
 }

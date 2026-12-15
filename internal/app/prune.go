@@ -10,11 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
-	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
@@ -51,7 +52,7 @@ func Prune(ctx context.Context, o PruneOptions, out io.Writer) error {
 	} else {
 		// Other projects' resources: this may run outside any project.
 		var p paths.Paths
-		p, err = paths.FromEnv(os.Getenv)
+		p, err = hostPaths(os.Getenv)
 		e = &env{paths: p, pm: newEngine()}
 	}
 	if err != nil {
@@ -64,7 +65,7 @@ func Prune(ctx context.Context, o PruneOptions, out io.Writer) error {
 		if o.Yes {
 			return true, nil
 		}
-		return askYesNo(os.Stdin, os.Stderr, fmt.Sprintf("Remove these %d? [y/N] ", n))
+		return askYesNo(ctx, os.Stdin, os.Stderr, fmt.Sprintf("Remove these %d? [y/N] ", n))
 	}
 	return e.prune(ctx, o, out, os.Stderr, confirm)
 }
@@ -134,12 +135,15 @@ func (e *env) prune(ctx context.Context, o PruneOptions, out, log io.Writer, con
 			fmt.Fprintf(log, "agent-sandbox: could not remove %s %s: %v\n", it.Kind, it.Name, err)
 			failed++
 			if it.Kind == prune.Container {
-				present, perr := e.containerPresent(ctx, it.Ref, it.Name)
-				if perr != nil {
+				// Any failed container removal blocks its project's
+				// volumes and network even if the container no longer
+				// appears in the listing: the removal may have partially
+				// succeeded and the spec keeps them conservatively.
+				blocked[it.ProjectID] = true
+				if present, perr := e.containerPresent(ctx, it.Ref, it.Name); perr != nil {
 					fmt.Fprintf(log, "agent-sandbox: checking whether container %s remains: %v\n", it.Name, perr)
-					blocked[it.ProjectID] = true
 				} else if present {
-					blocked[it.ProjectID] = true
+					fmt.Fprintf(log, "agent-sandbox: container %s still exists after the failed removal\n", it.Name)
 				}
 			}
 			continue
@@ -174,30 +178,44 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 	if inv.Images, err = e.pm.ListImages(ctx); err != nil {
 		return inv, err
 	}
+	// After the container listing: under the prune lock no start is between
+	// staging and container run, so a staged entry without a listed
+	// container is orphaned.
+	if inv.Staged, err = engine.ListStaged(e.paths.DataDir); err != nil {
+		return inv, err
+	}
 	inv.Dirs, err = pruneDirs(e.paths.DataDir)
 	return inv, err
 }
+
+// localMountPoints is hostfs.LocalMountPoints, injectable in tests.
+var localMountPoints = hostfs.LocalMountPoints
 
 // pruneDirs lists the per-project directories in the data dir. Empty
 // worktree dirs are left out: there is nothing to warn about.
 func pruneDirs(dataDir string) ([]prune.Dir, error) {
 	var dirs []prune.Dir
 	type source struct {
-		kind prune.Kind
-		dir  string
+		kind         prune.Kind
+		dir          string
+		mountDerived bool
 	}
 	sources := []source{
-		{prune.Trust, trust.StoresDir(dataDir)},
-		{prune.Findings, scan.StatesDir(dataDir)},
-		{prune.Worktrees, worktree.ProjectsDir(dataDir)},
+		{prune.Trust, trust.StoresDir(dataDir), false},
+		{prune.Findings, scan.StatesDir(dataDir), false},
+		{prune.Worktrees, worktree.ProjectsDir(dataDir), false},
 	}
-	// Worktrees on projects' own volumes (spec 5.3).
-	mps, err := fspath.LocalMountPoints()
+	// Worktrees on projects' own volumes (spec 5.3). These come from every
+	// local mount point, including hidden system volumes (for example
+	// macOS /System/Volumes/Preboot) that an ordinary user cannot read; an
+	// inaccessible or non-directory mount-derived root is treated as absent,
+	// while configured data-dir paths still fail closed on errors.
+	mps, err := localMountPoints()
 	if err != nil {
 		return nil, err
 	}
 	for _, mp := range mps {
-		sources = append(sources, source{prune.Worktrees, filepath.Join(mp, worktree.VolumeDirName)})
+		sources = append(sources, source{prune.Worktrees, filepath.Join(mp, worktree.VolumeDirName), true})
 	}
 	for _, src := range sources {
 		entries, err := os.ReadDir(src.dir)
@@ -205,6 +223,10 @@ func pruneDirs(dataDir string) ([]prune.Dir, error) {
 			continue
 		}
 		if err != nil {
+			if src.mountDerived && (errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EACCES) ||
+				errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTDIR)) {
+				continue
+			}
 			return nil, err
 		}
 		for _, ent := range entries {
@@ -242,7 +264,9 @@ func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 		}
 		return errors.Join(errs...)
 	case prune.Network:
-		return e.pm.NetworkRemove(ctx, it.Ref)
+		return e.pm.NetworkRemove(ctx, it.Ref, it.NetworkLabels)
+	case prune.Staged:
+		return engine.RemoveStaged(e.paths.DataDir, it.Ref)
 	case prune.Volume:
 		if it.HostVolume != nil {
 			return volstore.RemoveVolume(volstore.Root(e.paths.DataDir), *it.HostVolume)
@@ -325,10 +349,30 @@ func projectOf(it prune.Item) string {
 	return "(all projects)"
 }
 
-// askYesNo prompts on out and reads one answer line from in.
-func askYesNo(in io.Reader, out io.Writer, prompt string) (bool, error) {
+// askYesNo prompts on out and reads one answer line from in, stopping with
+// ctx.Err if the context ends while waiting for an answer.
+func askYesNo(ctx context.Context, in io.Reader, out io.Writer, prompt string) (bool, error) {
 	fmt.Fprint(out, prompt)
-	line, err := bufio.NewReader(in).ReadString('\n')
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		line, err := bufio.NewReader(in).ReadString('\n')
+		ch <- result{line, err}
+	}()
+	var line string
+	var err error
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case r := <-ch:
+		line, err = r.line, r.err
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}

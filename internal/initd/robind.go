@@ -7,24 +7,36 @@ import (
 	"strings"
 )
 
+// parseMountinfo parses /proc/self/mountinfo once into mountPoint -> readOnly.
+// Lines without at least the mount point field are ignored fail-closed (a
+// missing target is not considered mounted); a line without options is
+// mounted but not read-only, so every check stays conservative.
+func parseMountinfo(data []byte) map[string]bool {
+	mounted := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		mountPoint := unescapeMountinfo(f[4])
+		ro := false
+		if len(f) >= 6 {
+			ro = slices.Contains(strings.Split(f[5], ","), "ro")
+		}
+		mounted[mountPoint] = ro
+	}
+	return mounted
+}
+
 // CheckReadOnlyMounts verifies that every target is a mount point with the
 // "ro" option in /proc/self/mountinfo. _init applies guest-side read-only
 // binds (Apple container cannot mount single files from the host), and any
 // failure must stop startup before /run/asb/ready exists: a writable
 // .envrc or .git would silently undo the deny-list (spec 4.2, 5.2, 12.4).
 func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
-	mountedRO := map[string]bool{}
-	for _, line := range strings.Split(string(mountinfo), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 6 {
-			continue
-		}
-		mountPoint := unescapeMountinfo(f[4])
-		opts := strings.Split(f[5], ",")
-		mountedRO[mountPoint] = slices.Contains(opts, "ro")
-	}
+	mounted := parseMountinfo(mountinfo)
 	for _, t := range targets {
-		ro, ok := mountedRO[t]
+		ro, ok := mounted[t]
 		if !ok {
 			return fmt.Errorf("%s is not a mount point; refusing to run with it writable", t)
 		}
@@ -35,17 +47,27 @@ func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
 	return nil
 }
 
+// CheckMountPoints verifies that every target is a mount point in
+// /proc/self/mountinfo, regardless of read-only options. _init uses it to
+// verify the ancestor lock binds before writing the ready file.
+func CheckMountPoints(mountinfo []byte, targets []string) error {
+	mounted := parseMountinfo(mountinfo)
+	for _, t := range targets {
+		if _, ok := mounted[t]; !ok {
+			return fmt.Errorf("%s is not a mount point; refusing to run with its parent renameable", t)
+		}
+	}
+	return nil
+}
+
 // CheckDetached verifies that no target is still a mount point. A read-write
 // file's shared parent directory must be gone before the ready file exists:
 // mounted, it would expose the file's siblings to sessions.
 func CheckDetached(mountinfo []byte, targets []string) error {
-	for _, line := range strings.Split(string(mountinfo), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 {
-			continue
-		}
-		if mp := unescapeMountinfo(f[4]); slices.Contains(targets, mp) {
-			return fmt.Errorf("%s is still mounted; refusing to run with it reachable", mp)
+	mounted := parseMountinfo(mountinfo)
+	for _, t := range targets {
+		if _, ok := mounted[t]; ok {
+			return fmt.Errorf("%s is still mounted; refusing to run with it reachable", t)
 		}
 	}
 	return nil

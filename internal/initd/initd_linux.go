@@ -141,7 +141,7 @@ func setup(o Options, log io.Writer) (int, error) {
 	}
 	// 3. Guest-side read-only overlays. Apple container cannot bind single
 	// files from the host; these run while PID 1 still has CAP_SYS_ADMIN.
-	if err := applyBinds(o.RoBinds, o.RoBindFrom, o.BindFrom, o.Detach); err != nil {
+	if err := applyBinds(o.RoBinds, o.RoBindFrom, o.BindFrom, o.Detach, o.LockAncestors, o.RoRuntime); err != nil {
 		return 0, fmt.Errorf("applying read-only binds: %w", err)
 	}
 	// 4. Drop privileges for good.

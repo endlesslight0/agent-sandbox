@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-
-	"k8c.io/agent-sandbox/internal/fspath"
 )
 
 // VolumeDirName is the folder at the root of a project's volume that holds
@@ -23,9 +21,6 @@ type Volumes struct {
 	CaseSensitive func(string) (bool, error)
 	MountPoint    func(string) (string, error)
 }
-
-// HostVolumes asks the host.
-var HostVolumes = Volumes{CaseSensitive: fspath.CaseSensitive, MountPoint: fspath.MountPoint}
 
 // ProjectsDir holds one directory of worktrees per project in the data dir,
 // named by project ID.

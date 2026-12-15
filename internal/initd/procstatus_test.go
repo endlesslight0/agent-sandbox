@@ -44,3 +44,105 @@ func TestCheckUnprivileged(t *testing.T) {
 		t.Error("missing NoNewPrivs accepted")
 	}
 }
+
+// Both verifiers share the status parser/field accessor while keeping their
+// distinct required fields and identity rules; malformed or missing fields
+// fail closed in both.
+func TestProcStatusVerifierTable(t *testing.T) {
+	cases := []struct {
+		name       string
+		session    []byte
+		sessionUID int
+		sessionGID int
+		sessionErr string
+		proxy      []byte
+		proxyUID   int
+		proxyErr   string
+	}{
+		{
+			name: "good", session: []byte(goodSessionStatus), sessionUID: 502, sessionGID: 20,
+			proxy: []byte(goodProxyStatus), proxyUID: ProxyID,
+		},
+		{
+			name:    "missing NoNewPrivs",
+			session: []byte(strings.Replace(goodSessionStatus, "NoNewPrivs:\t1\n", "", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "NoNewPrivs",
+			proxy:      []byte(strings.Replace(goodProxyStatus, "NoNewPrivs:\t1\n", "", 1)), proxyUID: ProxyID,
+			proxyErr: "NoNewPrivs",
+		},
+		{
+			name:    "NoNewPrivs off",
+			session: []byte(strings.Replace(goodSessionStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "NoNewPrivs",
+			proxy:      []byte(strings.Replace(goodProxyStatus, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1)), proxyUID: ProxyID,
+			proxyErr: "NoNewPrivs",
+		},
+		{
+			name:    "seccomp off",
+			session: []byte(strings.Replace(goodSessionStatus, "Seccomp:\t2", "Seccomp:\t0", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "seccomp",
+			proxy:      []byte(strings.Replace(goodProxyStatus, "Seccomp:\t2", "Seccomp:\t0", 1)), proxyUID: ProxyID,
+			proxyErr: "Seccomp",
+		},
+		{
+			name:    "capability present",
+			session: []byte(strings.Replace(goodSessionStatus, "CapEff:\t0000000000000000", "CapEff:\t0000000000000002", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "CapEff",
+			proxy:      []byte(strings.Replace(goodProxyStatus, "CapEff:\t0000000000000000", "CapEff:\t0000000000000002", 1)), proxyUID: ProxyID,
+			proxyErr: "CapEff",
+		},
+		{
+			name:    "missing Uid",
+			session: []byte(strings.Replace(goodSessionStatus, "Uid:\t502\t502\t502\t502\n", "", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "Uid",
+			proxy:      []byte(strings.Replace(goodProxyStatus, "Uid:\t65533\t65533\t65533\t65533\n", "", 1)), proxyUID: ProxyID,
+			proxyErr: "Uid",
+		},
+		{
+			name:    "uid mismatch",
+			session: []byte(strings.Replace(goodSessionStatus, "Uid:\t502\t502\t502\t502", "Uid:\t502\t502\t0\t502", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "uid field",
+			proxy:      []byte(strings.Replace(goodProxyStatus, "Uid:\t65533\t65533\t65533\t65533", "Uid:\t65533\t65533\t0\t65533", 1)), proxyUID: ProxyID,
+			proxyErr: "Uid",
+		},
+		{
+			name:    "session only: Gid missing",
+			session: []byte(strings.Replace(goodSessionStatus, "Gid:\t20\t20\t20\t20\n", "", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "Gid",
+			proxy:      []byte(goodProxyStatus), proxyUID: ProxyID,
+		},
+		{
+			name:    "session only: Groups missing",
+			session: []byte(strings.Replace(goodSessionStatus, "Groups:\t20\n", "", 1)), sessionUID: 502, sessionGID: 20,
+			sessionErr: "Groups",
+			proxy:      []byte(goodProxyStatus), proxyUID: ProxyID,
+		},
+		{
+			name:    "session only: requested gid 0",
+			session: []byte(goodSessionStatus), sessionUID: 502, sessionGID: 0,
+			sessionErr: "gid",
+			proxy:      []byte(goodProxyStatus), proxyUID: ProxyID,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			serr := CheckSessionStatus(tc.session, tc.sessionUID, tc.sessionGID)
+			perr := CheckUnprivileged(tc.proxy, tc.proxyUID)
+			for _, check := range []struct {
+				who  string
+				err  error
+				want string
+			}{
+				{"session", serr, tc.sessionErr},
+				{"proxy", perr, tc.proxyErr},
+			} {
+				switch {
+				case check.want == "" && check.err != nil:
+					t.Errorf("%s verifier refused good status: %v", check.who, check.err)
+				case check.want != "" && (check.err == nil || !strings.Contains(check.err.Error(), check.want)):
+					t.Errorf("%s verifier error = %v, want containing %q", check.who, check.err, check.want)
+				}
+			}
+		})
+	}
+}

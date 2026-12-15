@@ -167,6 +167,64 @@ func Build(in Input) (Plan, error) {
 	return p, nil
 }
 
+// OverlayAncestors returns every guest ancestor directory of a read-only
+// overlay under a writable host bind or host-backed volume that must be made
+// a mountpoint (spec 4.1, 12.3, 12.4). Apple container applies them as
+// recursive self-binds inside the guest in _init, where PID 1 still has
+// CAP_SYS_ADMIN. Runtime named volumes are skipped (Linux containers drop
+// CAP_SYS_ADMIN and those paths live only inside the session-owned volume).
+func OverlayAncestors(ms []Mount) []string {
+	seen := map[string]bool{}
+	var out []string
+	for i, m := range ms {
+		if !m.RO || m.Volume {
+			continue
+		}
+		best := -1
+		for j, o := range ms {
+			if j == i || o.Dst == m.Dst || !fspath.Within(m.Dst, o.Dst) {
+				continue
+			}
+			if best < 0 || len(o.Dst) > len(ms[best].Dst) {
+				best = j
+			}
+		}
+		if best < 0 {
+			continue
+		}
+		p := ms[best]
+		if p.RO {
+			continue
+		}
+		if p.Volume {
+			continue
+		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(m.Dst, p.Dst), "/")
+		comps := strings.Split(rel, "/")
+		cur := p.Dst
+		for k := 1; k < len(comps); k++ {
+			if comps[k-1] == "" {
+				continue
+			}
+			cur = filepath.Join(cur, comps[k-1])
+			occupied := false
+			for _, o := range ms {
+				if o.Dst == cur {
+					occupied = true
+					break
+				}
+			}
+			if occupied || seen[cur] {
+				continue
+			}
+			seen[cur] = true
+			out = append(out, cur)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // ProvidedInPlace reports whether the guest path m.Dst is served by a host
 // bind of m.Src itself. The mount that provides a guest path is the deepest
 // one covering it, volumes included: a volume in between shadows an outer

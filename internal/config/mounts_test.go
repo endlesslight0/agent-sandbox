@@ -38,7 +38,7 @@ func mountEnv(t *testing.T) Env {
 	home := filepath.Join(base, "home")
 	for _, d := range []string{
 		".ssh", ".config", ".local/bin", ".local/share/agent-sandbox", ".local/share/containers",
-		"src/proj/.git", "data/kube", "bin",
+		"src/proj/.git", "data/kube", "bin", "notes/.hidden", "src/other/.aws",
 	} {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
 			t.Fatal(err)
@@ -47,7 +47,7 @@ func mountEnv(t *testing.T) Env {
 	if err := os.MkdirAll(filepath.Join(base, "run"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{".ssh/id_ed25519", ".bashrc", "data/kube/kind.yaml"} {
+	for _, f := range []string{".ssh/id_ed25519", ".bashrc", "data/kube/kind.yaml", "notes/.hidden/todo.txt", "notes/.env", "src/other/.aws/credentials"} {
 		writeFile(t, filepath.Join(home, f), "x")
 	}
 	if err := os.Symlink(filepath.Join(home, ".ssh"), filepath.Join(home, "data", "innocent")); err != nil {
@@ -76,6 +76,8 @@ func TestResolveMountAccepts(t *testing.T) {
 		{Mount{Src: "~/data", Dst: "/data"}, Mount{Src: env.Home + "/data", Dst: "/data"}},
 		{Mount{Src: "~/.bashrc", Dst: "/x", RO: true}, Mount{Src: env.Home + "/.bashrc", Dst: "/x", RO: true}},
 		{Mount{Src: "~/bin", Dst: "/b", RO: true}, Mount{Src: env.Home + "/bin", Dst: "/b", RO: true}},
+		// Read-only mounts inside nested dot-directories stay allowed.
+		{Mount{Src: "~/notes/.hidden/todo.txt", Dst: "/t", RO: true}, Mount{Src: env.Home + "/notes/.hidden/todo.txt", Dst: "/t", RO: true}},
 	}
 	for _, tt := range tests {
 		got, err := resolveMount(tt.in, env)
@@ -86,6 +88,75 @@ func TestResolveMountAccepts(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("resolveMount(%+v) = %+v, want %+v", tt.in, got, tt.want)
 		}
+	}
+}
+
+// A mount source that contains a protected path exposes that subtree even
+// when it is not inside it itself (for example an ancestor of $HOME or
+// $XDG_RUNTIME_DIR).
+func TestResolveMountRefusesProtectedAncestors(t *testing.T) {
+	base := testTempRoot(t)
+	parent := filepath.Join(base, "parent")
+	home := filepath.Join(parent, "home")
+	for _, d := range []string{".ssh", ".config", ".local/share/containers", "src/proj"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(home, ".ssh", "id"), "x")
+	runtimeParent := filepath.Join(base, "run-parent")
+	xdg := filepath.Join(runtimeParent, "xdg")
+	if err := os.MkdirAll(xdg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := Env{
+		Home:        home,
+		ConfigHome:  filepath.Join(home, ".config"),
+		DataHome:    filepath.Join(home, ".local", "share"),
+		XDGRuntime:  xdg,
+		DataDir:     filepath.Join(home, ".local", "share", "agent-sandbox"),
+		ProjectRoot: filepath.Join(home, "src", "proj"),
+	}
+	for _, tc := range []struct {
+		name string
+		src  string
+		env  Env
+		want string
+	}{
+		{"parent of home", parent, env, "protected"},
+		{"parent of runtime dir", runtimeParent, env, "protected"},
+		{"parent of data dir", filepath.Dir(env.DataDir), env, "protected"},
+		{"parent of container storage", filepath.Join(home, ".local", "share"), env, "protected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := resolveMount(Mount{Src: tc.src, Dst: "/x", RO: true}, tc.env)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("resolveMount(%s) = %v, want %q", tc.src, err, tc.want)
+			}
+		})
+	}
+	if err := checkShare(parent, env); err == nil || !strings.Contains(err.Error(), "contains") {
+		t.Errorf("checkShare(%s) = %v, want containment refusal", parent, err)
+	}
+}
+
+// Outside macOS '=' stays valid in mount paths; only Apple container's
+// --mount syntax cannot express it.
+func TestEqualsMountPathAllowedOutsideDarwin(t *testing.T) {
+	if hostOS() == "darwin" {
+		t.Skip("macOS refuses '=' in mount paths")
+	}
+	env := mountEnv(t)
+	src := filepath.Join(env.Home, "data", "a=b")
+	if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resolveMount(Mount{Src: src, Dst: "/x=a", RO: true}, env)
+	if err != nil {
+		t.Fatalf("Linux mount with '=' refused: %v", err)
+	}
+	if got.Src != src || got.Dst != "/x=a" {
+		t.Errorf("resolveMount = %+v", got)
 	}
 }
 
@@ -109,6 +180,10 @@ func TestResolveMountRefuses(t *testing.T) {
 		{"inside project", Mount{Src: "~/src/proj/.git", Dst: "/g"}, "overlaps"},
 		{"rw dotfile", Mount{Src: "~/.bashrc", Dst: "/x"}, "dot"},
 		{"rw inside dot-dir", Mount{Src: "~/.local/bin", Dst: "/x"}, "dot"},
+		{"rw nested dot-dir", Mount{Src: "~/notes/.hidden", Dst: "/x"}, "dot"},
+		{"rw file in nested dot-dir", Mount{Src: "~/notes/.hidden/todo.txt", Dst: "/x"}, "dot"},
+		{"rw nested dotfile", Mount{Src: "~/notes/.env", Dst: "/x"}, "dot"},
+		{"rw deep nested dot-dir", Mount{Src: "~/src/other/.aws/credentials", Dst: "/x"}, "dot"},
 		{"rw PATH dir", Mount{Src: "~/bin", Dst: "/x"}, "$PATH"},
 		{"missing src", Mount{Src: "~/nope", Dst: "/x", RO: true}, "no such file"},
 		{"tilde user", Mount{Src: "~root/x", Dst: "/x", RO: true}, "only ~"},
@@ -124,6 +199,8 @@ func TestResolveMountRefuses(t *testing.T) {
 		{"dst cache", Mount{Src: "~/data", Dst: "/cache/go", RO: true}, "reserved"},
 		{"dst binary", Mount{Src: "~/data", Dst: "/usr/local/bin/agent-sandbox", RO: true}, "reserved"},
 		{"dst parent of ready dir", Mount{Src: "~/data", Dst: "/run", RO: true}, "reserved"},
+		{"dst var run alias", Mount{Src: "~/data", Dst: "/var/run/asb", RO: true}, "reserved"},
+		{"dst var run parent", Mount{Src: "~/data", Dst: "/var/run", RO: true}, "reserved"},
 		{"dst parent of binary", Mount{Src: "~/data", Dst: "/usr/local/bin", RO: true}, "reserved"},
 		{"dst grandparent of binary", Mount{Src: "~/data", Dst: "/usr", RO: true}, "reserved"},
 	}
@@ -137,6 +214,23 @@ func TestResolveMountRefuses(t *testing.T) {
 				t.Errorf("error %q does not contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// A read-write file's shared folder (Apple container) must not be a
+// dot-directory at any depth below $HOME: the VM sees the whole folder.
+func TestCheckShareRefusesNestedDotDirectories(t *testing.T) {
+	env := mountEnv(t)
+	for _, dir := range []string{
+		filepath.Join(env.Home, "notes", ".hidden"),
+		filepath.Join(env.Home, "src", "other", ".aws"),
+	} {
+		if err := CheckShare(dir, env); err == nil || !strings.Contains(err.Error(), "dot") {
+			t.Errorf("CheckShare(%s) = %v, want a dot-directory refusal", dir, err)
+		}
+	}
+	if err := CheckShare(filepath.Join(env.Home, "notes"), env); err != nil {
+		t.Errorf("CheckShare(~/notes) = %v, want accepted (it passes as a read-write directory mount)", err)
 	}
 }
 
@@ -169,10 +263,14 @@ func TestMountSourceDarwinPaths(t *testing.T) {
 	if err := os.MkdirAll(lib, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, src := range []string{lib, "/Volumes", os.TempDir()} {
+	for _, src := range []string{lib, "/Volumes", os.TempDir(), "/private", "/System", "/System/Volumes", "/System/Volumes/Data", filepath.Dir(os.TempDir())} {
 		if _, err := resolveMount(Mount{Src: src, Dst: "/x", RO: true}, env); err == nil {
 			t.Errorf("mount source %s accepted", src)
 		}
+	}
+	// A parent of $TMPDIR is an ancestor of a protected path too.
+	if _, err := resolveMount(Mount{Src: filepath.Dir(os.TempDir()), Dst: "/x", RO: true}, env); err == nil {
+		t.Error("parent of $TMPDIR accepted")
 	}
 	// The whole $TMPDIR subtree is protected even when XDG_RUNTIME_DIR
 	// points elsewhere.
@@ -274,6 +372,23 @@ func TestReservedDstsOnDarwin(t *testing.T) {
 	if err := checkReserved("linux", "/opt/agent-sandbox/bin"); err != nil {
 		t.Errorf("linux: %v", err)
 	}
+	// /var/run is a symlink to /run in the guest images, so it is the same
+	// reserved namespace.
+	for _, dst := range []string{"/var/run/asb", "/var/run/asb/ready"} {
+		if err := checkReserved("linux", dst); err == nil {
+			t.Errorf("linux: dst %s accepted, /var/run aliases /run", dst)
+		}
+	}
+	for _, dst := range []string{"/var/run/asb", "/var/run/asb/ready", "/var/run/asb-files/0", "/var/run/asb-shares/0"} {
+		if err := checkReserved("darwin", dst); err == nil {
+			t.Errorf("darwin: dst %s accepted, /var/run aliases /run", dst)
+		}
+	}
+	for _, goos := range []string{"linux", "darwin"} {
+		if err := checkReserved(goos, "/var/run/other"); err != nil {
+			t.Errorf("%s: unrelated /var/run path refused: %v", goos, err)
+		}
+	}
 }
 
 func TestResolveMountRejectsResolvedColonComma(t *testing.T) {
@@ -330,9 +445,16 @@ func TestCheckDstResolvesSymlinkedEnvPaths(t *testing.T) {
 	if _, err := resolveMount(Mount{Src: src, Dst: filepath.Join(filepath.Join(env.Home, ".local", "share", "agent-sandbox"), "shadow"), RO: true}, env); err == nil || !strings.Contains(err.Error(), "data dir") {
 		t.Errorf("symlinked DataDir dst = %v, want data dir refusal", err)
 	}
-	// Home through a symlink.
+	// Home through a symlink: both the literal spelling and ~ expansion
+	// must still be refused as the home volume.
 	env.Home = link(env.Home, "home-link")
 	if _, err := resolveMount(Mount{Src: src, Dst: filepath.Join(filepath.Join(base, "home")), RO: true}, env); err == nil || !strings.Contains(err.Error(), "home volume") {
 		t.Errorf("symlinked HOME dst = %v, want home volume refusal", err)
+	}
+	if _, err := resolveMount(Mount{Src: src, Dst: "~", RO: true}, env); err == nil || !strings.Contains(err.Error(), "home volume") {
+		t.Errorf("symlinked HOME ~ dst = %v, want home volume refusal", err)
+	}
+	if _, err := resolveMount(Mount{Src: src, Dst: env.Home, RO: true}, env); err == nil || !strings.Contains(err.Error(), "home volume") {
+		t.Errorf("raw symlink HOME dst = %v, want home volume refusal", err)
 	}
 }

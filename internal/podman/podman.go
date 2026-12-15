@@ -44,6 +44,14 @@ var _ engine.Engine = Client{}
 // Name implements engine.Engine.
 func (c Client) Name() string { return "podman" }
 
+// RetriesExecOn125 implements engine.Engine: podman reserves exit 125 for its
+// own failures, including a vanished container.
+func (c Client) RetriesExecOn125() bool { return true }
+
+// ContainerIDsAreNames implements engine.Engine: podman IDs are hashes and
+// status abbreviates them like podman ps.
+func (c Client) ContainerIDsAreNames() bool { return false }
+
 // Version returns the podman client version, e.g. "6.1.3".
 func (c Client) Version(ctx context.Context) (string, error) {
 	out, err := c.R.Output(ctx, "version", "--format", "{{.Client.Version}}")
@@ -116,7 +124,7 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 // InitVolume implements engine.Engine with the podman one-shot volume init.
 // A volume whose marker exists is already initialized and is left alone;
 // this also covers interrupted starts from before the marker was checked.
-func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string) error {
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string, existing bool) error {
 	initialized, err := c.VolumeInitialized(ctx, volume)
 	if err != nil {
 		return err
@@ -124,7 +132,7 @@ func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, ima
 	if initialized {
 		return nil
 	}
-	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, l)})
+	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, existing, l)})
 }
 
 // VolumeInitialized reports whether the volume holds the init marker. The
@@ -154,31 +162,87 @@ func (c Client) VolumeInitialized(ctx context.Context, volume string) (bool, err
 	}
 }
 
+// volumeMarkerScript returns the shell script that restores the regular
+// volume marker. It removes any existing marker entry without following
+// symlinks: a symlink or non-directory is unlinked; a directory tree is made
+// owner-writable top-down (chmod u+rwx on each real directory before
+// descending) and emptied/removed with rm -f/rmdir, so a non-empty read-only
+// directory (0555/0000 and nested read-only directories) can still be removed
+// by the session user under --cap-drop=all. The marker is created last, after
+// any seed copy.
+func volumeMarkerScript(seed bool) string {
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	if seed {
+		b.WriteString("cp -R --preserve=mode,timestamps /seed/. /v/\n")
+	}
+	b.WriteString(`repair_tree() {
+  chmod u+rwx "$1"
+  set -- "$1"/* "$1"/.[!.]* "$1"/..?*
+  while [ $# -gt 0 ]; do
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+      if [ -e "$1" ] || [ -L "$1" ]; then
+        rm -f "$1"
+      fi
+      shift
+      continue
+    fi
+    repair_tree "$1"
+    rmdir "$1"
+    shift
+  done
+}
+remove_marker() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then
+    rm -f "$1"
+    return
+  fi
+  repair_tree "$1"
+  rmdir "$1"
+}
+remove_marker /v/`)
+	b.WriteString(engine.VolumeMarker)
+	b.WriteString("\ntouch /v/")
+	b.WriteString(engine.VolumeMarker)
+	b.WriteString("\n")
+	return b.String()
+}
+
 // VolumeInitArgs returns the one-shot podman run that gives a new volume to
 // the session user (spec 3.5): under keep-id a fresh volume belongs to
 // container root, and :U chowns it to --user. With a seedDir, its contents
 // are copied in. Optional label maps are added as --label flags so a
 // leftover init container can be found and pruned.
 //
-// The init always leaves engine.VolumeMarker behind, after the seed copy.
-// Podman chowns a volume that is still empty to the user of the next
-// container that mounts it, which is the main container's --user 0:0,
-// undoing :U (verified on podman 6.1).
-func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, l ...map[string]string) []string {
+// An existing volume (existing=true) is only repaired: it is mounted without
+// :U so existing files are not recursively chowned, the seed is never copied,
+// and the marker is restored. Both scripts remove any existing non-regular
+// marker entry (a directory or symlink) without following symlinks and repair
+// owner permissions top-down while removing a directory tree, so non-empty
+// read-only markers (0555/0000, nested read-only directories) are removable
+// as the session user under --cap-drop=all; the regular marker is written
+// last after the seed copy. Podman chowns a volume that is still empty to the
+// user of the next container that mounts it, which is the main container's
+// --user 0:0, undoing :U (verified on podman 6.1).
+func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, existing bool, l ...map[string]string) []string {
 	args := []string{"run", "--rm"}
 	for _, m := range l {
 		args = append(args, labels.Args(m)...)
 	}
+	mount := volume + ":/v:U"
+	if existing {
+		mount = volume + ":/v"
+	}
 	args = append(args,
 		"--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
 		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
-		"-v", volume+":/v:U",
+		"-v", mount,
 	)
-	if seedDir == "" {
-		return append(args, image, "touch", "/v/"+engine.VolumeMarker)
+	seed := !existing && seedDir != ""
+	if seed {
+		args = append(args, "-v", seedDir+":/seed:ro,Z")
 	}
-	return append(append(args, "-v", seedDir+":/seed:ro,Z"), image,
-		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/"+engine.VolumeMarker)
+	return append(args, image, "sh", "-c", volumeMarkerScript(seed))
 }
 
 // VolumeRemove force-removes a named volume. Force also removes every
@@ -406,12 +470,12 @@ func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 
 // EnsureNetwork implements engine.Engine. pasta gives every container its
 // own network namespace, so there is nothing to create.
-func (c Client) EnsureNetwork(context.Context, string, map[string]string) (string, error) {
-	return "", nil
+func (c Client) EnsureNetwork(context.Context, string, map[string]string) (string, bool, error) {
+	return "", false, nil
 }
 
 // NetworkRemove implements engine.Engine; podman sandboxes have no network.
-func (c Client) NetworkRemove(context.Context, string) error { return nil }
+func (c Client) NetworkRemove(context.Context, string, map[string]string) error { return nil }
 
 // ListNetworks implements engine.Engine; podman sandboxes have no network.
 func (c Client) ListNetworks(context.Context, map[string]string) ([]engine.Network, error) {

@@ -88,22 +88,22 @@ type Env struct {
 // validates each, and merges them over Defaults. An empty path means none.
 func Load(globalPath, projectPath string, env Env) (Config, error) {
 	c := Defaults()
-	for _, p := range []string{globalPath, projectPath} {
-		if p == "" {
+	for _, in := range []struct {
+		path    string
+		project bool
+	}{{globalPath, false}, {projectPath, true}} {
+		if in.path == "" {
 			continue
 		}
-		f, err := decodeFile(p)
+		f, err := decodeFile(in.path)
 		if err != nil {
 			return Config{}, err
 		}
 		if f == nil {
 			continue
 		}
-		if err := f.validate(p, env); err != nil {
+		if err := f.validate(in.path, env, in.project); err != nil {
 			return Config{}, err
-		}
-		if p == projectPath && f.AllowCaseInsensitiveFS != nil {
-			return Config{}, fmt.Errorf("%s: allow_case_insensitive_fs is global only; a project cannot relax host protection", p)
 		}
 		c.apply(f)
 	}
@@ -136,8 +136,8 @@ type file struct {
 	Caches       []string          `toml:"caches"`
 	Resources    *fileResources    `toml:"resources"`
 	Strict       *bool             `toml:"strict"`
-	// AllowCaseInsensitiveFS is checked by Load: a project file may not
-	// relax host protection.
+	// AllowCaseInsensitiveFS is global only: validate rejects it in a project
+	// file because a project may not relax host protection.
 	AllowCaseInsensitiveFS *bool   `toml:"allow_case_insensitive_fs"`
 	GitUserName            *string `toml:"git_user_name"`
 	GitUserEmail           *string `toml:"git_user_email"`

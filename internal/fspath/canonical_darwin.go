@@ -36,17 +36,28 @@ func Canonical(p string) string {
 
 func stripDataVolume(p string) (string, bool) {
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	// The bare Data volume root and its ancestors are aliases of / for
+	// protection checks: the Data volume contains /Users (home, .ssh,
+	// other projects) and every firmlinked host path, while SameFile against
+	// / is false because they are distinct mounts. Fail closed by treating
+	// them as / directly.
+	switch {
+	case len(parts) == 1 && strings.EqualFold(parts[0], "System"):
+		return "/", true
+	case len(parts) == 2 && strings.EqualFold(parts[0], "System") && strings.EqualFold(parts[1], "Volumes"):
+		return "/", true
+	}
 	if len(parts) < 3 ||
 		!strings.EqualFold(parts[0], "System") ||
 		!strings.EqualFold(parts[1], "Volumes") ||
 		!strings.EqualFold(parts[2], "Data") {
 		return p, false
 	}
-	rest := parts[3:]
-	candidate := "/"
-	if len(rest) > 0 {
-		candidate = "/" + strings.Join(rest, "/")
+	if len(parts) == 3 {
+		return "/", true
 	}
+	rest := parts[3:]
+	candidate := "/" + strings.Join(rest, "/")
 	if _, err := os.Stat(dataVolumePrefix); err != nil {
 		// Cannot verify the firmlink root; treat the spelling as the alias
 		// (fail closed for protected-path comparisons).
@@ -94,50 +105,6 @@ func canonicalCase(p string) string {
 		return "/"
 	}
 	comps := strings.Split(strings.TrimPrefix(p, "/"), "/")
-	cur := "/"
-	for i, comp := range comps {
-		if comp == "" {
-			continue
-		}
-		entries, err := os.ReadDir(cur)
-		if err != nil {
-			return joinFrom(cur, comps[i:])
-		}
-		exact, folded := "", ""
-		for _, e := range entries {
-			name := e.Name()
-			if name == comp {
-				exact = name
-				break
-			}
-			if folded == "" && strings.EqualFold(name, comp) {
-				folded = name
-			}
-		}
-		switch {
-		case exact != "":
-			cur = filepath.Join(cur, exact)
-		case folded != "":
-			// On a case-sensitive filesystem a differently cased name is a
-			// different path, not an alias: only use the folded entry when
-			// both spellings resolve to the same inode.
-			a, errA := os.Lstat(filepath.Join(cur, comp))
-			b, errB := os.Lstat(filepath.Join(cur, folded))
-			if errA == nil && errB == nil && os.SameFile(a, b) {
-				cur = filepath.Join(cur, folded)
-			} else {
-				return joinFrom(cur, comps[i:])
-			}
-		default:
-			return joinFrom(cur, comps[i:])
-		}
-	}
-	return cur
-}
-
-func joinFrom(base string, rest []string) string {
-	parts := make([]string, 0, 1+len(rest))
-	parts = append(parts, base)
-	parts = append(parts, rest...)
-	return filepath.Join(parts...)
+	out, _ := WalkCase("/", comps, true)
+	return out
 }
