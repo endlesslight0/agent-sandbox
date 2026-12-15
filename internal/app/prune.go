@@ -113,15 +113,35 @@ func (e *env) prune(ctx context.Context, o PruneOptions, out, log io.Writer, con
 		now[itemKey(it)] = it
 	}
 	failed := 0
+	blocked := map[string]bool{} // project ID -> a container may still remain
 	for _, listed := range plan.Remove {
 		it, ok := now[itemKey(listed)]
 		if !ok {
 			fmt.Fprintf(log, "agent-sandbox: kept %s %s: it changed since it was listed\n", listed.Kind, listed.Name)
 			continue
 		}
+		if blocked[it.ProjectID] {
+			switch {
+			case it.Kind == prune.Network:
+				fmt.Fprintf(log, "agent-sandbox: kept %s %s: a container of this project could not be removed\n", it.Kind, it.Name)
+				continue
+			case it.Kind == prune.Volume && (it.HostVolume != nil || it.Stale != nil):
+				fmt.Fprintf(log, "agent-sandbox: kept %s %s: a container of this project could not be removed\n", it.Kind, it.Name)
+				continue
+			}
+		}
 		if err := e.pruneItem(ctx, it); err != nil {
 			fmt.Fprintf(log, "agent-sandbox: could not remove %s %s: %v\n", it.Kind, it.Name, err)
 			failed++
+			if it.Kind == prune.Container {
+				present, perr := e.containerPresent(ctx, it.Ref, it.Name)
+				if perr != nil {
+					fmt.Fprintf(log, "agent-sandbox: checking whether container %s remains: %v\n", it.Name, perr)
+					blocked[it.ProjectID] = true
+				} else if present {
+					blocked[it.ProjectID] = true
+				}
+			}
 			continue
 		}
 		fmt.Fprintf(out, "removed %s %s\n", it.Kind, it.Name)
@@ -143,6 +163,9 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 		return inv, err
 	}
 	if inv.VolumeDirs, err = volstore.List(volstore.Root(e.paths.DataDir)); err != nil {
+		return inv, err
+	}
+	if inv.StaleDirs, err = volstore.ListStale(volstore.Root(e.paths.DataDir)); err != nil {
 		return inv, err
 	}
 	if inv.Networks, err = e.pm.ListNetworks(ctx, labels.Owned()); err != nil {
@@ -203,23 +226,29 @@ func pruneDirs(dataDir string) ([]prune.Dir, error) {
 func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 	switch it.Kind {
 	case prune.Container:
+		var errs []error
 		if it.Stop {
 			if err := e.pm.Stop(ctx, it.Ref, 10); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 		if err := e.pm.Remove(ctx, it.Ref); err != nil {
-			return err
+			errs = append(errs, err)
 		}
-		return engine.RemoveStaged(e.paths.DataDir, it.Name)
+		// Staged copies can hold a kubeconfig; remove them even when the
+		// container removal failed.
+		if err := engine.RemoveStaged(e.paths.DataDir, it.Name); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	case prune.Network:
 		return e.pm.NetworkRemove(ctx, it.Ref)
 	case prune.Volume:
-		if it.HostVolume {
-			return volstore.RemoveVolume(volstore.Root(e.paths.DataDir), volstore.Entry{
-				ProjectID: it.ProjectID, Project: it.Project,
-				Suffix: it.Suffix, Path: it.Ref, Home: it.Suffix == "home",
-			})
+		if it.HostVolume != nil {
+			return volstore.RemoveVolume(volstore.Root(e.paths.DataDir), *it.HostVolume)
+		}
+		if it.Stale != nil {
+			return volstore.RemoveStale(volstore.Root(e.paths.DataDir), *it.Stale)
 		}
 		return e.pm.VolumeRemoveUnused(ctx, it.Ref)
 	case prune.Image:

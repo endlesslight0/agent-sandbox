@@ -264,7 +264,7 @@ func TestMakeHostVolumeDirs(t *testing.T) {
 		t.Errorf("orphaned remove (-want +got):\n%s", diff)
 	}
 	for _, it := range plan.Remove {
-		if !it.HostVolume || it.Suffix != "home" || it.Project != goneRoot {
+		if it.HostVolume == nil || it.HostVolume.Suffix != "home" || it.Project != goneRoot || it.Stale != nil {
 			t.Errorf("host volume item = %+v", it)
 		}
 	}
@@ -353,5 +353,39 @@ func TestMakeNetworks(t *testing.T) {
 		if diff := cmp.Diff(append([]string{}, tc.keep...), render(p.Keep)); diff != "" {
 			t.Errorf("%s: keep (-want +got):\n%s", tc.name, diff)
 		}
+	}
+}
+
+// Incomplete/staging host-volume state follows the same keep/remove rules as
+// complete host volume dirs and carries its validated entry.
+func TestMakeStaleHostVolumeDirs(t *testing.T) {
+	stale := volstore.Stale{
+		ProjectID: live, Project: liveRoot, Suffix: "home", Home: true,
+		Path: "/data/volumes/" + live + "/.home.tmp-x",
+	}
+	plan := Make(Inventory{StaleDirs: []volstore.Stale{stale}}, Options{
+		Kinds: Kinds{Volumes: true}, ProjectID: live,
+	})
+	if len(plan.Remove) != 1 || plan.Remove[0].Stale == nil || plan.Remove[0].Stale.Path != stale.Path ||
+		plan.Remove[0].HostVolume != nil || plan.Remove[0].Name != live+"/.home.tmp-x" {
+		t.Errorf("stale plan = %+v", plan.Remove)
+	}
+	inv := Inventory{
+		StaleDirs:  []volstore.Stale{stale},
+		Containers: []engine.Container{ctr(liveRoot, "default", "running", "p1")},
+	}
+	plan = Make(inv, Options{Kinds: Kinds{Volumes: true}, ProjectID: live})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 1 || !strings.Contains(plan.Keep[0].Reason, "sandbox") {
+		t.Errorf("with sandbox: remove %q keep %q", render(plan.Remove), render(plan.Keep))
+	}
+	// --orphaned recognizes a deleted project from stale metadata alone.
+	staleGone := stale
+	staleGone.ProjectID, staleGone.Project = gone, goneRoot
+	staleGone.Path = "/data/volumes/" + gone + "/.home.tmp-x"
+	plan = Make(Inventory{StaleDirs: []volstore.Stale{staleGone}}, Options{
+		Kinds: Kinds{Volumes: true}, Scope: ScopeOrphaned, Exists: exists,
+	})
+	if len(plan.Remove) != 1 || plan.Remove[0].Stale == nil {
+		t.Errorf("orphaned stale plan = %+v", plan)
 	}
 }

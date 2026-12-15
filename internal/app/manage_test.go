@@ -160,3 +160,92 @@ func TestStopContainerRemovesStagedFilesWhenNetworkRemovalFails(t *testing.T) {
 		t.Errorf("staged files survived a failed network removal: %v", serr)
 	}
 }
+
+// A failed container removal still removes staged copies but must not try
+// to delete the network while the container remains.
+func TestStopContainerFailureCleansStagedAndKeepsNetwork(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "0", "config"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[0] {
+		case "stop":
+			return applecontainertest.Result{}
+		case "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: delete failed"}
+		case "list":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}}]`}
+		case "network":
+			return applecontainertest.Result{Code: 1, Out: "network should not be touched"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.stopContainer(context.Background(), engine.Container{
+		ID: name, Names: []string{name}, State: "running",
+	})
+	if err == nil || !strings.Contains(err.Error(), "delete failed") {
+		t.Errorf("err = %v, want the delete error", err)
+	}
+	if len(f.CallsWith("delete")) != 1 {
+		t.Errorf("remove calls = %q", f.CallsWith("delete"))
+	}
+	if len(f.CallsWith("network")) != 0 {
+		t.Errorf("network touched while container remained: %q", f.CallsWith("network"))
+	}
+	if _, serr := os.Stat(staged); !os.IsNotExist(serr) {
+		t.Errorf("staged files survived failed removal: %v", serr)
+	}
+}
+
+// Stopping an already-stopped container must not call engine Stop (which
+// can fail on some CLIs); cleanup still removes it, staged copies and its
+// network.
+func TestStopContainerSkipsStopForStoppedContainer(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stopCalls := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "stop":
+			stopCalls++
+			return applecontainertest.Result{Code: 1, Out: "container is not running"}
+		case args[0] == "delete":
+			return applecontainertest.Result{}
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	if err := e.stopContainer(context.Background(), engine.Container{
+		ID: name, Names: []string{name}, State: "stopped",
+	}); err != nil {
+		t.Fatalf("stopContainer on stopped container: %v", err)
+	}
+	if stopCalls != 0 {
+		t.Errorf("stop called %d times for an already-stopped container", stopCalls)
+	}
+	if len(f.CallsWith("delete")) != 1 {
+		t.Errorf("remove calls = %q", f.CallsWith("delete"))
+	}
+	if _, serr := os.Stat(staged); !os.IsNotExist(serr) {
+		t.Errorf("staged files survived stop: %v", serr)
+	}
+}

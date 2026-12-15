@@ -197,21 +197,55 @@ func Stop(ctx context.Context, name string, all bool, out io.Writer) error {
 }
 
 func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
-	if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
-		return err
-	}
-	if err := e.pm.Remove(ctx, c.ID); err != nil {
-		return err
-	}
 	name := c.ID
 	if len(c.Names) > 0 {
 		name = c.Names[0]
 	}
-	// Both are cleaned up even if one fails; the staged copies (they can
-	// hold a kubeconfig) go first. The network is Apple container's, the
-	// sandbox's own, named after it.
-	stagedErr := engine.RemoveStaged(e.paths.DataDir, name)
-	return errors.Join(stagedErr, e.pm.NetworkRemove(ctx, name))
+	var errs []error
+	if c.State == "running" {
+		if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	removeErr := e.pm.Remove(ctx, c.ID)
+	if removeErr != nil {
+		errs = append(errs, removeErr)
+	}
+	// The staged copies go even if removal failed: they can hold a
+	// kubeconfig. The network is Apple container's, the sandbox's own, named
+	// after it, and is removed only when the container is actually gone.
+	if err := engine.RemoveStaged(e.paths.DataDir, name); err != nil {
+		errs = append(errs, err)
+	}
+	gone := removeErr == nil
+	if !gone {
+		present, err := e.containerPresent(ctx, c.ID, name)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			gone = !present
+		}
+	}
+	if gone {
+		if err := e.pm.NetworkRemove(ctx, name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// containerPresent reports whether a container with id or name still exists.
+func (e *env) containerPresent(ctx context.Context, id, name string) (bool, error) {
+	cs, err := e.pm.ListContainers(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cs {
+		if c.ID == id || c.ID == name || slices.Contains(c.Names, id) || slices.Contains(c.Names, name) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // WorktreeList shows this project's sandbox worktrees (spec 5.3).

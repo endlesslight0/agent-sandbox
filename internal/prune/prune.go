@@ -68,6 +68,7 @@ type Inventory struct {
 	Containers []engine.Container // every container matching labels.Owned
 	Volumes    []engine.Volume    // every volume matching labels.Owned
 	VolumeDirs []volstore.Entry   // complete host-backed volume dirs (Apple)
+	StaleDirs  []volstore.Stale   // incomplete/stale host-backed volume state
 	Networks   []engine.Network   // every network matching labels.Owned (Apple container)
 	Images     []engine.Image     // every local image
 	Dirs       []Dir
@@ -87,15 +88,18 @@ type Options struct {
 
 // Item is one thing to remove or keep.
 type Item struct {
-	Kind       Kind
-	Ref        string // what podman or the filesystem removes: container ID, volume name, image tag or ID, path
-	Name       string // shown to the user
-	ProjectID  string // "" for base images
-	Project    string // project root, "" if unknown
-	Stop       bool   // a running container: stop it first
-	Reason     string // why a kept item stays
-	HostVolume bool   // Ref is a host volume directory (Apple); Suffix is its volume suffix
-	Suffix     string
+	Kind      Kind
+	Ref       string // what podman or the filesystem removes: container ID, volume name, image tag or ID, path
+	Name      string // shown to the user
+	ProjectID string // "" for base images
+	Project   string // project root, "" if unknown
+	Stop      bool   // a running container: stop it first
+	Reason    string // why a kept item stays
+	// HostVolume, for a complete host-backed volume directory (Apple), and
+	// Stale, for incomplete/staging host-volume state, carry the exact
+	// validated removal target; Ref is then its path.
+	HostVolume *volstore.Entry
+	Stale      *volstore.Stale
 }
 
 // Plan is the outcome of Make.
@@ -207,9 +211,27 @@ func Make(inv Inventory, o Options) Plan {
 				continue
 			}
 			name := mounts.VolumeName(id, v.Suffix)
+			entry := v
 			it := item(Volume, v.Path, name, id)
-			it.HostVolume = true
-			it.Suffix = v.Suffix
+			it.HostVolume = &entry
+			if remaining[id] > 0 {
+				it.Reason = "a sandbox of this project still exists"
+				if !o.Containers {
+					it.Reason += "; prune containers too"
+				}
+				p.Keep = append(p.Keep, it)
+				continue
+			}
+			p.Remove = append(p.Remove, it)
+		}
+		for _, v := range sortedBy(inv.StaleDirs, func(v volstore.Stale) string { return v.Path }) {
+			id := v.ProjectID
+			if !selected(id) {
+				continue
+			}
+			entry := v
+			it := item(Volume, v.Path, staleName(v), id)
+			it.Stale = &entry
 			if remaining[id] > 0 {
 				it.Reason = "a sandbox of this project still exists"
 				if !o.Containers {
@@ -319,6 +341,11 @@ func projectRoots(inv Inventory) map[string]string {
 			roots[v.ProjectID] = v.Project
 		}
 	}
+	for _, v := range inv.StaleDirs {
+		if v.ProjectID != "" && filepath.IsAbs(v.Project) && project.ComputeID(v.Project) == v.ProjectID {
+			roots[v.ProjectID] = v.Project
+		}
+	}
 	for _, n := range inv.Networks {
 		add(n.Labels)
 	}
@@ -376,6 +403,10 @@ func shortID(id string) string {
 		return id[:12]
 	}
 	return id
+}
+
+func staleName(s volstore.Stale) string {
+	return s.ProjectID + "/" + filepath.Base(s.Path)
 }
 
 func sortedBy[T any](s []T, key func(T) string) []T {

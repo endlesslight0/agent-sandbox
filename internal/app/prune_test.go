@@ -13,6 +13,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -426,5 +428,187 @@ func TestPruneContainerRemovesStagedFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(staged); !os.IsNotExist(err) {
 		t.Error("staged files survived container removal")
+	}
+}
+
+func TestPruneKeepsHostVolumeAndRemovesStagedOnContainerFailure(t *testing.T) {
+	const root = "/src/prune-fail"
+	data := t.TempDir()
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  p,
+	}
+	if _, err := makeHostVolumeIn(t, data, root, "home"); err != nil {
+		t.Fatal(err)
+	}
+	name := project.ContainerName(p.ID, "default")
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "0", "config"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, _ := json.Marshal(labels.Container(p, "default", "ro", "img", ""))
+	e.pm = podman.Client{R: &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		switch args[0] {
+		case "ps":
+			return podmantest.Result{Out: fmt.Sprintf(`[{"Id":"c1","Names":["%s"],"State":"running","Labels":%s}]`, name, l)}
+		case "rm":
+			return podmantest.Result{Code: 125, Out: "remove failed"}
+		case "stop":
+			return podmantest.Result{}
+		case "images":
+			return podmantest.Result{Out: "[]"}
+		case "volume":
+			if len(args) > 1 && args[1] == "ls" {
+				return podmantest.Result{Out: "[]"}
+			}
+		}
+		return podmantest.Result{}
+	}}}
+	var out, log bytes.Buffer
+	err := e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Containers: true, Volumes: true}, Force: true,
+	}, &out, &log, func(int) (bool, error) { return true, nil })
+	if err == nil {
+		t.Fatalf("prune succeeded despite container removal failure\n%s", log.String())
+	}
+	if ents, err := volstore.List(volstore.Root(data)); err != nil || len(ents) != 1 {
+		t.Errorf("host volume after failed container removal = %+v, %v; want kept", ents, err)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Errorf("staged files survived failed container removal: %v", err)
+	}
+	if !strings.Contains(log.String(), "kept volume") {
+		t.Errorf("log does not mention kept volume:\n%s", log.String())
+	}
+}
+
+func TestPruneAppleKeepsHostVolumeAndNetworkOnContainerFailure(t *testing.T) {
+	const root = "/src/apple-prune"
+	data := t.TempDir()
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	name := project.ContainerName(p.ID, "default")
+	entry, err := makeHostVolumeIn(t, data, root, "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labelsJSON, _ := json.Marshal(labels.Container(p, "default", "ro", "img", ""))
+	networkLabels, _ := json.Marshal(labels.Network(p, "default"))
+	netDelete := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "stop":
+			return applecontainertest.Result{}
+		case args[0] == "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: delete failed"}
+		case args[0] == "list":
+			return applecontainertest.Result{Out: fmt.Sprintf(
+				`[{"id":%q,"configuration":{"labels":%s},"status":{"state":"running"}}]`, name, labelsJSON)}
+		case args[0] == "volume" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: fmt.Sprintf(
+				`[{"id":%q,"configuration":{"name":%q,"labels":%s},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`, name, name, networkLabels)}
+		case args[0] == "network" && args[1] == "delete":
+			netDelete++
+			return applecontainertest.Result{}
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  p,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	var out, log bytes.Buffer
+	err = e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Containers: true, Volumes: true}, Force: true,
+	}, &out, &log, func(int) (bool, error) { return true, nil })
+	if err == nil {
+		t.Fatalf("prune succeeded despite container removal failure\n%s", log.String())
+	}
+	if _, err := os.Stat(entry.Path); err != nil {
+		t.Errorf("host volume removed although container removal failed: %v", err)
+	}
+	if netDelete != 0 {
+		t.Errorf("network delete called %d times while container remained", netDelete)
+	}
+	if strings.Contains(out.String(), "removed network") || strings.Contains(out.String(), "removed volume") {
+		t.Errorf("prune reported removals it did not do:\n%s", out.String())
+	}
+	if !strings.Contains(log.String(), "kept volume") || !strings.Contains(log.String(), "kept network") {
+		t.Errorf("log lacking kept volume/network:\n%s", log.String())
+	}
+}
+
+func TestPruneStaleHostVolumeState(t *testing.T) {
+	const root = "/src/stale"
+	e := newHostPruneEnv(t, root, nil)
+	volRoot := volstore.Root(e.paths.DataDir)
+	projectDir, err := volstore.EnsureProject(volRoot, e.proj.ID, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleDir := filepath.Join(projectDir, ".home.tmp-leftover")
+	if err := os.MkdirAll(staleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	incomplete := filepath.Join(projectDir, "npm")
+	if err := os.MkdirAll(incomplete, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	readyTemp := filepath.Join(projectDir, ".home.ready-leftover")
+	if err := os.WriteFile(readyTemp, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unknown := filepath.Join(projectDir, "mystery")
+	if err := os.MkdirAll(unknown, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unknown, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry run lists the stale entries and removes nothing.
+	var out, log bytes.Buffer
+	asked := false
+	err = e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Volumes: true}, DryRun: true,
+	}, &out, &log, func(int) (bool, error) { asked = true; return true, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked {
+		t.Error("dry run asked for confirmation")
+	}
+	for _, name := range []string{".home.tmp-leftover", "npm", ".home.ready-leftover"} {
+		if !strings.Contains(out.String(), e.proj.ID+"/"+name) {
+			t.Errorf("dry-run output lacks stale %s:\n%s", name, out.String())
+		}
+	}
+	for _, p := range []string{staleDir, incomplete, readyTemp} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("dry run removed %s: %v", p, err)
+		}
+	}
+
+	out.Reset()
+	if err := e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Volumes: true},
+	}, &out, &log, func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{staleDir, incomplete, readyTemp} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Errorf("stale %s survived prune: %v", p, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(unknown, "keep")); err != nil {
+		t.Errorf("prune removed an unknown directory: %v", err)
 	}
 }
