@@ -66,6 +66,9 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	if err != nil {
 		return Mount{}, fmt.Errorf("src %q: %w", m.Src, err)
 	}
+	// Canonical resolves the on-disk case and macOS firmlink aliases, so a
+	// protected path cannot be reached under another spelling.
+	real = fspath.Canonical(real)
 	if err := checkSrc(real, !m.RO, env); err != nil {
 		return Mount{}, fmt.Errorf("src %q (resolves to %s): %w", m.Src, real, err)
 	}
@@ -81,6 +84,7 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	if err != nil {
 		return Mount{}, fmt.Errorf("dst %w", err)
 	}
+	dst = fspath.Canonical(dst)
 	if err := checkDst(dst, env); err != nil {
 		return Mount{}, fmt.Errorf("dst %q: %w", m.Dst, err)
 	}
@@ -103,7 +107,8 @@ func expandHome(p, home string) (string, error) {
 }
 
 func checkSrc(real string, rw bool, env Env) error {
-	home := fspath.Real(env.Home)
+	real = fspath.Canonical(real)
+	home := fspath.Canonical(fspath.Real(env.Home))
 	if real == "/" || real == home {
 		return errors.New("mounting / or $HOME is not allowed")
 	}
@@ -111,7 +116,7 @@ func checkSrc(real string, rw bool, env Env) error {
 		if real == "/Volumes" {
 			return errors.New("/Volumes is protected; mount a volume's directory instead")
 		}
-		if real == fspath.Real(os.TempDir()) {
+		if real == fspath.Canonical(fspath.Real(os.TempDir())) {
 			return errors.New("$TMPDIR is protected")
 		}
 	}
@@ -119,7 +124,7 @@ func checkSrc(real string, rw bool, env Env) error {
 		if !filepath.IsAbs(d) {
 			continue
 		}
-		if fspath.Within(real, fspath.Real(d)) {
+		if fspath.Within(real, fspath.Canonical(fspath.Real(d))) {
 			return fmt.Errorf("%s is protected", d)
 		}
 	}
@@ -127,12 +132,12 @@ func checkSrc(real string, rw bool, env Env) error {
 		if !filepath.IsAbs(d) {
 			continue
 		}
-		if fspath.Overlap(real, fspath.Real(d)) {
+		if fspath.Overlap(real, fspath.Canonical(fspath.Real(d))) {
 			return fmt.Errorf("it overlaps %s; the project is mounted already, and mounting its parents or parts separately would bypass the read-only overlays", d)
 		}
 	}
 	if env.MountPoint != nil {
-		if vd := worktree.VolumeDir(real, env.MountPoint); vd != "" && fspath.Overlap(real, vd) {
+		if vd := worktree.VolumeDir(real, env.MountPoint); vd != "" && fspath.Overlap(real, fspath.Canonical(vd)) {
 			return fmt.Errorf("it overlaps %s, which holds the sandboxes' worktrees", vd)
 		}
 	}
@@ -145,7 +150,7 @@ func checkSrc(real string, rw bool, env Env) error {
 			if !filepath.IsAbs(d) {
 				continue
 			}
-			if fspath.Overlap(real, fspath.Real(d)) {
+			if fspath.Overlap(real, fspath.Canonical(fspath.Real(d))) {
 				return fmt.Errorf("read-write mount overlaps $PATH directory %s", d)
 			}
 		}
@@ -158,6 +163,7 @@ func checkSrc(real string, rw bool, env Env) error {
 // as a read-write directory mount, and it must not contain $HOME or any
 // protected path either, since the VM sees the whole folder.
 func checkShare(dir string, env Env) error {
+	dir = fspath.Canonical(dir)
 	if err := checkSrc(dir, true, env); err != nil {
 		return err
 	}
@@ -166,7 +172,7 @@ func checkShare(dir string, env Env) error {
 		contained = append(contained, os.TempDir())
 	}
 	for _, d := range contained {
-		if filepath.IsAbs(d) && fspath.Within(fspath.Real(d), dir) {
+		if filepath.IsAbs(d) && fspath.Within(fspath.Canonical(fspath.Real(d)), dir) {
 			return fmt.Errorf("it contains %s", d)
 		}
 	}
@@ -194,13 +200,14 @@ func deniedPaths(env Env) []string {
 }
 
 func checkDst(dst string, env Env) error {
-	if dst == "/" || dst == env.Home {
+	dst = fspath.Canonical(dst)
+	if dst == "/" || dst == fspath.Canonical(env.Home) {
 		return errors.New("must not replace / or the home volume")
 	}
-	if env.ProjectRoot != "" && fspath.Within(dst, env.ProjectRoot) {
+	if env.ProjectRoot != "" && fspath.Within(dst, fspath.Canonical(env.ProjectRoot)) {
 		return errors.New("must not shadow files of the project mount")
 	}
-	if env.DataDir != "" && fspath.Within(dst, env.DataDir) {
+	if env.DataDir != "" && fspath.Within(dst, fspath.Canonical(env.DataDir)) {
 		return errors.New("must not shadow the agent-sandbox data dir (worktrees are mounted from there)")
 	}
 	if worktree.InVolumeDir(dst) {
