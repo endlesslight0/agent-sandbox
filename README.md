@@ -37,9 +37,13 @@ binary already embeds the guest binary. Once a release exists, it can be install
 
 ```sh
 VERSION=X.Y.Z  # a published release tag, without the leading v
-curl -fsSLO "https://github.com/kubermatic-labs/agent-sandbox/releases/download/v${VERSION}/agent-sandbox_${VERSION}_darwin_arm64.tar.gz"
-tar -xzf "agent-sandbox_${VERSION}_darwin_arm64.tar.gz" agent-sandbox
-install -m 0755 agent-sandbox /usr/local/bin/  # or another directory on $PATH
+ARCHIVE="agent-sandbox_${VERSION}_darwin_arm64.tar.gz"
+BASE="https://github.com/kubermatic-labs/agent-sandbox/releases/download/v${VERSION}"
+curl -fsSLO "${BASE}/${ARCHIVE}" -O "${BASE}/checksums.txt"
+# check only this archive; shasum -c fails if checksums.txt does not list it
+grep " ${ARCHIVE}\$" checksums.txt | shasum -a 256 -c - &&
+  tar -xzf "${ARCHIVE}" agent-sandbox &&
+  install -m 0755 agent-sandbox /usr/local/bin/  # or another directory on $PATH
 ```
 
 The release binary is not notarized. `curl` does not quarantine the download, but an archive downloaded with a browser
@@ -58,10 +62,6 @@ make lint
 The integration tests use `AGENT_SANDBOX_CONFIG_DIR` and `AGENT_SANDBOX_DATA_DIR` to keep their state out of yours;
 they never change `XDG_*`, which would also move podman's own configuration and image store. On macOS, integration
 projects live under `$HOME` (not `$TMPDIR`, which is also the runtime dir).
-
-For the macOS/Apple container change, the Linux (podman) integration suite was not re-run on a Linux host. Linux
-behaviour is covered by the frozen, byte-identical podman goldens and the Linux unit tests; run `make integration` on a
-Linux box to repeat the escape tests there.
 
 Agents can authenticate through `~/.config/agent-sandbox/secrets.env` (see [Secrets](#secrets)):
 

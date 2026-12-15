@@ -938,7 +938,7 @@ evaluated for `SandboxCaps`, podman's `--cap-add` set; where rules overlap the m
 (errno rules before allow rules); a foreign architecture is killed and unknown syscalls get `ENOSYS`. Syscall numbers
 are generated from `golang.org/x/sys`. `_sessions` prints
 `initd.CountSessions("/proc", …)` minus its own pid and the allowlist proxy (by uid); Apple has no `top`, so `status`
-uses it.
+uses it. It runs as container root (the exec default) and only reads `/proc`; sessions cannot reach it.
 
 ### 12.5 Network (vmnet profile)
 
