@@ -20,30 +20,46 @@ type FileState struct {
 }
 
 // Snapshot hashes and records the mode of every existing regular file in
-// the resolved deny-list. It is the detection half of the case-insensitive
-// opt-in: on such a volume a write to ".ENVRC" changes the protected
-// ".envrc" without changing its path (spec 3.5, D2).
-func Snapshot(root string, deny []string) (map[string]FileState, error) {
+// the resolved deny-list and at the extra absolute host paths (protected
+// files outside the mounted tree, such as worktree admin files or a
+// read-only file inside an external read-write mount). It is the detection
+// half of the case-insensitive opt-in: on such a volume a write to ".ENVRC"
+// changes the protected ".envrc" without changing its path (spec 12.6).
+func Snapshot(root string, deny []string, extra ...string) (map[string]FileState, error) {
 	out := map[string]FileState{}
 	for _, rel := range deny {
-		p := filepath.Join(root, rel)
-		fi, err := os.Lstat(p)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
+		if err := snapshotFile(filepath.Join(root, rel), out); err != nil {
 			return nil, err
 		}
-		if !fi.Mode().IsRegular() {
-			continue // a directory overlay is enforced at the dentry
+	}
+	for _, p := range extra {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("protected file %q is not absolute", p)
 		}
-		h, err := hashFile(p)
-		if err != nil {
+		if err := snapshotFile(filepath.Clean(p), out); err != nil {
 			return nil, err
 		}
-		out[p] = FileState{Hash: h, Mode: fi.Mode().Perm()}
 	}
 	return out, nil
+}
+
+func snapshotFile(p string, out map[string]FileState) error {
+	fi, err := os.Lstat(p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil // a directory overlay is enforced at the dentry
+	}
+	h, err := hashFile(p)
+	if err != nil {
+		return err
+	}
+	out[p] = FileState{Hash: h, Mode: fi.Mode().Perm()}
+	return nil
 }
 
 // Compare reports every protected file whose content, mode or existence

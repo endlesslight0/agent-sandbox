@@ -133,6 +133,34 @@ func TestTreeBaselinePath(t *testing.T) {
 
 // Baselines written before the Findings marker were a plain map; ro-mode
 // files at the legacy path must keep loading.
+func TestMergePresent(t *testing.T) {
+	old := FileState{Hash: "old", Mode: 0o644}
+	modified := FileState{Hash: "new", Mode: 0o600}
+	added := "/p/.mcp.json"
+	base := map[string]FileState{"/p/.envrc": old}
+	current := map[string]FileState{
+		"/p/.envrc": modified, // existing entries are never overwritten
+		added:       {Hash: "x", Mode: 0o644},
+	}
+	got, changed := MergePresent(base, current)
+	if !changed {
+		t.Error("MergePresent did not report the added file")
+	}
+	if got["/p/.envrc"] != old {
+		t.Errorf("existing baseline entry overwritten: %+v", got["/p/.envrc"])
+	}
+	if got[added].Hash != "x" {
+		t.Errorf("new protected file missing: %+v", got)
+	}
+	if _, changed := MergePresent(got, current); changed {
+		t.Error("MergePresent reported a change with nothing new")
+	}
+	// Deleted files stay in the baseline so Compare reports the deletion.
+	if _, ok := got["/p/.deleted"]; ok {
+		t.Error("unexpected key")
+	}
+}
+
 func TestLoadBaselinePlainMap(t *testing.T) {
 	path := BaselinePath(t.TempDir(), "p-1")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

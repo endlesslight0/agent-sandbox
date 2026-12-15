@@ -29,7 +29,7 @@ func TestReadEnvFilePreservesValues(t *testing.T) {
 
 func TestReadEnvFileAcceptedNames(t *testing.T) {
 	// Both podman's --env-file and Apple container's --env accept these.
-	for _, name := range []string{"GOOD", "MY-VAR", "1BAD", "A.B", "A B"} {
+	for _, name := range []string{"GOOD", "MY-VAR", "1BAD", "A.B", "A B", "A-B_C.1"} {
 		if err := CheckEnvName(name); err != nil {
 			t.Errorf("CheckEnvName(%q) = %v, want accepted", name, err)
 		}
@@ -45,7 +45,10 @@ func TestReadEnvFileAcceptedNames(t *testing.T) {
 }
 
 func TestReadEnvFileBadName(t *testing.T) {
-	for _, bad := range []string{"", "A=B", "A\x00B", "A\tB", " A"} {
+	for _, bad := range []string{
+		"", " ", " A", "A ", "A=B", "A\x00B", "A\tB", "A\nB", "A\x7fB",
+		"A:B", "A;B", `A"B`, "A/B", "A$B", "AéB", "A\u0085B",
+	} {
 		if err := CheckEnvName(bad); err == nil {
 			t.Errorf("CheckEnvName(%q) accepted", bad)
 		}
@@ -60,6 +63,13 @@ func TestReadEnvFileBadName(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "SECRETVALUE") {
 		t.Errorf("error contains the value: %v", err)
+	}
+	for _, line := range []string{" FOO=SECRETVALUE\n", "FOO =SECRETVALUE\n", "A:B=SECRETVALUE\n", "AéB=SECRETVALUE\n"} {
+		path = writeEnv(t, "GOOD=1\n"+line)
+		_, err = ReadEnvFile(path)
+		if err == nil || !strings.Contains(err.Error(), ":2:") || strings.Contains(err.Error(), "SECRETVALUE") {
+			t.Errorf("bad name line %q: err = %v", line, err)
+		}
 	}
 	path = writeEnv(t, "GOOD=1\nA\x00B=SECRETVALUE\n")
 	_, err = ReadEnvFile(path)

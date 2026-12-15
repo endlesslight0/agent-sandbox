@@ -16,10 +16,7 @@ import (
 // tested against the real filesystem.
 func darwinAliasEnv(t *testing.T) Env {
 	t.Helper()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := testTempRoot(t)
 	parent := filepath.Join(base, "Parent")
 	home := filepath.Join(parent, "Home")
 	for _, d := range []string{

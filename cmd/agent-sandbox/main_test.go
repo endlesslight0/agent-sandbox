@@ -1,13 +1,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -218,4 +224,162 @@ func TestSessionRequiresDash(t *testing.T) {
 	if code == 0 || !strings.Contains(stderr.String(), "follow --") {
 		t.Errorf("code %d, stderr %q", code, stderr.String())
 	}
+}
+
+// The real CLI process handles SIGINT and SIGTERM through signal.NotifyContext:
+// an interrupted command sees its context cancelled and the wrapper exits 1
+// with the cancellation error instead of being terminated by the signal's
+// default disposition.
+func TestSignalWiring(t *testing.T) {
+	for name, sig := range map[string]os.Signal{"SIGINT": os.Interrupt, "SIGTERM": syscall.SIGTERM} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestSignalHelperProcess")
+			cmd.Env = append(os.Environ(), "ASB_SIGNAL_HELPER=1")
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			line, err := bufio.NewReader(stdout).ReadString('\n')
+			if err != nil || line != "ready\n" {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("helper did not become ready: %q, %v, stderr %q", line, err, stderr.String())
+			}
+			if err := cmd.Process.Signal(sig); err != nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err := <-done:
+				var ee *exec.ExitError
+				if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+					t.Fatalf("exit = %v, want exit 1; stderr %q", err, stderr.String())
+				}
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatal("wrapper did not stop on signal")
+			}
+			if !strings.Contains(stderr.String(), "context canceled") {
+				t.Errorf("stderr = %q, want context canceled", stderr.String())
+			}
+		})
+	}
+}
+
+func TestSignalContextRouting(t *testing.T) {
+	internal := [][]string{
+		{"_init"},
+		{"_init", "--network=open"},
+		{"_proxy", "--listen=127.0.0.1:0"},
+		{"_session", "--", "true"},
+		{"_sessions"},
+	}
+	for _, args := range internal {
+		if usesSignalContext(args) {
+			t.Errorf("internal command %q would get signal.NotifyContext", args)
+		}
+	}
+	normal := [][]string{
+		nil,
+		{"--", "true"},
+		{"-n", "dev", "--", "claude"},
+		{"build"},
+		{"trust"},
+		{"status"},
+		{"stop"},
+		{"worktree", "list"},
+		{"prune", "all"},
+		{"--", "_proxy"},
+	}
+	for _, args := range normal {
+		if !usesSignalContext(args) {
+			t.Errorf("normal command %q would keep default signal handling", args)
+		}
+	}
+}
+
+// _proxy must terminate on SIGTERM via the default disposition, not swallow
+// it through the CLI's NotifyContext handler; _init relies on the proxy's
+// death to stop the sandbox.
+func TestProxyTerminatesOnSIGTERM(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=TestProxySIGTERMHelperProcess")
+	cmd.Env = append(os.Environ(), "ASB_PROXY_HELPER=1", "ASB_PROXY_ADDR="+addr)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("proxy did not listen on %s; stderr %q", addr, stderr.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("_proxy exit = %v, want termination by SIGTERM", err)
+		}
+		ws, ok := ee.Sys().(syscall.WaitStatus)
+		if !ok || !ws.Signaled() || ws.Signal() != syscall.SIGTERM {
+			t.Fatalf("_proxy wait status = %v (error %v), want SIGTERM", ws, err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("_proxy swallowed SIGTERM; stderr %q", stderr.String())
+	}
+}
+
+func TestProxySIGTERMHelperProcess(t *testing.T) {
+	if os.Getenv("ASB_PROXY_HELPER") != "1" {
+		return
+	}
+	addr := os.Getenv("ASB_PROXY_ADDR")
+	os.Exit(runWithSignals([]string{"_proxy", "--listen=" + addr}, os.Stderr, commands{}))
+}
+
+// TestSignalHelperProcess is the subprocess of TestSignalWiring; it calls the
+// same runWithSignals entry point main uses.
+func TestSignalHelperProcess(t *testing.T) {
+	if os.Getenv("ASB_SIGNAL_HELPER") != "1" {
+		return
+	}
+	cmds := commands{
+		run: func(ctx context.Context, _ app.RunOptions) (int, error) {
+			fmt.Fprintln(os.Stdout, "ready")
+			<-ctx.Done()
+			return 1, ctx.Err()
+		},
+	}
+	os.Exit(runWithSignals([]string{"--", "wait"}, os.Stderr, cmds))
 }

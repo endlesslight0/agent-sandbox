@@ -14,16 +14,21 @@ type EnvVar struct {
 }
 
 // CheckEnvName accepts the names podman's --env-file and Apple container's
-// --env NAME both accept: any non-empty printable name without '=' (letters,
-// digits, '-', '.', '_' and spaces inside; verified on podman 6.2.1 and
-// container 1.7.1). Control characters, NUL and surrounding whitespace are
-// refused as unsafe in argv and an environment.
+// --env NAME both accept (verified on podman 6.2.1 and container 1.7.1):
+// non-empty ASCII names containing only letters, digits, '-', '.', '_' and
+// spaces inside (no leading or trailing space). '=', control characters,
+// punctuation outside that set and non-ASCII characters are refused as
+// unsafe in argv and an environment.
 func CheckEnvName(name string) error {
-	if name == "" || strings.TrimSpace(name) != name || strings.ContainsRune(name, '=') {
+	if name == "" || name[0] == ' ' || name[len(name)-1] == ' ' {
 		return fmt.Errorf("%q is not a valid environment variable name", name)
 	}
-	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '-', c == '.', c == '_', c == ' ':
+		default:
 			return fmt.Errorf("%q is not a valid environment variable name", name)
 		}
 	}
@@ -58,7 +63,7 @@ func ReadEnvFile(path string) ([]EnvVar, error) {
 		if eq < 0 {
 			return nil, fmt.Errorf("%s:%d: line has no '='", path, i+1)
 		}
-		name := strings.TrimSpace(line[:eq])
+		name := line[:eq]
 		if err := CheckEnvName(name); err != nil {
 			return nil, fmt.Errorf("%s:%d: %w", path, i+1, err)
 		}

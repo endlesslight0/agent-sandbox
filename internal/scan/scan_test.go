@@ -193,6 +193,86 @@ func TestScanFoldsDenyListCase(t *testing.T) {
 	}
 }
 
+// On a case-insensitive volume a nested ".GIT" is the same directory as
+// ".git" for host git and must be reported too.
+func TestScanNestedUpperCaseGitCaseInsensitive(t *testing.T) {
+	root := realTemp(t)
+	mk(t, root, map[string]string{
+		".git/config":      "",
+		"sub/.GIT/config":  "[core]\n\tfsmonitor = x\n",
+		"sub/.GIT/hooks/x": "",
+	})
+	in := Input{
+		Root: root, RootHadGit: true, GitDir: filepath.Join(root, ".git"),
+		Deny:            []string{".git"},
+		Overlaid:        map[string]bool{filepath.Join(root, ".git"): true, filepath.Join(root, ".GIT"): true},
+		CaseInsensitive: true,
+	}
+	got := Scan(in)
+	want := []Finding{{Path: filepath.Join(root, "sub/.GIT"), Reason: reasonNestedGit}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("folded .GIT scan (-want +got):\n%s", diff)
+	}
+	// Top-level .GIT is the expected repository on such a volume.
+	if err := os.Rename(filepath.Join(root, ".git"), filepath.Join(root, ".GIT")); err != nil {
+		t.Fatal(err)
+	}
+	got = Scan(in)
+	want = []Finding{{Path: filepath.Join(root, "sub/.GIT"), Reason: reasonNestedGit}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("top-level .GIT reported (-want +got):\n%s", diff)
+	}
+}
+
+// External protected files (worktree admin files, a read-only file inside
+// an external read-write mount) are scanned for unprotected paths outside
+// the mounted tree.
+func TestScanExternalProtectedFiles(t *testing.T) {
+	root := realTemp(t)
+	base := realTemp(t)
+	ext := filepath.Join(base, "x.conf")
+	if err := os.WriteFile(ext, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in := Input{Root: root, External: []ExternalFile{{Path: ext, Guest: "/data/x.conf"}}}
+	if got := Scan(in); len(got) != 1 || got[0].Path != ext || got[0].Reason != reasonUnprotected {
+		t.Errorf("unprotected external file = %+v", got)
+	}
+	in.Overlaid = map[string]bool{"/data/x.conf": true}
+	if got := Scan(in); len(got) != 0 {
+		t.Errorf("overlaid external file reported: %+v", got)
+	}
+}
+
+func TestSnapshotExtraFilesAndCompare(t *testing.T) {
+	root := t.TempDir()
+	base := t.TempDir()
+	ext := filepath.Join(base, "admin.conf")
+	if err := os.WriteFile(ext, []byte("v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := Snapshot(root, nil, ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 1 || before[ext].Hash == "" {
+		t.Fatalf("snapshot with extra = %+v", before)
+	}
+	if err := os.WriteFile(ext, []byte("v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	after, err := Snapshot(root, nil, ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Compare(before, after); len(got) != 1 || got[0].Path != ext {
+		t.Errorf("external change = %+v", got)
+	}
+	if _, err := Snapshot(root, nil, "relative/path"); err == nil {
+		t.Error("relative extra path accepted")
+	}
+}
+
 func TestSnapshotAndCompare(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {

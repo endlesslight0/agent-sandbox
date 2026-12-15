@@ -24,15 +24,24 @@ type Finding struct {
 	Reason string
 }
 
+// ExternalFile is a protected host file outside Root whose guest path is
+// overlaid read-only by a guest file bind: worktree admin files, or a
+// read-only file inside an external read-write directory mount.
+type ExternalFile struct {
+	Path  string // host path, absolute
+	Guest string // guest path where the bind is applied; "" means Path
+}
+
 // Input describes what to scan.
 type Input struct {
 	Root       string          // the mounted tree, a real path
 	RootHadGit bool            // <Root>/.git existed when the sandbox started
 	GitDir     string          // the protected top-level git dir, "" if none
 	Deny       []string        // deny-list entries, root-relative
+	External   []ExternalFile  // protected files outside Root (worktree admin, config file binds)
 	Overlaid   map[string]bool // absolute paths overlaid read-only in the sandbox
 	// CaseInsensitive matches each deny-list component case-insensitively,
-	// so a planted ".ENVRC" is found next to an overlaid ".envrc" (D2).
+	// so a planted ".ENVRC" is found next to an overlaid ".envrc" (spec 12.6).
 	CaseInsensitive bool
 }
 
@@ -62,9 +71,11 @@ func Scan(in Input) []Finding {
 			return nil
 		}
 		name := d.Name()
-		if name == ".git" {
+		isGit := name == ".git" || (in.CaseInsensitive && strings.EqualFold(name, ".git"))
+		if isGit {
+			top := p == topGit || (in.CaseInsensitive && strings.EqualFold(p, topGit))
 			switch {
-			case p == topGit && in.RootHadGit:
+			case top && in.RootHadGit:
 			case d.Type().IsRegular() && pointsInto(p, in.GitDir):
 				// A submodule or worktree .git file into the protected git dir.
 			default:
@@ -88,6 +99,25 @@ func Scan(in Input) []Finding {
 			}
 		}
 		if _, err := os.Lstat(p); err != nil || in.Overlaid[p] {
+			continue
+		}
+		if _, ok := found[p]; !ok {
+			found[p] = reasonUnprotected
+		}
+	}
+	for _, ex := range in.External {
+		if ex.Path == "" {
+			continue
+		}
+		p := filepath.Clean(ex.Path)
+		if _, err := os.Lstat(p); err != nil {
+			continue
+		}
+		guest := ex.Guest
+		if guest == "" {
+			guest = p
+		}
+		if in.Overlaid[guest] || in.Overlaid[p] {
 			continue
 		}
 		if _, ok := found[p]; !ok {
@@ -135,7 +165,7 @@ func pointsInto(p, gitDir string) bool {
 	if err != nil {
 		return false
 	}
-	return fspath.Within(fspath.Real(target), fspath.Real(gitDir))
+	return fspath.Within(fspath.Canonical(fspath.Real(target)), fspath.Canonical(fspath.Real(gitDir)))
 }
 
 // StatesDir holds one state dir per project, named by project ID.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/hostgit"
@@ -63,6 +64,14 @@ func Ensure(ctx context.Context, git hostgit.Runner, in Input) (Worktree, error)
 	}
 	path = fspath.Real(path)
 
+	// If the worktree already exists, validate its admin files before git
+	// reads them: a symlink planted in the writable admin directory must be
+	// refused, not followed by host git or later mount plans.
+	if fi, err := os.Lstat(path); err == nil && fi.IsDir() {
+		if err := precheckWorktreeAdmin(path, gitDir); err != nil {
+			return Worktree{}, err
+		}
+	}
 	registered, err := registeredWorktrees(ctx, git, in.Root)
 	if err != nil {
 		return Worktree{}, err
@@ -83,12 +92,24 @@ func Ensure(ctx context.Context, git hostgit.Runner, in Input) (Worktree, error)
 	}
 	w.Path = path
 
-	admin, err := hostgit.ReadGitFile(filepath.Join(path, ".git"))
+	wtGitFile := filepath.Join(path, ".git")
+	if fi, err := os.Lstat(wtGitFile); err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+		return Worktree{}, fmt.Errorf("%s is not a regular .git file", wtGitFile)
+	}
+	admin, err := hostgit.ReadGitFile(wtGitFile)
 	if err != nil {
 		return Worktree{}, err
 	}
-	if !fspath.Within(admin, filepath.Join(gitDir, "worktrees")) || admin == filepath.Join(gitDir, "worktrees") {
-		return Worktree{}, fmt.Errorf("%s/.git points to %s, outside %s/worktrees", path, admin, gitDir)
+	worktreesDir := filepath.Join(gitDir, "worktrees")
+	if filepath.Dir(admin) != worktreesDir || admin == worktreesDir {
+		return Worktree{}, fmt.Errorf("%s/.git points to %s, not directly under %s", path, admin, worktreesDir)
+	}
+	admin = fspath.Canonical(admin)
+	if fi, err := os.Lstat(admin); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return Worktree{}, fmt.Errorf("worktree admin dir %s is not a directory", admin)
+	}
+	if fspath.Canonical(fspath.Real(admin)) != admin {
+		return Worktree{}, fmt.Errorf("worktree admin dir %s is a symlink or lies under one", admin)
 	}
 	w.AdminDir = admin
 
@@ -100,20 +121,103 @@ func Ensure(ctx context.Context, git hostgit.Runner, in Input) (Worktree, error)
 			return Worktree{}, fmt.Errorf("preparing %s: %w", d, err)
 		}
 	}
+	// These files are bind-mounted read-only (or overlaid) in the sandbox;
+	// a symlink or non-regular file planted in the writable admin directory
+	// must never be accepted as a mount source.
+	for _, name := range []string{"commondir", "gitdir"} {
+		if _, err := checkRegularFile(filepath.Join(admin, name), true); err != nil {
+			return Worktree{}, fmt.Errorf("worktree admin file %s: %w", name, err)
+		}
+	}
+	cw := filepath.Join(admin, "config.worktree")
 	if v, _ := cfg.Get("extensions.worktreeConfig"); strings.EqualFold(v, "true") {
-		cw := filepath.Join(admin, "config.worktree")
-		f, err := os.OpenFile(cw, os.O_CREATE|os.O_WRONLY, 0o644)
+		exists, err := checkRegularFile(cw, false)
 		if err != nil {
-			return Worktree{}, err
+			return Worktree{}, fmt.Errorf("worktree admin file config.worktree: %w", err)
 		}
-		if err := f.Close(); err != nil {
-			return Worktree{}, err
+		if !exists {
+			f, err := os.OpenFile(cw, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+			switch {
+			case err == nil:
+				if err := f.Close(); err != nil {
+					return Worktree{}, err
+				}
+			case errors.Is(err, fs.ErrExist):
+				if _, err := checkRegularFile(cw, true); err != nil {
+					return Worktree{}, fmt.Errorf("worktree admin file config.worktree: %w", err)
+				}
+			default:
+				return Worktree{}, fmt.Errorf("creating worktree admin file config.worktree: %w", err)
+			}
 		}
 		w.ConfigWorktree = true
-	} else if _, err := os.Stat(filepath.Join(admin, "config.worktree")); err == nil {
-		w.ConfigWorktree = true
+	} else {
+		exists, err := checkRegularFile(cw, false)
+		if err != nil {
+			return Worktree{}, fmt.Errorf("worktree admin file config.worktree: %w", err)
+		}
+		w.ConfigWorktree = exists
 	}
 	return w, nil
+}
+
+// precheckWorktreeAdmin validates an existing worktree's admin dir and its
+// commondir, gitdir and config.worktree before git runs in the repository.
+func precheckWorktreeAdmin(path, gitDir string) error {
+	wtGitFile := filepath.Join(path, ".git")
+	fi, err := os.Lstat(wtGitFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular .git file", wtGitFile)
+	}
+	admin, err := hostgit.ReadGitFile(wtGitFile)
+	if err != nil {
+		return err
+	}
+	worktreesDir := filepath.Join(gitDir, "worktrees")
+	if filepath.Dir(admin) != worktreesDir || admin == worktreesDir {
+		return fmt.Errorf("%s/.git points to %s, not directly under %s", path, admin, worktreesDir)
+	}
+	admin = fspath.Canonical(admin)
+	if fi, err := os.Lstat(admin); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("worktree admin dir %s is not a directory", admin)
+	}
+	if fspath.Canonical(fspath.Real(admin)) != admin {
+		return fmt.Errorf("worktree admin dir %s is a symlink or lies under one", admin)
+	}
+	for _, name := range []string{"commondir", "gitdir"} {
+		if _, err := checkRegularFile(filepath.Join(admin, name), true); err != nil {
+			return fmt.Errorf("worktree admin file %s: %w", name, err)
+		}
+	}
+	if _, err := checkRegularFile(filepath.Join(admin, "config.worktree"), false); err != nil {
+		return fmt.Errorf("worktree admin file config.worktree: %w", err)
+	}
+	return nil
+}
+
+// checkRegularFile verifies that path, if it exists, is a regular non-symlink
+// file. With mustExist it refuses a missing path too.
+func checkRegularFile(path string, mustExist bool) (bool, error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		if mustExist {
+			return false, fmt.Errorf("%s is missing", path)
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("%s is not a regular file", path)
+	}
+	return true, nil
 }
 
 // registeredWorktrees returns the worktree paths git knows, as real paths.

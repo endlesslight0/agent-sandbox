@@ -8,13 +8,33 @@ import (
 	"testing"
 )
 
-// mountEnv builds a fake home with the interesting locations in it.
-func mountEnv(t *testing.T) Env {
+// testTempRoot returns a temporary root outside $TMPDIR on macOS, so test
+// home and mount directories are not themselves protected by the $TMPDIR
+// subtree rule. Linux uses t.TempDir as before.
+func testTempRoot(t *testing.T) string {
 	t.Helper()
-	base, err := filepath.EvalSymlinks(t.TempDir())
+	var dir string
+	var err error
+	if runtime.GOOS == "darwin" {
+		dir, err = os.MkdirTemp("/private/tmp", "asb-config-test-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	} else {
+		dir = t.TempDir()
+	}
+	dir, err = filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return dir
+}
+
+// mountEnv builds a fake home with the interesting locations in it.
+func mountEnv(t *testing.T) Env {
+	t.Helper()
+	base := testTempRoot(t)
 	home := filepath.Join(base, "home")
 	for _, d := range []string{
 		".ssh", ".config", ".local/bin", ".local/share/agent-sandbox", ".local/share/containers",
@@ -154,6 +174,16 @@ func TestMountSourceDarwinPaths(t *testing.T) {
 			t.Errorf("mount source %s accepted", src)
 		}
 	}
+	// The whole $TMPDIR subtree is protected even when XDG_RUNTIME_DIR
+	// points elsewhere.
+	sub, err := os.MkdirTemp(os.TempDir(), "asb-tmp-sub-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sub) })
+	if _, err := resolveMount(Mount{Src: sub, Dst: "/x", RO: true}, env); err == nil {
+		t.Errorf("mount source under $TMPDIR accepted: %s", sub)
+	}
 }
 
 // Apple container shares whole directories, so a read-write file mount
@@ -243,5 +273,66 @@ func TestReservedDstsOnDarwin(t *testing.T) {
 	// Linux has no such paths.
 	if err := checkReserved("linux", "/opt/agent-sandbox/bin"); err != nil {
 		t.Errorf("linux: %v", err)
+	}
+}
+
+func TestResolveMountRejectsResolvedColonComma(t *testing.T) {
+	base := testTempRoot(t)
+	home := filepath.Join(base, "home")
+	for _, d := range []string{"data", filepath.Join("weird:dir,ro")} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(home, "weird:dir,ro", "f")
+	writeFile(t, target, "x")
+	link := filepath.Join(home, "data", "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	env := Env{Home: home, ConfigHome: filepath.Join(home, ".config"), DataHome: filepath.Join(home, ".local", "share"), XDGRuntime: filepath.Join(base, "run"), DataDir: filepath.Join(home, ".local", "share", "agent-sandbox"), ProjectRoot: filepath.Join(home, "src", "proj")}
+	if _, err := resolveMount(Mount{Src: "~/data/link", Dst: "/x", RO: true}, env); err == nil || !strings.Contains(err.Error(), "not allowed in mount paths") {
+		t.Errorf("resolved src with ':'/',' = %v, want refusal", err)
+	}
+
+	// A destination expanded from ~ contains the comma of a hostile HOME.
+	home2 := filepath.Join(base, "ho,me")
+	if err := os.MkdirAll(home2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(base, "plain-src")
+	writeFile(t, src, "x")
+	env2 := Env{Home: home2, ConfigHome: filepath.Join(home2, ".config"), DataHome: filepath.Join(home2, ".local", "share"), XDGRuntime: filepath.Join(base, "run2"), DataDir: filepath.Join(home2, ".local", "share", "agent-sandbox"), ProjectRoot: filepath.Join(home2, "src", "proj")}
+	if _, err := resolveMount(Mount{Src: src, Dst: "~/dst", RO: true}, env2); err == nil || !strings.Contains(err.Error(), "not allowed in mount paths") {
+		t.Errorf("expanded dst with ',' = %v, want refusal", err)
+	}
+}
+
+func TestCheckDstResolvesSymlinkedEnvPaths(t *testing.T) {
+	env := mountEnv(t)
+	base := filepath.Dir(env.Home)
+	src := filepath.Join(env.Home, "data", "kube", "kind.yaml")
+	link := func(target, name string) string {
+		p := filepath.Join(base, name)
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Project root through a symlink: the resolved spelling must still be
+	// refused as shadowing the project.
+	env.ProjectRoot = link(env.ProjectRoot, "project-link")
+	if _, err := resolveMount(Mount{Src: src, Dst: filepath.Join(filepath.Join(env.Home, "src", "proj"), "shadow"), RO: true}, env); err == nil || !strings.Contains(err.Error(), "shadow") {
+		t.Errorf("symlinked ProjectRoot dst = %v, want shadow refusal", err)
+	}
+	// Data dir through a symlink.
+	env.DataDir = link(env.DataDir, "data-link")
+	if _, err := resolveMount(Mount{Src: src, Dst: filepath.Join(filepath.Join(env.Home, ".local", "share", "agent-sandbox"), "shadow"), RO: true}, env); err == nil || !strings.Contains(err.Error(), "data dir") {
+		t.Errorf("symlinked DataDir dst = %v, want data dir refusal", err)
+	}
+	// Home through a symlink.
+	env.Home = link(env.Home, "home-link")
+	if _, err := resolveMount(Mount{Src: src, Dst: filepath.Join(filepath.Join(base, "home")), RO: true}, env); err == nil || !strings.Contains(err.Error(), "home volume") {
+		t.Errorf("symlinked HOME dst = %v, want home volume refusal", err)
 	}
 }

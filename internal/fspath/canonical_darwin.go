@@ -3,9 +3,12 @@
 package fspath
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 const dataVolumePrefix = "/System/Volumes/Data"
@@ -39,14 +42,51 @@ func stripDataVolume(p string) (string, bool) {
 		!strings.EqualFold(parts[2], "Data") {
 		return p, false
 	}
+	rest := parts[3:]
+	candidate := "/"
+	if len(rest) > 0 {
+		candidate = "/" + strings.Join(rest, "/")
+	}
 	if _, err := os.Stat(dataVolumePrefix); err != nil {
+		// Cannot verify the firmlink root; treat the spelling as the alias
+		// (fail closed for protected-path comparisons).
+		return candidate, true
+	}
+	same, err := sameFileOrAncestor(p, candidate)
+	if err != nil {
+		// Cannot verify the alias; fail closed by treating it as one.
+		return candidate, true
+	}
+	if !same {
 		return p, false
 	}
-	rest := parts[3:]
-	if len(rest) == 0 {
-		return "/", true
+	return candidate, true
+}
+
+// sameFileOrAncestor reports whether p and the Data-stripped candidate refer
+// to the same path, comparing their deepest existing components. Only
+// firmlinked paths are rewritten; a non-firmlinked path under the Data volume
+// stays unchanged.
+func sameFileOrAncestor(p, candidate string) (bool, error) {
+	a, b := p, candidate
+	for {
+		fa, errA := os.Stat(a)
+		fb, errB := os.Stat(b)
+		if errA == nil && errB == nil {
+			return os.SameFile(fa, fb), nil
+		}
+		if errA != nil && !errors.Is(errA, fs.ErrNotExist) && !errors.Is(errA, syscall.ENOTDIR) {
+			return false, errA
+		}
+		if errB != nil && !errors.Is(errB, fs.ErrNotExist) && !errors.Is(errB, syscall.ENOTDIR) {
+			return false, errB
+		}
+		if a == "/" || b == "/" {
+			return false, nil
+		}
+		a = filepath.Dir(a)
+		b = filepath.Dir(b)
 	}
-	return "/" + strings.Join(rest, "/"), true
 }
 
 func canonicalCase(p string) string {

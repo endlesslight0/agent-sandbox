@@ -11,7 +11,7 @@ import (
 // "ro" option in /proc/self/mountinfo. _init applies guest-side read-only
 // binds (Apple container cannot mount single files from the host), and any
 // failure must stop startup before /run/asb/ready exists: a writable
-// .envrc or .git would silently undo the deny-list (spec 3.3, 5.2).
+// .envrc or .git would silently undo the deny-list (spec 4.2, 5.2, 12.4).
 func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
 	mountedRO := map[string]bool{}
 	for _, line := range strings.Split(string(mountinfo), "\n") {

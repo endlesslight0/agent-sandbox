@@ -5,6 +5,8 @@ package initd
 import (
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -138,5 +140,115 @@ func TestEnsureEmptyFileRootParentStaysRoot(t *testing.T) {
 	}
 	if st := fi.Sys().(*syscall.Stat_t); st.Uid != 0 {
 		t.Errorf("owner = %d, want 0", st.Uid)
+	}
+}
+
+// Concurrent starts of sandboxes sharing one home may create the same bind
+// target; EEXIST must be idempotent once the entry verifies as a regular
+// non-symlink file.
+func TestEnsureEmptyFileConcurrent(t *testing.T) {
+	home := t.TempDir()
+	target := filepath.Join(home, ".kube", "nested", "config")
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for range 32 {
+		wg.Go(func() {
+			errs <- ensureEmptyFile(target)
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("concurrent ensureEmptyFile: %v", err)
+		}
+	}
+	if fi, err := os.Lstat(target); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("target after concurrent creates = %v, %v", fi, err)
+	}
+}
+
+// A target or parent swapped for a symlink between ensureEmptyFile and bind
+// must be refused before mount(2) can follow it.
+func TestBindRefusesSwappedSymlinkTarget(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(base, "home")
+	dst := filepath.Join(home, ".kube", "config")
+	if err := ensureEmptyFile(dst); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.WriteFile(outside, []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Swap the final target for a symlink.
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("bind through final symlink: %v, want symlink refusal", err)
+	}
+	// Swap the parent directory for a symlink too.
+	if err := os.RemoveAll(filepath.Join(home, ".kube")); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := filepath.Join(base, "outside-dir")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(home, ".kube")); err != nil {
+		t.Fatal(err)
+	}
+	if err := bind(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("bind through parent symlink: %v, want symlink refusal", err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "safe" {
+		t.Errorf("outside file changed: %q", b)
+	}
+	if ents, _ := os.ReadDir(outsideDir); len(ents) != 0 {
+		t.Errorf("bind created entries outside: %v", ents)
+	}
+}
+
+// Continuously swapping the parent directory for a symlink must never make
+// root _init create the target outside the shared home.
+func TestEnsureEmptyFileSymlinkSwapNeverEscapes(t *testing.T) {
+	outside := t.TempDir()
+	for range 50 {
+		home := t.TempDir()
+		link := filepath.Join(home, ".kube")
+		if err := os.Mkdir(link, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			real := link + ".real"
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_ = os.Rename(link, real)
+				_ = os.Remove(link)
+				_ = os.Symlink(outside, link)
+				_ = os.Remove(link)
+				_ = os.Rename(real, link)
+			}
+		})
+		_ = ensureEmptyFile(filepath.Join(link, "nested", "config"))
+		close(done)
+		wg.Wait()
+		if ents, err := os.ReadDir(outside); err != nil || len(ents) != 0 {
+			t.Fatalf("created outside the home through a symlink: %v, %v", ents, err)
+		}
 	}
 }

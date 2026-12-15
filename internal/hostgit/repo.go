@@ -90,6 +90,8 @@ func RepoConfig(root string, env Env) (Config, error) {
 // relative hooksPath against the worktree root. Over-approximating (all
 // levels, not just the effective one) is deliberate.
 func HooksPathsInside(cfg Config, root, home string) []string {
+	root = fspath.Canonical(fspath.Real(root))
+	home = fspath.Canonical(fspath.Real(home))
 	var out []string
 	for _, v := range cfg.All("core.hooksPath") {
 		p := v
@@ -101,11 +103,17 @@ func HooksPathsInside(cfg Config, root, home string) []string {
 		case !filepath.IsAbs(p):
 			p = filepath.Join(root, p)
 		}
-		p = filepath.Clean(p)
+		p = fspath.Canonical(filepath.Clean(p))
+		if !fspath.Within(p, root) {
+			p = fspath.Canonical(fspath.Real(p))
+		}
 		if p == root || !fspath.Within(p, root) {
 			continue
 		}
-		rel, _ := filepath.Rel(root, p)
+		rel, err := filepath.Rel(root, p)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
 		out = append(out, rel)
 	}
 	return out
@@ -117,15 +125,20 @@ func HooksPathsInside(cfg Config, root, home string) []string {
 // core.pager or an alias that runs on the host. A target outside root that
 // resolves into it through a symlink is returned as its resolved path.
 func IncludesInside(cfg Config, root string) []string {
+	root = fspath.Canonical(fspath.Real(root))
 	var out []string
 	for _, p := range cfg.Includes() {
+		p = fspath.Canonical(filepath.Clean(p))
 		if !fspath.Within(p, root) {
-			p = fspath.Real(p)
+			p = fspath.Canonical(fspath.Real(p))
 		}
 		if p == root || !fspath.Within(p, root) {
 			continue
 		}
-		rel, _ := filepath.Rel(root, p)
+		rel, err := filepath.Rel(root, p)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
 		out = append(out, rel)
 	}
 	return out

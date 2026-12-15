@@ -69,6 +69,9 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	// Canonical resolves the on-disk case and macOS firmlink aliases, so a
 	// protected path cannot be reached under another spelling.
 	real = fspath.Canonical(real)
+	if strings.ContainsAny(real, ":,") {
+		return Mount{}, fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", real)
+	}
 	if err := checkSrc(real, !m.RO, env); err != nil {
 		return Mount{}, fmt.Errorf("src %q (resolves to %s): %w", m.Src, real, err)
 	}
@@ -85,6 +88,9 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 		return Mount{}, fmt.Errorf("dst %w", err)
 	}
 	dst = fspath.Canonical(dst)
+	if strings.ContainsAny(dst, ":,") {
+		return Mount{}, fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", dst)
+	}
 	if err := checkDst(dst, env); err != nil {
 		return Mount{}, fmt.Errorf("dst %q: %w", m.Dst, err)
 	}
@@ -168,9 +174,6 @@ func checkShare(dir string, env Env) error {
 		return err
 	}
 	contained := append(deniedPaths(env), env.Home)
-	if runtime.GOOS == "darwin" {
-		contained = append(contained, os.TempDir())
-	}
 	for _, d := range contained {
 		if filepath.IsAbs(d) && fspath.Within(fspath.Canonical(fspath.Real(d)), dir) {
 			return fmt.Errorf("it contains %s", d)
@@ -193,21 +196,22 @@ func deniedPaths(env Env) []string {
 	)
 	if runtime.GOOS == "darwin" {
 		// Keychains, cookies and Apple container's volume images (under
-		// Library/Application Support/com.apple.container).
-		denied = append(denied, filepath.Join(env.Home, "Library"))
+		// Library/Application Support/com.apple.container), and the whole
+		// $TMPDIR subtree even when XDG_RUNTIME_DIR points elsewhere.
+		denied = append(denied, filepath.Join(env.Home, "Library"), os.TempDir())
 	}
 	return denied
 }
 
 func checkDst(dst string, env Env) error {
 	dst = fspath.Canonical(dst)
-	if dst == "/" || dst == fspath.Canonical(env.Home) {
+	if dst == "/" || dst == fspath.Canonical(fspath.Real(env.Home)) {
 		return errors.New("must not replace / or the home volume")
 	}
-	if env.ProjectRoot != "" && fspath.Within(dst, fspath.Canonical(env.ProjectRoot)) {
+	if env.ProjectRoot != "" && fspath.Within(dst, fspath.Canonical(fspath.Real(env.ProjectRoot))) {
 		return errors.New("must not shadow files of the project mount")
 	}
-	if env.DataDir != "" && fspath.Within(dst, fspath.Canonical(env.DataDir)) {
+	if env.DataDir != "" && fspath.Within(dst, fspath.Canonical(fspath.Real(env.DataDir))) {
 		return errors.New("must not shadow the agent-sandbox data dir (worktrees are mounted from there)")
 	}
 	if worktree.InVolumeDir(dst) {

@@ -8,7 +8,7 @@ import (
 const goodProxyStatus = `Name:	agent-sandbox
 Uid:	65533	65533	65533	65533
 Gid:	65533	65533	65533	65533
-Groups:	
+Groups:
 CapInh:	0000000000000000
 CapPrm:	0000000000000000
 CapEff:	0000000000000000

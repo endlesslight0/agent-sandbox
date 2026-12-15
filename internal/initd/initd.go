@@ -49,7 +49,7 @@ type Options struct {
 	HostAddrs    []string // the host's own interface addresses, addr/bits
 	// RoBinds and RoBindFrom are guest-side read-only overlays: Apple
 	// container cannot mount single files from the host, so _init binds
-	// them after nftables and before the privilege drop (spec 3.2, 3.3).
+	// them after nftables and before the privilege drop (spec 4.2, 12.3, 12.4).
 	RoBinds    []string // paths remounted read-only in place
 	RoBindFrom []string // "SRC:DST" staged files bound over DST
 	// BindFrom are read-write file mounts (Apple container): files in a

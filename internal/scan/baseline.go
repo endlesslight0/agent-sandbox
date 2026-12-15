@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+
+	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/fspath"
 )
 
 // Baseline is the protected-file state the user last accepted. Findings
@@ -31,11 +35,37 @@ func BaselinePath(dataDir, projectID string) string {
 // existing ro-mode baselines); every other tree (a worktree) gets its own
 // file keyed by its absolute path, not by the sandbox name.
 func TreeBaselinePath(dataDir, projectID, root, tree string) string {
-	if filepath.Clean(tree) == filepath.Clean(root) {
+	root = fspath.Canonical(filepath.Clean(root))
+	tree = fspath.Canonical(filepath.Clean(tree))
+	if tree == root {
 		return BaselinePath(dataDir, projectID)
 	}
-	sum := sha256.Sum256([]byte(filepath.Clean(tree)))
+	sum := sha256.Sum256([]byte(tree))
 	return filepath.Join(StatesDir(dataDir), projectID, "case-baseline-"+hex.EncodeToString(sum[:])[:16])
+}
+
+// MergePresent returns baseline with the currently present protected files
+// that the baseline did not know yet added. Old keys stay so deletions are
+// still reported, and an existing entry is never overwritten.
+func MergePresent(baseline, current map[string]FileState) (map[string]FileState, bool) {
+	out := maps.Clone(baseline)
+	if out == nil {
+		out = map[string]FileState{}
+	}
+	changed := false
+	for p, st := range current {
+		if _, ok := out[p]; !ok {
+			out[p] = st
+			changed = true
+		}
+	}
+	return out, changed
+}
+
+// LockState takes the per-project lock that serializes findings and baseline
+// updates across concurrent sessions of one project.
+func LockState(statePath string) (func(), error) {
+	return flock.Lock(statePath + ".lock")
 }
 
 // LoadBaseline reads a persisted baseline; a missing file has none. A plain

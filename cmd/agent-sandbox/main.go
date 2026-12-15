@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -34,7 +36,7 @@ type commands struct {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr, commands{
+	os.Exit(runWithSignals(os.Args[1:], os.Stderr, commands{
 		run:          app.Run,
 		build:        app.Build,
 		trust:        app.Trust,
@@ -47,14 +49,50 @@ func main() {
 	}))
 }
 
-// run executes the CLI and returns the process exit code: the session's exit
-// code, or 1 for wrapper errors.
+// runWithSignals wires SIGINT/SIGTERM to context cancellation for the normal
+// user commands, so an interrupted startup ends its ready wait, removes a
+// container it started, and returns context.Canceled instead of dying
+// abruptly and leaving the container and staged copies behind (spec 2.4,
+// 4.2, 12.3). Hidden internal commands keep the default signal disposition:
+// _init has its own signal.Notify loop, _proxy must die on SIGTERM so _init
+// notices via SIGCHLD, _session execs and _sessions is a short probe.
+func runWithSignals(args []string, stderr io.Writer, cmds commands) int {
+	if !usesSignalContext(args) {
+		return runContext(context.Background(), args, stderr, cmds)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runContext(ctx, args, stderr, cmds)
+}
+
+// usesSignalContext reports whether args invoke a normal user command that
+// should translate SIGINT/SIGTERM into context cancellation. The hidden
+// internal subcommands are invoked with their name as the first argument by
+// the container runtime and must keep default signal behavior.
+func usesSignalContext(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "_init", "_proxy", "_session", "_sessions":
+		return false
+	}
+	return true
+}
+
+// run executes the CLI without signal handling; tests use it directly.
 func run(args []string, stderr io.Writer, cmds commands) int {
+	return runContext(context.Background(), args, stderr, cmds)
+}
+
+// runContext executes the CLI and returns the process exit code: the
+// session's exit code, or 1 for wrapper errors.
+func runContext(ctx context.Context, args []string, stderr io.Writer, cmds commands) int {
 	code := 0
 	root := newRootCmd(&code, cmds)
 	root.SetArgs(args)
 	root.SetErr(stderr)
-	if err := root.ExecuteContext(context.Background()); err != nil {
+	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(stderr, "agent-sandbox: %v\n", err)
 		if code == 0 {
 			code = 1
@@ -271,8 +309,8 @@ func newPID1Cmd(code *int) *cobra.Command {
 	return cmd
 }
 
-// newSessionCmd is the engine's session shim (spec 3.3). It sets
-// no_new_privs and verifies the uid/capability state, then execs CMD.
+// newSessionCmd is the engine's session shim (spec 4.3, 12.4). It sets
+// no_new_privs and verifies the uid/gid/capability state, then execs CMD.
 // Hidden: the Apple container engine starts every session through it.
 func newSessionCmd(code *int) *cobra.Command {
 	cmd := &cobra.Command{

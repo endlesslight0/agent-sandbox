@@ -44,6 +44,11 @@ func TestResolveDeny(t *testing.T) {
 	if diff := cmp.Diff([]string{".git", ".envrc", ".claude/settings.json", ".vscode"}, got); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)
 	}
+	for _, outside := range []string{"../outside", ".", "/etc/passwd"} {
+		if _, err := ResolveDeny(root, []string{outside}); err == nil {
+			t.Errorf("ResolveDeny accepted %q outside the root", outside)
+		}
+	}
 }
 
 func TestResolveDenyRefusesSymlinks(t *testing.T) {

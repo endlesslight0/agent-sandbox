@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
+
+	"k8c.io/agent-sandbox/internal/fspath"
 )
 
 // builtinDeny are overlaid read-only inside the mounted tree when they exist
@@ -53,28 +56,43 @@ func DenyList(extra ...[]string) []string {
 	return out
 }
 
-// ResolveDeny returns the entries of deny that exist under root (a real
-// path). It refuses entries reached through a symlink: a bind mount follows
-// symlinks, so overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the
-// target inside the sandbox, and the symlink itself could not be protected.
+// ResolveDeny returns the entries of deny that exist under root. It refuses
+// entries reached through a symlink: a bind mount follows symlinks, so
+// overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside
+// the sandbox, and the symlink itself could not be protected. Each component
+// is checked with Lstat relative to the canonical root.
 func ResolveDeny(root string, deny []string) ([]string, error) {
+	root = fspath.Canonical(filepath.Clean(root))
 	var present []string
 	for _, rel := range deny {
-		p := filepath.Join(root, rel)
-		_, err := os.Lstat(p)
-		switch {
-		case err == nil:
-		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-			// Missing, or a parent is a file: nothing to protect.
-			continue
-		default:
-			return nil, err
+		clean := filepath.Clean(rel)
+		if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("deny-list entry %q is outside the project root %s", rel, root)
 		}
-		real, err := filepath.EvalSymlinks(p)
-		if err != nil || real != p {
-			return nil, fmt.Errorf("%s is a symlink or lies under one; agent-sandbox cannot protect it read-only. Replace the symlink with a regular file or directory", p)
+		cur := root
+		presentEntry := true
+		for _, comp := range strings.Split(filepath.ToSlash(clean), "/") {
+			if comp == "" || comp == "." {
+				continue
+			}
+			next := filepath.Join(cur, comp)
+			fi, err := os.Lstat(next)
+			switch {
+			case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+				presentEntry = false
+			case err != nil:
+				return nil, err
+			case fi.Mode()&os.ModeSymlink != 0:
+				return nil, fmt.Errorf("%s is a symlink or lies under one; agent-sandbox cannot protect it read-only. Replace the symlink with a regular file or directory", next)
+			}
+			if !presentEntry {
+				break
+			}
+			cur = next
 		}
-		present = append(present, rel)
+		if presentEntry {
+			present = append(present, clean)
+		}
 	}
 	return present, nil
 }

@@ -240,3 +240,86 @@ func TestCopyRefusesSymlinksFromBranch(t *testing.T) {
 		t.Errorf("want 2 refusals, log: %q", in.Log)
 	}
 }
+
+// A symlink planted in the writable admin directory for commondir, gitdir or
+// config.worktree must never be accepted as a mount source (podman bind
+// mounts follow the host symlink, exposing its target).
+func TestEnsureRefusesSymlinkAdminFiles(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name           string
+		worktreeConfig bool
+		setup          func(t *testing.T, admin string) string
+	}{
+		{
+			name: "commondir",
+			setup: func(t *testing.T, admin string) string {
+				p := filepath.Join(admin, "commondir")
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			},
+		},
+		{
+			name: "gitdir",
+			setup: func(t *testing.T, admin string) string {
+				p := filepath.Join(admin, "gitdir")
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			},
+		},
+		{
+			name: "config.worktree without extensions",
+			setup: func(t *testing.T, admin string) string {
+				return filepath.Join(admin, "config.worktree")
+			},
+		},
+		{
+			name:           "config.worktree with extensions",
+			worktreeConfig: true,
+			setup: func(t *testing.T, admin string) string {
+				p := filepath.Join(admin, "config.worktree")
+				if err := os.Remove(p); err != nil {
+					t.Fatal(err)
+				}
+				return p
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newRepo(t)
+			if tc.worktreeConfig {
+				gitCmd(t, root, "config", "extensions.worktreeConfig", "true")
+			}
+			in := input(t, root)
+			w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := tc.setup(t, w.AdminDir)
+			if target == filepath.Join(w.AdminDir, "config.worktree") && !tc.worktreeConfig {
+				if _, err := os.Lstat(target); err == nil {
+					t.Fatal("config.worktree unexpectedly exists without extensions")
+				}
+			}
+			if err := os.Symlink(outside, target); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err == nil {
+				t.Errorf("symlinked %s accepted", tc.name)
+			} else if !strings.Contains(err.Error(), "not a regular file") && !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("symlinked %s: unexpected error %v", tc.name, err)
+			}
+			if b, _ := os.ReadFile(outside); string(b) != "original\n" {
+				t.Errorf("outside file changed: %q", b)
+			}
+		})
+	}
+}
