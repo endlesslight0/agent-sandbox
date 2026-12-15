@@ -90,7 +90,8 @@ Differences on macOS:
   shared Linux VM; inside one sandbox, the guest kernel is still shared by its sessions.
 - **podman's seccomp profile, applied by agent-sandbox.** Apple `container` applies no seccomp filter and has no user
   namespace or `no-new-privileges`. `_init` installs podman's default seccomp profile (the same file, evaluated for the
-  same capabilities as a Linux sandbox) on itself and the allowlist proxy, and every command goes through a small
+  same capabilities as a Linux sandbox) on itself and the allowlist proxy, which also runs under `no_new_privs` (`_init`
+  reads the proxy's state back from `/proc` before the sandbox is ready), and every command goes through a small
   `_session` shim that sets `no_new_privs`, installs the same filter, verifies the uid, capability and seccomp state,
   and only then execs. Sessions run as your uid with no capabilities; `su` and setuid binaries cannot regain the
   sandbox's `NET_ADMIN`/`SYS_ADMIN`.

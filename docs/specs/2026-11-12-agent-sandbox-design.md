@@ -892,13 +892,16 @@ editing them does not make a running sandbox stale. Labels are the same constant
 ### 12.4 `_init` and the session shim
 
 `_init` is unchanged for Linux. On macOS (`--net-profile=vmnet`) it first sets the hostname (which the profile refuses
-without `CAP_SYS_ADMIN`) and installs podman's default seccomp profile, so the rest of setup, the allowlist proxy and
-every child run under it, as under podman. It then applies `--bind-from` and `--detach` (verifying the shares are gone)
-and `--ro-bind`/`--ro-bind-from` after nftables and before the privilege drop, and verifies every read-only target has
-`ro` in `/proc/self/mountinfo`; any failure exits before `/run/asb/ready`. Its last log line is `agent-sandbox _init:
-exit status N`. `_session` is the no-new-privileges replacement (section 4.3): on the thread that execs it sets
-`no_new_privs`, installs the same filter with `SECCOMP_FILTER_FLAG_TSYNC`, and requires `Seccomp: 2` in
-`/proc/self/status`.
+without `CAP_SYS_ADMIN`), sets `no_new_privs` on every thread (it is per thread, and the proxy is forked from any of
+them; podman sets it for the whole container) and installs podman's default seccomp profile, so the rest of setup, the
+allowlist proxy and every child run under both, as under podman. After starting the proxy, `_init` reads
+`/proc/<pid>/status` and requires uid 65533, empty inheritable/permitted/effective/ambient capability sets,
+`NoNewPrivs: 1` and `Seccomp: 2`, killing the proxy and failing the setup otherwise. It then applies `--bind-from`
+and `--detach` (verifying the shares are gone) and `--ro-bind`/`--ro-bind-from` after nftables and before the
+privilege drop, and verifies every read-only target has `ro` in `/proc/self/mountinfo`; any failure exits before
+`/run/asb/ready`. Its last log line is `agent-sandbox _init: exit status N`. `_session` is the no-new-privileges
+replacement (section 4.3): on the thread that execs it sets `no_new_privs`, installs the same filter with
+`SECCOMP_FILTER_FLAG_TSYNC`, and requires `Seccomp: 2` in `/proc/self/status`.
 
 The filter (`internal/seccomp`) compiles the embedded profile (containers/container-libs
 `common/pkg/seccomp/seccomp.json` at `common/v0.70.0`, as podman 6.2.1 uses) for arm64. Includes and excludes are

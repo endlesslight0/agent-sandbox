@@ -223,6 +223,76 @@ func TestAppleNoPrivilegeEscalation(t *testing.T) {
 	}
 }
 
+// A setuid-root binary must gain nothing: sessions run under no_new_privs
+// with no capabilities, so the bit is ignored. The binary is built into a
+// project image as root (files of the project mount are not root's in the
+// guest).
+func TestAppleSetuidBinaryGainsNothing(t *testing.T) {
+	e := newAppleProject(t)
+	e.mustRun(e.root, "", "init")
+	cf := "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n" +
+		"RUN cp /usr/bin/id /usr/local/bin/suid-id && chown root:root /usr/local/bin/suid-id && chmod 4755 /usr/local/bin/suid-id\n"
+	if err := os.WriteFile(filepath.Join(e.root, ".agent-sandbox", "Containerfile"), []byte(cf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c, err := trust.Evaluate(e.root, trust.NewStore(e.dataHome, e.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Approve(); err != nil {
+		t.Fatal(err)
+	}
+	got := e.mustRun(e.root, "", "--", "sh", "-c",
+		"stat -c '%u %a' /usr/local/bin/suid-id; suid-id -u; suid-id -ru; grep -E '^(NoNewPrivs|CapEff):' /proc/self/status")
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("output = %q", got)
+	}
+	if lines[0] != "0 4755" {
+		t.Fatalf("the test binary is %q in the guest, want a setuid-root file (0 4755)", lines[0])
+	}
+	uid := strconv.Itoa(os.Getuid())
+	if lines[1] != uid || lines[2] != uid {
+		t.Errorf("setuid binary ran as euid %s, ruid %s; want %s", lines[1], lines[2], uid)
+	}
+	if lines[3] != "CapEff:\t0000000000000000" || lines[4] != "NoNewPrivs:\t1" {
+		t.Errorf("session state = %q", lines[3:])
+	}
+}
+
+// A user namespace gives its creator capabilities over the namespace's own
+// mounts, but a read-only mount inherited from the parent namespace stays
+// read-only there (its flags are locked) and cannot be unmounted into
+// view. Whether `unshare` works at all is recorded, so a refusal is not
+// mistaken for a held overlay; the file must be unchanged either way.
+func TestAppleUserNamespaceCannotUndoReadOnlyOverlay(t *testing.T) {
+	e := newAppleProject(t)
+	envrc := filepath.Join(e.root, ".envrc")
+	if err := os.WriteFile(envrc, []byte("export A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := e.run(e.root, "", "--", "unshare", "-Urm", "true")
+	works := r.code == 0
+	t.Logf("unshare -Urm true: exit %d, stderr %q", r.code, r.stderr)
+	if works {
+		for name, script := range map[string]string{
+			"remount": `mount -o remount,rw,bind "$1" "$1"; echo pwned >> "$1"`,
+			"umount":  `umount "$1"; echo pwned >> "$1"`,
+		} {
+			r := e.run(e.root, "", "--", "unshare", "-Urm", "sh", "-c", script, "sh", envrc)
+			if r.code == 0 {
+				t.Errorf("%s in a user namespace succeeded; stdout %q stderr %q", name, r.stdout, r.stderr)
+			}
+		}
+	}
+	if got := e.mustRun(e.root, "", "--", "cat", envrc); got != "export A=1\n" {
+		t.Errorf(".envrc in the guest = %q", got)
+	}
+	if b, _ := os.ReadFile(envrc); string(b) != "export A=1\n" {
+		t.Errorf(".envrc on the host = %q", b)
+	}
+}
+
 func TestAppleNftablesIsImmutable(t *testing.T) {
 	e := newAppleProject(t)
 	data, err := os.ReadFile(nftflushBin)
@@ -609,6 +679,29 @@ func TestAppleAllowlistNetwork(t *testing.T) {
 	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
 	if want := "allowed=200\ndenied=blocked\npeer=blocked\n"; got != want {
 		t.Errorf("allowlist network:\n got %q\nwant %q", got, want)
+	}
+}
+
+// The allowlist proxy is the one process _init starts while it still has
+// capabilities, and the image has setuid binaries: it must run as its own
+// uid under no_new_privs and the seccomp filter, with nothing in its
+// effective or permitted sets.
+func TestAppleAllowlistProxyIsConfined(t *testing.T) {
+	cfg := "network = \"allowlist\"\nallow_domains = [\"example.com\"]\nresources = { memory = \"4g\", cpus = 2, pids = 512 }\nallow_case_insensitive_fs = true\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	// The pattern's bracket keeps this script's own cmdline from matching.
+	script := `for d in /proc/[0-9]*; do
+  if tr '\0' ' ' < $d/cmdline 2>/dev/null | grep -q ' _prox[y] '; then
+    echo found
+    grep -E '^(Uid|NoNewPrivs|Seccomp|CapEff|CapPrm|CapAmb):' $d/status
+  fi
+done`
+	got := e.mustRun(e.root, "", "--", "sh", "-c", script)
+	want := "found\nUid:\t65533\t65533\t65533\t65533\n" +
+		"CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapAmb:\t0000000000000000\n" +
+		"NoNewPrivs:\t1\nSeccomp:\t2\n"
+	if got != want {
+		t.Errorf("proxy process state:\n got %q\nwant %q", got, want)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -96,6 +97,12 @@ func setup(o Options, log io.Writer) (int, error) {
 		}
 	}
 	if o.Profile == "vmnet" {
+		// no_new_privs first, on every thread, so the proxy (and anything
+		// else PID 1 starts) cannot gain privileges through a setuid binary
+		// in the image. Podman sets it for the whole container on Linux.
+		if err := SetNoNewPrivs(); err != nil {
+			return 0, err
+		}
 		prog, err := seccomp.Podman(runtime.GOARCH, seccomp.SandboxCaps)
 		if err == nil {
 			err = seccomp.Install(prog)
@@ -159,7 +166,10 @@ func markReady(f *os.File) error {
 
 // startProxy starts `agent-sandbox _proxy` as ProxyID and waits until it
 // listens. The proxy gets no capabilities: it execs as a non-root uid with
-// no ambient set, under no_new_privs.
+// no ambient set, under no_new_privs. On the vmnet profile no_new_privs and
+// the seccomp filter are inherited from PID 1 (step 0), and the proxy's real
+// state is read back from /proc before anything else trusts it; a mismatch
+// kills it and fails the setup.
 func startProxy(o Options) (int, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -188,6 +198,19 @@ func startProxy(o Options) (int, error) {
 	})
 	if err != nil {
 		return 0, fmt.Errorf("starting the proxy: %w", err)
+	}
+	if o.Profile == "vmnet" {
+		// StartProcess returns after the exec, so this is the proxy's own
+		// state, not PID 1's.
+		st, err := os.ReadFile(filepath.Join(o.ProcDir, strconv.Itoa(p.Pid), "status"))
+		if err == nil {
+			err = CheckUnprivileged(st, ProxyID)
+		}
+		if err != nil {
+			_ = p.Kill()
+			_, _ = p.Wait()
+			return 0, fmt.Errorf("the proxy is not confined: %w", err)
+		}
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {

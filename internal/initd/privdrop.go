@@ -40,10 +40,21 @@ func DropPrivileges(uid, gid int) error {
 	if _, _, e := syscall.AllThreadsSyscall(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])), 0); e != 0 {
 		return fmt.Errorf("capset: %w", e)
 	}
+	if err := SetNoNewPrivs(); err != nil {
+		return err
+	}
+	return verifyDropped(uid, gid)
+}
+
+// SetNoNewPrivs sets no_new_privs on every thread of this process. The flag is
+// per thread and inherited by fork, and os.StartProcess forks from whichever
+// thread runs it, so setting it on one thread would leave children without
+// it.
+func SetNoNewPrivs() error {
 	if _, _, e := syscall.AllThreadsSyscall(syscall.SYS_PRCTL, unix.PR_SET_NO_NEW_PRIVS, 1, 0); e != 0 {
 		return fmt.Errorf("no_new_privs: %w", e)
 	}
-	return verifyDropped(uid, gid)
+	return nil
 }
 
 // verifyDropped checks /proc/self/status after the drop.
