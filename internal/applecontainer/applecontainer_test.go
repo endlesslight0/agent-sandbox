@@ -600,3 +600,38 @@ func TestGuestPathsAreReservedInConfig(t *testing.T) {
 		}
 	}
 }
+
+// `container image delete` removes an image a container uses (verified on
+// 1.7.1), so ImageRemove must refuse itself.
+func TestImageRemoveRefusesImagesInUse(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: imageJSON}
+		case args[0] == "list":
+			return applecontainertest.Result{Out: containerListJSON}
+		}
+		return applecontainertest.Result{}
+	}}
+	c := client(f)
+	ctx := context.Background()
+	// c1 runs :one and c2 (stopped) uses :two; any state counts.
+	for _, ref := range []string{"localhost/asb-p-1:one", "localhost/asb-p-1:two", "aaa"} {
+		if err := c.ImageRemove(ctx, ref); err == nil || !strings.Contains(err.Error(), "in use") {
+			t.Errorf("ImageRemove(%s) = %v, want an in-use refusal", ref, err)
+		}
+	}
+	if n := len(f.CallsWith("image", "delete")); n != 0 {
+		t.Errorf("%d delete calls for images in use", n)
+	}
+	if err := c.ImageRemove(ctx, "docker.io/library/python:3.12-slim"); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([][]string{{"image", "delete", "docker.io/library/python:3.12-slim"}}, f.CallsWith("image", "delete")); diff != "" {
+		t.Errorf("delete calls (-want +got):\n%s", diff)
+	}
+	// An unknown reference is passed on: the CLI reports it.
+	if err := c.ImageRemove(ctx, "nope"); err != nil {
+		t.Errorf("unknown ref: %v", err)
+	}
+}

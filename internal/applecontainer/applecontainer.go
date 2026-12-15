@@ -299,10 +299,20 @@ func (c Client) ImageID(ctx context.Context, ref string) (string, error) {
 	return ims[0].ID, nil
 }
 
-// ImageRemove implements engine.Engine. Without --force, the CLI refuses to
-// delete an image a container uses.
+// ImageRemove implements engine.Engine. The CLI deletes an image even if a
+// container uses it (verified on 1.7.1), so a reference, or an ID, that a
+// container in any state uses is refused here.
 func (c Client) ImageRemove(ctx context.Context, ref string) error {
-	_, err := c.R.Output(ctx, "image", "delete", ref)
+	ims, err := c.ListImages(ctx)
+	if err != nil {
+		return err
+	}
+	for _, im := range ims {
+		if (im.ID == ref || slices.Contains(im.RepoTags, ref)) && im.Containers > 0 {
+			return fmt.Errorf("image %s is in use by %d container(s); remove them first", ref, im.Containers)
+		}
+	}
+	_, err = c.R.Output(ctx, "image", "delete", ref)
 	return err
 }
 
