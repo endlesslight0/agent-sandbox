@@ -39,7 +39,12 @@ binary already embeds the guest binary. Once a release exists, it can be install
 VERSION=X.Y.Z  # a published release tag, without the leading v
 ARCHIVE="agent-sandbox_${VERSION}_darwin_arm64.tar.gz"
 BASE="https://github.com/kubermatic-labs/agent-sandbox/releases/download/v${VERSION}"
-curl -fsSLO "${BASE}/${ARCHIVE}" -O "${BASE}/checksums.txt"
+curl -fsSLO "${BASE}/${ARCHIVE}" -O "${BASE}/checksums.txt" -O "${BASE}/checksums.txt.sigstore.json"
+# Optional, with cosign installed: verify the checksums file's Sigstore bundle
+# signed by the release workflow before trusting it.
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp "^https://github.com/kubermatic-labs/agent-sandbox/.github/workflows/release.yml@refs/tags/v" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com checksums.txt
 # check only this archive; shasum -c fails if checksums.txt does not list it
 grep " ${ARCHIVE}\$" checksums.txt | shasum -a 256 -c - &&
   tar -xzf "${ARCHIVE}" agent-sandbox &&
@@ -112,10 +117,23 @@ Differences on macOS:
   network's gateway (`x.y.z.1`) and the only DNS server accepted in `restricted` and `allowlist` mode. `stop` and
   `prune` remove it. Apple allocates at most 63 such networks automatically; agent-sandbox refuses to create more (run
   `agent-sandbox prune`), because Apple's network helper hangs instead of failing.
+- **Shared per-project home/cache directories.** Apple `container` can attach a named volume to only one VM at a time,
+  so on macOS the project's home and cache state lives in host directories under
+  `~/.local/share/agent-sandbox/volumes/<project-id>/` and is bind-mounted read-write into every sandbox VM of that
+  project. Concurrent named sandboxes and worktree sandboxes therefore work and share logins, history and caches
+  (still never across projects). On Linux these remain podman named volumes. Existing named volumes from earlier
+  versions are migrated automatically on first use (initialized volumes only; a failed or interrupted copy keeps the
+  old volume intact and retries next start, and the old volume is removed once the new directory is complete;
+  migration refuses while a sandbox of the project is still running). `status --all` lists them by their logical
+  volume names, and `prune volumes` removes the directories and project metadata when no sandbox remains. Old named
+  volumes without the init marker are not copied.
 - **Exit codes of stopped sandboxes.** Apple `container` does not report them; `_init` logs its exit code last, so a
   sandbox that failed is reported with its logs on the next run, as on Linux. One killed from outside is reported as
   stopped without an exit code.
 - **No `top`.** `status` counts sessions by running `agent-sandbox _sessions` in the guest.
+- **User namespaces in a session.** The container itself has no user namespace, but a session can create one (for
+  example `unshare -U`). Read-only guest binds inherited from the sandbox stay read-only there and cannot be
+  remounted writable or unmounted into view, so the protected-file overlays still hold.
 - **Case-insensitive APFS.** The default macOS volume treats `.ENVRC` and `.envrc` as the same file, so a differently
   cased write can modify a read-only-protected file on the host. agent-sandbox refuses to start when the project, the
   worktree, the main `.git` or a read-write `mounts` source is on such a volume. Either keep projects on a case-sensitive
@@ -129,9 +147,10 @@ Differences on macOS:
 
   or set `allow_case_insensitive_fs = true` in `~/.config/agent-sandbox/config.toml` (global only; a project config
   setting it is an error) to accept detection instead of prevention: protected files are hashed before each session,
-  changes are reported afterwards, and the post-session scan matches the deny-list case-insensitively. After reviewing
-  a change, delete the findings file to accept the current state as the new baseline; `--strict` blocks until you do.
-  This is a documented residual risk, not equivalent protection.
+  changes are reported afterwards, and the post-session scan matches the deny-list case-insensitively. Each mounted
+  tree (the project root or each worktree) keeps its own baseline. After reviewing a change, delete the findings file
+  to accept the current state as the new baseline; `--strict` blocks until you do. This is a documented residual
+  risk, not equivalent protection.
 - **Builder flake.** Apple `container`'s BuildKit builder can occasionally wedge (`container build` hangs, its logs
   repeat `reset healthcheck failure`). Interrupt it, run `container builder delete` and retry; a failed or
   interrupted build names this fix. agent-sandbox does not delete the builder itself, since that drops its cache.
@@ -141,10 +160,10 @@ gate, lifecycle, worktrees, mounts); the podman integration suite is Linux-only.
 
 ## Secrets
 
-Each project gets its own home volume, so a `claude login` or `opencode auth login` inside one sandbox does not carry
-over to the next, and host logins (`~/.claude`, `~/.config/opencode`, ...) are never mounted. Instead, agent credentials
-live in one file, `~/.config/agent-sandbox/secrets.env`, which is passed to every sandbox session as environment
-variables:
+Each project gets its own home state (a podman named volume on Linux; a host directory bind-mounted on macOS), so a
+`claude login` or `opencode auth login` inside one sandbox does not carry over to another project, and host logins
+(`~/.claude`, `~/.config/opencode`, ...) are never mounted. Instead, agent credentials live in one file,
+`~/.config/agent-sandbox/secrets.env`, which is passed to every sandbox session as environment variables:
 
 ```sh
 # ~/.config/agent-sandbox/secrets.env, one KEY=value per line
@@ -157,6 +176,10 @@ OPENAI_API_KEY=sk-...
   refuses to start and prints the `chmod` to run.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.
+- Names may contain letters, digits, `-`, `.`, `_` and spaces inside. Empty names, `=`, NUL and control characters
+  are refused with the line number and name (never the value). Reserved keys (`HOME`, `PATH`, `USER`, `GIT_CONFIG_*`,
+  proxy variables such as `HTTPS_PROXY`, and cache variables such as `GOCACHE`) are refused too, on both Linux and
+  macOS, so a secret cannot override a value agent-sandbox sets itself.
 - On Linux it is read when the sandbox container starts (`podman run --env-file`); editing it does not affect a
   running sandbox, so run `agent-sandbox stop` (or `--replace`) to pick up new values. On macOS each
   `container exec` session receives the values in its own process environment, with only the key names in argv;
@@ -199,7 +222,7 @@ enforces an older policy.
 | `agent-sandbox prune KIND... [--orphaned \| --all-projects] [--base] [--force] [--dry-run] [-y]` | remove this project's `containers`, `volumes`, `images`, `state` or `all`; see [Cleaning up](#cleaning-up) |
 
 Inside the sandbox the project is at the same path as on the host, the working directory follows yours, and `$HOME`
-is the project's own home volume.
+is the project's own home state (a podman named volume on Linux, a host directory bind-mounted on macOS).
 
 ## Configuration
 
@@ -218,7 +241,7 @@ readonly      = []                  # extra read-only paths, project-relative
 worktree_copy = []                  # worktree mode: untracked files copied into a new worktree (.env.local)
 env           = {}                  # extra session environment
 mounts        = []                  # [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
-caches        = ["go"]              # go | npm | pip: per-project cache volumes
+caches        = ["go"]              # go | npm | pip: per-project cache volumes (host dirs on macOS)
 resources     = { memory = "8g", cpus = 4, pids = 4096 }
 strict        = false               # refuse to start while scan findings are unresolved
 git_user_name  = ""                 # worktree mode commit identity, default "agent-sandbox (<name>)"
@@ -234,11 +257,14 @@ post-session scan also matches the deny-list case-insensitively. A project confi
 `mounts` refuses anything that would undo the sandbox: `/`, `$HOME`, system dirs, `$XDG_RUNTIME_DIR` (the podman
 socket), `~/.ssh`, `~/.gnupg`, `~/.config`, podman's storage, parents of the project, and read-write mounts of
 dotfiles or `$PATH` directories. On macOS it also refuses `~/Library`, `~/.config/container`, `$TMPDIR` and `/Volumes`
-itself (Keychains, cookies, Apple container's volume images).
+itself (Keychains, cookies, Apple container's volume images), and treats case variants and `/System/Volumes/Data/...`
+spellings of all protected paths, `$HOME`, the config/data/runtime directories, the project and its data dir as the
+same path on case-insensitive volumes.
 
-`~/.config/agent-sandbox/home/`, if it exists, is copied into each new home volume (agent settings, a
-`.claude.json` with onboarding done, a `.gitconfig`). `~/.config/agent-sandbox/base/<distro>/Containerfile`
-(`fedora`, `debian`, `ubuntu` or `alpine`) replaces that built-in base image.
+`~/.config/agent-sandbox/home/`, if it exists, is copied into each new home volume/directory once (agent settings, a
+`.claude.json` with onboarding done, a `.gitconfig`); later seed changes do not reach existing state.
+`~/.config/agent-sandbox/base/<distro>/Containerfile` (`fedora`, `debian`, `ubuntu` or `alpine`) replaces that built-in
+base image.
 
 ### Project image
 
@@ -311,17 +337,19 @@ agent-sandbox prune images --all-projects --base   # every image, including the 
 
 | Kind | What |
 |---|---|
-| `containers` | sandbox containers; running ones only with `--force`, which ends their sessions |
-| `volumes` | the home volume (agent settings, sessions and history) and cache volumes; kept while a sandbox of the project exists |
+| `containers` | sandbox containers; running ones only with `--force`, which ends their sessions. Leftover one-shot volume helper (init/migration) containers are removed even without `--force` |
+| `volumes` | the home state (agent settings, sessions and history) and cache volumes: podman named volumes on Linux, per-project host directories under `~/.local/share/agent-sandbox/volumes/` on macOS; kept while a sandbox of the project exists |
 | `images` | project images; base images, shared by all projects, only with `--base` |
 | `state` | the trust approval (you are asked again) and the post-session scan findings |
 | `all` | all of the above |
 
 `prune` lists what it will remove and asks first; without a terminal it needs `--yes`. It never removes anything a
-container still uses, anything without agent-sandbox's labels, or worktrees (use `worktree rm`). `--orphaned` judges a
-project by whether its directory exists, so a project on an unmounted drive counts as deleted; check the list.
-Volumes created by agent-sandbox versions before `prune` do not record their project's directory: `--orphaned`
-names their project IDs and keeps them, and `--all-projects` removes them.
+container still uses, anything without agent-sandbox's labels, unknown directories or invalid metadata under the
+macOS host volume store, or worktrees (use `worktree rm`). `--orphaned` judges a project by whether its directory
+exists, so a project on an unmounted drive counts as deleted; check the list. For macOS host volume directories,
+the project root is stored in validated metadata so `--orphaned` still recognizes projects that have no containers
+or named volumes left. Volumes created by agent-sandbox versions before `prune` do not record their project's
+directory: `--orphaned` names their project IDs and keeps them, and `--all-projects` removes them.
 
 ## Residual risks
 
@@ -329,7 +357,7 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
 
 - Kernel and podman escapes are out of scope. The layers are rootless podman, user namespaces, seccomp and SELinux on
   Linux; Apple `container`'s per-sandbox VM, podman's seccomp profile and the `_session` no-new-privileges shim on
-  macOS (there is no user namespace there).
+  macOS (the container has no user namespace, but a session can create one; inherited read-only binds stay read-only).
 - macOS read-write single-file `mounts`: the file's whole folder is shared with the sandbox's VM (not with its
   sessions) while it runs; only folders that could be mounted read-write themselves are accepted.
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
@@ -349,6 +377,7 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
 - The agent can change any project file, including build scripts, `Makefile`, `package.json` scripts and tests that
   you later run on the host. Review diffs before running project code on the host.
 - Worktree mode: the agent can overwrite or delete loose objects the host has not packed yet. `--gc` packs them first.
-- Named sandboxes of one project share its home and cache volumes, so state one session plants persists into later
-  sessions of the same project (never of another project).
+- Named sandboxes of one project share its home and cache volumes/state (named volumes on Linux, host directories
+  on macOS), so state one session plants persists into later sessions of the same project (never of another
+  project).
 - A session can leave a background process running, which keeps the sandbox from going idle; `stop` ends it.
