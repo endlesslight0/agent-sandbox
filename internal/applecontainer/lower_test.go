@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -294,7 +296,11 @@ func TestLowerWorktree(t *testing.T) {
 }
 
 func TestPrepareStaged(t *testing.T) {
-	dir := t.TempDir()
+	// macOS's temporary directory is below the /var symlink.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	src := filepath.Join(dir, "kind.yaml")
 	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -427,5 +433,43 @@ func TestLowerROFileInPlaceOnlyFromItsOwnBind(t *testing.T) {
 				t.Errorf("staged (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func stagedFor(dir, src string) []applecontainer.Staged {
+	return []applecontainer.Staged{{Src: src, Path: filepath.Join(dir, "staged", "c", "0", "f")}}
+}
+
+// The source may lie in a directory another sandbox can write: a symlink
+// or FIFO in its place must be refused, not followed or waited on.
+func TestPrepareStagedRefusesSymlinkAndFIFO(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "real")
+	if err := os.WriteFile(real, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := applecontainer.PrepareStaged(dir, "c", stagedFor(dir, link)); err == nil {
+		t.Error("symlink source accepted")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- applecontainer.PrepareStaged(dir, "c", stagedFor(dir, fifo)) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("FIFO source accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PrepareStaged hangs on a FIFO source")
 	}
 }

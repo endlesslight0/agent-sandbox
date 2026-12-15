@@ -860,7 +860,10 @@ and `container system status` == running. agent-sandbox never starts the service
   that file, and it is staged instead;
 - all other read-only files (a `mounts` entry such as `~/.kube/kind.yaml`): copied to
   `<data>/staged/<container>/<n>/` and mounted read-only at `/run/asb-files/<n>`, then
-  `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; the staging dir is cleared before each start;
+  `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; the staging dir is cleared before each start. The source is
+  opened once, without following symlinks (`O_NOFOLLOW_ANY` on macOS, so no component may be one) and without
+  blocking, and only that descriptor is checked and copied: the source's directory may be writable by another
+  sandbox;
 - read-write files: the file's real parent directory is mounted read-write at `/run/asb-shares/<n>` (once per
   directory), then `_init --bind-from=/run/asb-shares/<n>/<file>:<dst> --detach=/run/asb-shares/<n>` binds the file and
   unmounts the share before the ready file, refusing to start if it is still mounted. Sessions see the file, not its

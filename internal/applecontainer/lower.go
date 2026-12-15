@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
@@ -334,16 +335,23 @@ func PrepareStaged(dataDir, container string, staged []Staged) error {
 		if !fspath.Within(st.Path, root) {
 			return fmt.Errorf("staging path %s escapes %s", st.Path, root)
 		}
-		fi, err := os.Lstat(st.Src)
+		// Open once and look at the descriptor: the source may lie in a
+		// directory another sandbox can write, so nothing may be checked by
+		// path and then opened again. No-follow refuses a symlink (anywhere
+		// in the path on macOS) and non-blocking keeps a FIFO from hanging
+		// the open.
+		in, err := os.OpenFile(st.Src, os.O_RDONLY|openNoFollow|syscall.O_NONBLOCK, 0)
 		if err != nil {
+			return fmt.Errorf("staged mount source %s: %w", st.Src, err)
+		}
+		fi, err := in.Stat()
+		if err != nil {
+			_ = in.Close()
 			return err
 		}
 		if !fi.Mode().IsRegular() {
+			_ = in.Close()
 			return fmt.Errorf("staged mount source %s is not a regular file", st.Src)
-		}
-		in, err := os.Open(st.Src)
-		if err != nil {
-			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(st.Path), 0o700); err != nil {
 			_ = in.Close()
