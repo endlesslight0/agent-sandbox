@@ -33,12 +33,15 @@ agent: a change that weakens isolation is a bug even if the tests pass.
 
 ## Golden files
 
-- **Linux goldens are frozen.** `internal/sandbox/testdata/*.golden` and `internal/initd/testdata/*.golden` must stay
-  byte-identical. Do not run `-update` on them; new host behaviour gets new golden files (for example
-  `internal/applecontainer/testdata/*.golden` or `restricted-vmnet.golden`).
+- **Linux goldens are frozen by default.** `internal/sandbox/testdata/*.golden` and
+  `internal/initd/testdata/*.golden` must stay byte-identical unless a Linux behaviour intentionally changes. Do not
+  run `-update` casually; new host behaviour gets new golden files (for example
+  `internal/applecontainer/testdata/*.golden` or `restricted-vmnet.golden`). The one intentional change already made is
+  the `agent-sandbox.config` policy-hash label in `internal/sandbox/testdata/run-{ro,worktree}.golden`, because the
+  policy hash no longer includes the staged binary path (spec 12.8); the podman mount plan itself is unchanged.
 - The Linux files are rewritten with `go test ./internal/sandbox ./internal/initd -update` (flag after the package
-  list) when a Linux behaviour intentionally changes. Review the diff: these are the podman mount plan and nftables
-  rulesets, both security-critical. The Apple goldens are updated the same way in `internal/applecontainer`.
+  list) only when a Linux behaviour intentionally changes. Review the diff: these are the podman mount plan and
+  nftables rulesets, both security-critical. The Apple goldens are updated the same way in `internal/applecontainer`.
 
 ## Rules that are easy to break
 

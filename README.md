@@ -147,10 +147,11 @@ Differences on macOS:
 
   or set `allow_case_insensitive_fs = true` in `~/.config/agent-sandbox/config.toml` (global only; a project config
   setting it is an error) to accept detection instead of prevention: protected files are hashed before each session,
-  changes are reported afterwards, and the post-session scan matches the deny-list case-insensitively. Each mounted
-  tree (the project root or each worktree) keeps its own baseline. After reviewing a change, delete the findings file
-  to accept the current state as the new baseline; `--strict` blocks until you do. This is a documented residual
-  risk, not equivalent protection.
+  changes are reported afterwards, and the post-session scan matches the deny-list and nested `.GIT` case-insensitively
+  (directory deny-list overlays stay read-only; only file entries have the case bypass). Each mounted tree (the
+  project root or each worktree) keeps its own baseline; protected files that appear after it are added at startup,
+  and any reported finding (including a scan-only one) makes deleting the findings file the acceptance for the next
+  snapshot. `--strict` blocks until you do. This is a documented residual risk, not equivalent protection.
 - **Builder flake.** Apple `container`'s BuildKit builder can occasionally wedge (`container build` hangs, its logs
   repeat `reset healthcheck failure`). Interrupt it, run `container builder delete` and retry; a failed or
   interrupted build names this fix. agent-sandbox does not delete the builder itself, since that drops its cache.
@@ -176,10 +177,11 @@ OPENAI_API_KEY=sk-...
   refuses to start and prints the `chmod` to run.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.
-- Names may contain letters, digits, `-`, `.`, `_` and spaces inside. Empty names, `=`, NUL and control characters
-  are refused with the line number and name (never the value). Reserved keys (`HOME`, `PATH`, `USER`, `GIT_CONFIG_*`,
-  proxy variables such as `HTTPS_PROXY`, and cache variables such as `GOCACHE`) are refused too, on both Linux and
-  macOS, so a secret cannot override a value agent-sandbox sets itself.
+- Names may contain letters, digits, `-`, `.`, `_` and spaces inside (no leading or trailing space). Empty names, `=`,
+  NUL and control characters, other punctuation, non-ASCII characters and surrounding whitespace are refused with the
+  line number and name (never the value; names are not trimmed). Reserved keys (`HOME`, `PATH`, `USER`,
+  `GIT_CONFIG_*`, proxy variables such as `HTTPS_PROXY`, and cache variables such as `GOCACHE`) are refused too, on
+  both Linux and macOS, so a secret cannot override a value agent-sandbox sets itself.
 - On Linux it is read when the sandbox container starts (`podman run --env-file`); editing it does not affect a
   running sandbox, so run `agent-sandbox stop` (or `--replace`) to pick up new values. On macOS each
   `container exec` session receives the values in its own process environment, with only the key names in argv;
@@ -251,15 +253,22 @@ git_user_email = ""                 # default "agent-sandbox@localhost"
 `allow_case_insensitive_fs = true` is **global only** (`~/.config/agent-sandbox/config.toml`) and off by default. On macOS,
 where the default APFS volume is case-insensitive, agent-sandbox refuses to start when the project or a read-write `mounts`
 source lies on such a volume, unless this opt-in is set: otherwise writing `.ENVRC` would modify the read-only-protected `.envrc`
-on the host. With the opt-in, protected files are hashed before each session and changes are reported afterwards; the
-post-session scan also matches the deny-list case-insensitively. A project config setting this key is an error.
+on the host. With the opt-in, protected files (including worktree admin files and read-only files inside external
+read-write mounts that are guest file binds) are hashed before each session and changes are reported afterwards; the
+post-session scan matches the deny-list and nested `.GIT` case-insensitively. Files that appear after the baseline
+are added at startup without losing old keys, a scan-only finding (a newly created deny-list path or nested `.git`)
+also makes deleting the findings file the acceptance for the next snapshot, and findings/baseline updates are
+serialized per project (a scan-load error never deletes findings). Directory deny-list entries stay read-only
+through differently cased directory aliases; only file-level binds have the case bypass. A project config setting
+this key is an error.
 
 `mounts` refuses anything that would undo the sandbox: `/`, `$HOME`, system dirs, `$XDG_RUNTIME_DIR` (the podman
 socket), `~/.ssh`, `~/.gnupg`, `~/.config`, podman's storage, parents of the project, and read-write mounts of
-dotfiles or `$PATH` directories. On macOS it also refuses `~/Library`, `~/.config/container`, `$TMPDIR` and `/Volumes`
-itself (Keychains, cookies, Apple container's volume images), and treats case variants and `/System/Volumes/Data/...`
-spellings of all protected paths, `$HOME`, the config/data/runtime directories, the project and its data dir as the
-same path on case-insensitive volumes.
+dotfiles or `$PATH` directories. Mount paths containing `:` or `,` are refused after `~` expansion and symlink
+resolution. On macOS it also refuses `~/Library`, `~/.config/container`, the whole `$TMPDIR` subtree (even when
+`XDG_RUNTIME_DIR` points elsewhere) and `/Volumes` itself (Keychains, cookies, Apple container's volume images), and
+treats case variants, `/System/Volumes/Data/...` firmlink spellings and symlinked spellings of all protected paths,
+`$HOME`, the config/data/runtime directories, the project and its data dir as the same path.
 
 `~/.config/agent-sandbox/home/`, if it exists, is copied into each new home volume/directory once (agent settings, a
 `.claude.json` with onboarding done, a `.gitconfig`); later seed changes do not reach existing state.
@@ -315,14 +324,17 @@ In both modes these are read-only inside the sandbox when they exist: `.agent-sa
 `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks`, `.mcp.json`, `.opencode`, `.codex`,
 `.pi`, `.vscode`, `.idea`, `.husky`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`, `.nvim.lua`, `.exrc`,
 the directory `core.hooksPath` points to, git config files pulled in with `include.path`/`includeIf` (created empty
-if missing), and `readonly` from the config. A symlinked entry stops the sandbox from starting.
+if missing), and `readonly` from the config. A symlinked entry stops the sandbox from starting; in worktree mode,
+`commondir`, `gitdir` and `config.worktree` must be regular non-symlink files too (`config.worktree` is created
+`O_EXCL|O_NOFOLLOW`).
 
 ## After each session
 
 agent-sandbox scans the project for nested `.git` directories (their config and hooks would run when you `cd` there)
 and for protected files the agent created, prints a warning, and records the findings in
 `~/.local/share/agent-sandbox/state/<project>/findings`. Inspect or delete the paths; delete the findings file once
-reviewed. With `--strict` or `strict = true`, agent-sandbox refuses to start while findings remain.
+reviewed (this also accepts the current protected-file state as the next baseline on a case-insensitive volume).
+With `--strict` or `strict = true`, agent-sandbox refuses to start while findings remain.
 
 ## Cleaning up
 
@@ -344,12 +356,16 @@ agent-sandbox prune images --all-projects --base   # every image, including the 
 | `all` | all of the above |
 
 `prune` lists what it will remove and asks first; without a terminal it needs `--yes`. It never removes anything a
-container still uses, anything without agent-sandbox's labels, unknown directories or invalid metadata under the
-macOS host volume store, or worktrees (use `worktree rm`). `--orphaned` judges a project by whether its directory
-exists, so a project on an unmounted drive counts as deleted; check the list. For macOS host volume directories,
-the project root is stored in validated metadata so `--orphaned` still recognizes projects that have no containers
-or named volumes left. Volumes created by agent-sandbox versions before `prune` do not record their project's
-directory: `--orphaned` names their project IDs and keeps them, and `--all-projects` removes them.
+container still uses — host-backed volume directories and networks of a project are kept if any of its container
+removals failed or a container remains — anything without agent-sandbox's labels, unknown directories or invalid
+metadata under the macOS host volume store, or worktrees (use `worktree rm`). Host-volume cleanup removes incomplete
+volume dirs, staging/ready temp entries and metadata-only project dirs under valid metadata, and staged copies are
+removed even when container removal fails. `--orphaned` judges a project by whether its directory exists, so a
+project on an unmounted drive counts as deleted; check the list. For macOS host volume directories, the project root
+is stored in validated metadata so `--orphaned` still recognizes projects that have no containers or named volumes
+left. Volumes created by agent-sandbox versions before `prune` do not record their project's directory: `--orphaned`
+names their project IDs and keeps them, and `--all-projects` removes them. A same-named existing volume without
+agent-sandbox's project labels is left untouched and refused rather than migrated or deleted.
 
 ## Residual risks
 
@@ -361,7 +377,9 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
 - macOS read-write single-file `mounts`: the file's whole folder is shared with the sandbox's VM (not with its
   sessions) while it runs; only folders that could be mounted read-write themselves are accepted.
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
-  a differently cased name. This is detected after the session, not prevented.
+  a differently cased name (directory deny-list overlays stay read-only; file entries are affected). This is detected
+  after the session, not prevented; deleting the findings file after reviewing accepts the current protected files,
+  and protected files that appeared since the baseline are added at startup and reported on later changes.
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are
   shared by all projects, so a leaked token is a leak for all of them. On macOS the values are passed in the exec
   process environment, which a process running as your user could read; the agent can still read the tokens.
