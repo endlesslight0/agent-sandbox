@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=6048c4ce597590f7fd05d1e9c23fdab721b1e82a9bb4cb5a34541d5fa0a85919
+agent-sandbox.config=259db3757eba1d7f8b15199fefc71eb854e5857a2f0735a48641f7e9b2079cc3
 --label
 agent-sandbox.git-mode=worktree
 --label
@@ -58,12 +58,12 @@ type=bind,source=/Users/u/src/proj/.git/logs/refs/heads/asb,target=/Users/u/src/
 type=bind,source=/Users/u/src/proj/.git/worktrees/wt,target=/Users/u/src/proj/.git/worktrees/wt
 --mount
 type=bind,source=/Users/u/.local/share/agent-sandbox/bin/0123456789abcdef,target=/opt/agent-sandbox/bin,readonly
--v
-asb-proj-1a2b3c4d-home:/Users/u
--v
-asb-proj-1a2b3c4d-go-mod:/cache/go-mod
--v
-asb-proj-1a2b3c4d-go-build:/cache/go-build
+--mount
+type=bind,source=/Users/u/.local/share/agent-sandbox/volumes/proj-1a2b3c4d/home,target=/Users/u
+--mount
+type=bind,source=/Users/u/.local/share/agent-sandbox/volumes/proj-1a2b3c4d/go-mod,target=/cache/go-mod
+--mount
+type=bind,source=/Users/u/.local/share/agent-sandbox/volumes/proj-1a2b3c4d/go-build,target=/cache/go-build
 localhost/agent-sandbox-base:0123456789abcdef
 /opt/agent-sandbox/bin/agent-sandbox
 _init

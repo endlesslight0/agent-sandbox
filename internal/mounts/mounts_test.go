@@ -55,6 +55,63 @@ func TestBuildRO(t *testing.T) {
 	}
 }
 
+// On macOS/Apple container, home and cache volumes are host directories
+// under the volume store, mounted as writable directory binds rather than
+// named runtime volumes.
+func TestBuildHostVolumes(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Caches = []string{"go", "npm"}
+	volRoot := "/Users/u/.local/share/agent-sandbox/volumes"
+	p, err := Build(Input{
+		Root: "/Users/u/src/proj", Deny: []string{".git"}, ID: "proj-1a2b3c4d",
+		Home: "/Users/u", Binary: "/Users/u/.local/share/agent-sandbox/bin/0123/agent-sandbox",
+		Config: cfg, VolumesDir: volRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := volRoot + "/proj-1a2b3c4d/home"
+	goMod := volRoot + "/proj-1a2b3c4d/go-mod"
+	goBuild := volRoot + "/proj-1a2b3c4d/go-build"
+	npm := volRoot + "/proj-1a2b3c4d/npm"
+	wantVolumes := []Volume{
+		{Name: "asb-proj-1a2b3c4d-home", Home: true, Dir: home},
+		{Name: "asb-proj-1a2b3c4d-go-mod", Dir: goMod},
+		{Name: "asb-proj-1a2b3c4d-go-build", Dir: goBuild},
+		{Name: "asb-proj-1a2b3c4d-npm", Dir: npm},
+	}
+	if diff := cmp.Diff(wantVolumes, p.Volumes); diff != "" {
+		t.Errorf("Volumes (-want +got):\n%s", diff)
+	}
+	wantMounts := []Mount{
+		{Src: home, Dst: "/Users/u", HostVolume: true},
+		{Src: goMod, Dst: "/cache/go-mod", HostVolume: true},
+		{Src: goBuild, Dst: "/cache/go-build", HostVolume: true},
+		{Src: npm, Dst: "/cache/npm", HostVolume: true},
+	}
+	var got []Mount
+	for _, m := range p.Mounts {
+		if m.HostVolume {
+			got = append(got, m)
+		}
+	}
+	if diff := cmp.Diff(wantMounts, got); diff != "" {
+		t.Errorf("host volume mounts (-want +got):\n%s", diff)
+	}
+	for _, m := range got {
+		if m.RO || m.Volume {
+			t.Errorf("host volume mount %+v is read-only or a named volume", m)
+		}
+	}
+	// Unsafe project IDs are refused rather than turned into paths.
+	if _, err := Build(Input{
+		Root: "/Users/u/src/proj", ID: "../escape", Home: "/Users/u", Binary: "/b",
+		Config: config.Defaults(), VolumesDir: volRoot,
+	}); err == nil {
+		t.Error("unsafe project ID accepted in host volume plan")
+	}
+}
+
 func TestBuildWithoutGit(t *testing.T) {
 	p, err := Build(Input{Root: "/p", ID: "p-1", Home: "/home/u", Binary: "/b", Config: config.Defaults()})
 	if err != nil {

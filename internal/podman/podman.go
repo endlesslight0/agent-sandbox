@@ -93,6 +93,11 @@ func (c Client) ImageID(ctx context.Context, ref string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// CopyVolumeToDir is unused on podman: it keeps named volumes (spec 3.5).
+func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
+	return errors.New("podman uses named volumes, not host-directory volume migration")
+}
+
 // VolumeExists reports whether the named volume exists.
 func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {
 	return c.exists(ctx, "volume", "exists", name)

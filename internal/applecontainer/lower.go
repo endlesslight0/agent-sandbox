@@ -105,7 +105,7 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 		return RunArgs{}, GuestBinds{}, fmt.Errorf("the mount plan is empty")
 	}
 	tree := in.Plan.Mounts[0]
-	if tree.Volume || tree.RO {
+	if tree.Volume || tree.HostVolume || tree.RO {
 		return RunArgs{}, GuestBinds{}, fmt.Errorf("the first mount must be the writable project or worktree, got %+v", tree)
 	}
 
@@ -137,6 +137,16 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 				return RunArgs{}, GuestBinds{}, err
 			}
 			args = append(args, "--mount", "type=bind,source="+dir+",target="+filepath.Dir(BinaryPath)+",readonly")
+		case m.HostVolume:
+			// Home and cache state are host directories on Apple container,
+			// shared by every sandbox VM of a project (spec 3.5, 12.3).
+			if m.RO {
+				return RunArgs{}, GuestBinds{}, fmt.Errorf("host volume mount %s -> %s cannot be read-only", m.Src, m.Dst)
+			}
+			if err := checkMountPath(m.Src, m.Dst); err != nil {
+				return RunArgs{}, GuestBinds{}, err
+			}
+			args = append(args, "--mount", "type=bind,source="+m.Src+",target="+m.Dst)
 		case m.Volume:
 			// -v splits at ':' and reads what follows the second as options.
 			if strings.Contains(m.Src+m.Dst, ":") {
@@ -219,7 +229,7 @@ func providedInPlace(m mounts.Mount, ms []mounts.Mount, skip int) bool {
 			return false
 		}
 	}
-	if best < 0 || ms[best].Volume {
+	if best < 0 || ms[best].Volume || ms[best].HostVolume {
 		return false
 	}
 	p := ms[best]
@@ -293,6 +303,42 @@ func ExecArgs(in sandbox.ExecInput) []string {
 	}
 	args = append(args, in.Container, BinaryPath, "_session", "--")
 	return append(args, in.Cmd...)
+}
+
+// CopyVolumeArgs returns the one-shot `container run` that copies an old
+// named volume's contents (/from) into a staging host directory bind (/to)
+// during migration (spec 3.5, 12.3). The script checks the old volume's marker
+// first and exits 0 without copying an uninitialized volume; the caller
+// checks whether the staging marker appeared. Optional label maps become
+// --label flags so an interrupted helper can be found and cleaned.
+func CopyVolumeArgs(volume, dir, image string, l ...map[string]string) ([]string, error) {
+	if strings.Contains(volume, ":") {
+		return nil, fmt.Errorf("volume %s contains ':', which Apple container's -v syntax cannot express", volume)
+	}
+	if err := checkMountPath(dir, "/to"); err != nil {
+		return nil, err
+	}
+	args := []string{"run", "--rm"}
+	for _, m := range l {
+		args = append(args, labels.Args(m)...)
+	}
+	args = append(args,
+		"--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
+		"--network", "none",
+		"-v", volume+":/from",
+		"--mount", "type=bind,source="+dir+",target=/to",
+	)
+	// Copy each top-level entry: /to is the root of a virtiofs host-directory
+	// bind, where cp cannot apply the source root's timestamps/mode to `.`.
+	cmd := "set -e\n" +
+		"if [ ! -e /from/" + engine.VolumeMarker + " ]; then exit 0; fi\n" +
+		"for f in /from/* /from/.[!.]* /from/..?*; do\n" +
+		"  [ -e \"$f\" ] || [ -L \"$f\" ] || continue\n" +
+		"  cp -R --preserve=mode,timestamps \"$f\" /to/\n" +
+		"done\n" +
+		"rm -f /to/" + engine.VolumeMarker + "\n" +
+		"touch /to/" + engine.VolumeMarker + "\n"
+	return append(args, image, "sh", "-c", cmd), nil
 }
 
 // VolumeInitArgs returns the one-shot `container run` that initializes a

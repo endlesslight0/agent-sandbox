@@ -135,6 +135,12 @@ type Engine interface {
 	// container gets labels, so leftovers from an interrupted init can be
 	// found and removed (spec 2.1, 3.5).
 	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string) error
+	// CopyVolumeToDir copies an initialized named volume's contents into the
+	// host directory dir (bind-mounted read-write by the one-shot helper) so
+	// an old named volume can be migrated to host-directory-backed state
+	// (Apple container; spec 3.5, 12.3). An uninitialized volume is not copied.
+	// labels label the one-shot container so leftovers can be found/pruned.
+	CopyVolumeToDir(ctx context.Context, volume, dir, image string, labels map[string]string) error
 	VolumeCreate(ctx context.Context, name string, labels map[string]string) error
 	VolumeRemove(ctx context.Context, name string) error
 	VolumeRemoveUnused(ctx context.Context, name string) error

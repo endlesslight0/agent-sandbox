@@ -315,6 +315,12 @@ func (s *Sandbox) running(ctx context.Context) (bool, error) {
 // serializes sandboxes of one project, which share its volumes.
 func (s *Sandbox) ensureVolumes(ctx context.Context) error {
 	for _, v := range s.Volumes {
+		if v.Dir != "" {
+			if err := s.ensureHostVolume(ctx, v); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := s.ensureRuntimeVolume(ctx, v); err != nil {
 			return err
 		}

@@ -19,9 +19,11 @@ import (
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
@@ -89,14 +91,9 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 		return nil
 	}
 
-	vs, err := e.pm.ListVolumes(ctx, labels.Owned())
+	byProject, err := e.volumeNames(ctx)
 	if err != nil {
 		return err
-	}
-	byProject := map[string][]string{}
-	for _, v := range vs {
-		id := v.Labels[labels.ProjectID]
-		byProject[id] = append(byProject[id], v.Name)
 	}
 	if len(byProject) == 0 {
 		return nil
@@ -116,6 +113,32 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	}
 	fmt.Fprintln(tw, "\t(remove with: agent-sandbox prune volumes, in the project; --orphaned for deleted projects)")
 	return tw.Flush()
+}
+
+// volumeNames lists every project's home/cache state by logical volume name:
+// runtime named volumes (podman) plus host-directory-backed volumes (Apple
+// container, spec 3.5).
+func (e *env) volumeNames(ctx context.Context) (map[string][]string, error) {
+	vs, err := e.pm.ListVolumes(ctx, labels.Owned())
+	if err != nil {
+		return nil, err
+	}
+	byProject := map[string][]string{}
+	for _, v := range vs {
+		id := v.Labels[labels.ProjectID]
+		byProject[id] = append(byProject[id], v.Name)
+	}
+	hostDirs, err := volstore.List(volstore.Root(e.paths.DataDir))
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range hostDirs {
+		name := mounts.VolumeName(v.ProjectID, v.Suffix)
+		if !slices.Contains(byProject[v.ProjectID], name) {
+			byProject[v.ProjectID] = append(byProject[v.ProjectID], name)
+		}
+	}
+	return byProject, nil
 }
 
 // isStale reports whether a sandbox runs an older binary, or an image whose

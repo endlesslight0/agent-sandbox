@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
@@ -21,6 +23,7 @@ import (
 	"k8c.io/agent-sandbox/internal/prune"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
@@ -238,6 +241,176 @@ func TestPruneBaseNeedsImages(t *testing.T) {
 	err := Prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Volumes: true}, Base: true}, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "--base") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func newHostPruneEnv(t *testing.T, root string, containers []string) *env {
+	t.Helper()
+	data := t.TempDir()
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  p,
+	}
+	states := append([]string{}, containers...)
+	e.pm = podman.Client{R: &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		switch args[0] {
+		case "ps":
+			var out []string
+			for i, st := range states {
+				l, _ := json.Marshal(labels.Container(p, "n"+string(rune('a'+i)), "ro", "img", ""))
+				out = append(out, fmt.Sprintf(`{"Id":"c%d","Names":["asb-%s-%d"],"State":%q,"Labels":%s}`, i, p.ID, i, st, l))
+			}
+			return podmantest.Result{Out: "[" + strings.Join(out, ",") + "]"}
+		case "images":
+			return podmantest.Result{Out: "[]"}
+		case "volume":
+			if args[1] == "ls" {
+				return podmantest.Result{Out: "[]"}
+			}
+		}
+		return podmantest.Result{}
+	}}}
+	return e
+}
+
+func TestPruneHostVolumeDirs(t *testing.T) {
+	const root = "/src/hosted"
+	// No sandbox: prune volumes removes the host dirs and project metadata,
+	// but never an unknown directory under volumes/.
+	e := newHostPruneEnv(t, root, nil)
+	for _, suffix := range []string{"home", "go-mod"} {
+		if _, err := makeHostVolumeIn(t, e.paths.DataDir, root, suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unknown := filepath.Join(volstore.Root(e.paths.DataDir), "unknown")
+	if err := os.MkdirAll(unknown, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unknown, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, log bytes.Buffer
+	if err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Volumes: true}}, &out, &log, func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := volstore.List(volstore.Root(e.paths.DataDir))
+	if err != nil || len(ents) != 0 {
+		t.Errorf("host volumes after prune = %+v, %v", ents, err)
+	}
+	if _, err := os.Stat(filepath.Join(volstore.Root(e.paths.DataDir), "unknown", "keep")); err != nil {
+		t.Errorf("prune removed an unknown directory: %v", err)
+	}
+	for _, name := range []string{mounts.VolumeName(e.proj.ID, "home"), mounts.VolumeName(e.proj.ID, "go-mod")} {
+		if !strings.Contains(out.String(), "removed volume "+name) {
+			t.Errorf("output lacks removed %s:\n%s", name, out.String())
+		}
+	}
+	if !strings.Contains(out.String(), "agent state and history") {
+		t.Errorf("home-state warning missing:\n%s", out.String())
+	}
+
+	// A remaining sandbox keeps the host dirs; prune containers --force
+	// removes them in the same run.
+	e = newHostPruneEnv(t, root, []string{"running"})
+	if _, err := makeHostVolumeIn(t, e.paths.DataDir, root, "home"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Volumes: true}}, &out, &log, func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := volstore.List(volstore.Root(e.paths.DataDir)); len(ents) != 1 {
+		t.Errorf("prune volumes removed state of a running sandbox: %+v", ents)
+	}
+	if err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Containers: true, Volumes: true}, Force: true, Yes: true}, &out, &log, func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := volstore.List(volstore.Root(e.paths.DataDir)); len(ents) != 0 {
+		t.Errorf("prune containers --force left host volumes: %+v", ents)
+	}
+}
+
+// makeHostVolumeIn is the data-dir-taking form of makeHostVolume.
+func makeHostVolumeIn(t *testing.T, dataDir, root, suffix string) (volstore.Entry, error) {
+	t.Helper()
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	volRoot := volstore.Root(dataDir)
+	projectDir, err := volstore.EnsureProject(volRoot, p.ID, p.Root)
+	if err != nil {
+		return volstore.Entry{}, err
+	}
+	dir, err := volstore.VolumeDir(volRoot, p.ID, suffix)
+	if err != nil {
+		return volstore.Entry{}, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return volstore.Entry{}, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "data"), []byte("state"), 0o600); err != nil {
+		return volstore.Entry{}, err
+	}
+	if err := volstore.MarkReady(projectDir, suffix); err != nil {
+		return volstore.Entry{}, err
+	}
+	return volstore.Entry{ProjectID: p.ID, Project: p.Root, Suffix: suffix, Path: dir, Home: suffix == "home"}, nil
+}
+
+func TestPruneOrphanedHostVolumeDirs(t *testing.T) {
+	const root = "/deleted/project"
+	data := t.TempDir()
+	entry, err := makeHostVolumeIn(t, data, root, "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  project.Project{ID: entry.ProjectID},
+		pm: podman.Client{R: &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+			switch args[0] {
+			case "ps", "images":
+				return podmantest.Result{Out: "[]"}
+			case "volume":
+				if args[1] == "ls" {
+					return podmantest.Result{Out: "[]"}
+				}
+			}
+			return podmantest.Result{}
+		}}},
+	}
+	var out bytes.Buffer
+	if err := e.prune(context.Background(), PruneOptions{
+		Kinds: prune.Kinds{Volumes: true}, Scope: prune.ScopeOrphaned, Yes: true,
+	}, &out, &bytes.Buffer{}, func(int) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(entry.Path); !os.IsNotExist(err) {
+		t.Errorf("orphaned host volume survived: %v", err)
+	}
+	if !strings.Contains(out.String(), "removed volume "+mounts.VolumeName(entry.ProjectID, "home")) {
+		t.Errorf("orphaned output = %s", out.String())
+	}
+}
+
+func TestStatusVolumeNamesIncludeHostDirs(t *testing.T) {
+	const root = "/src/hosted"
+	e := newHostPruneEnv(t, root, nil)
+	if _, err := makeHostVolumeIn(t, e.paths.DataDir, root, "home"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeHostVolumeIn(t, e.paths.DataDir, root, "go-mod"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.volumeNames(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{mounts.VolumeName(e.proj.ID, "go-mod"), mounts.VolumeName(e.proj.ID, "home")}
+	names := got[e.proj.ID]
+	slices.Sort(names)
+	if diff := cmp.Diff(want, names); diff != "" {
+		t.Errorf("volumeNames (-want +got):\n%s", diff)
 	}
 }
 

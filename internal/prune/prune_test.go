@@ -2,14 +2,17 @@ package prune
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 var (
@@ -203,6 +206,67 @@ func TestMake(t *testing.T) {
 				t.Errorf("unknown (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// A leftover volume-init container is a one-shot helper with no sessions:
+// prune containers removes it even while it still looks running (and holds
+// the volume), without --force.
+func TestMakeRemovesRunningInitContainerWithoutForce(t *testing.T) {
+	proj := project.Project{Root: liveRoot, ID: live}
+	init := engine.Container{
+		ID: "init-1", Names: []string{"init-1"}, State: "running",
+		Labels: labels.VolumeInit("asb-"+live+"-home", labels.Volume(proj)),
+	}
+	plan := Make(Inventory{Containers: []engine.Container{init}}, Options{
+		Kinds: Kinds{Containers: true}, ProjectID: live,
+	})
+	if got := render(plan.Remove); !cmp.Equal(got, []string{"container init-1"}) || len(plan.Keep) != 0 {
+		t.Errorf("remove = %q, keep = %q", got, render(plan.Keep))
+	}
+}
+
+// Host-directory-backed volumes (Apple) share the volume kind's keep/remove
+// rules, use their logical names in plans, and carry project-root metadata
+// for --orphaned.
+func TestMakeHostVolumeDirs(t *testing.T) {
+	home := volstore.Entry{
+		ProjectID: live, Project: liveRoot, Suffix: "home",
+		Path: "/data/volumes/" + live + "/home", Home: true,
+	}
+	cache := volstore.Entry{
+		ProjectID: live, Project: liveRoot, Suffix: "go-mod",
+		Path: "/data/volumes/" + live + "/go-mod",
+	}
+	inv := Inventory{VolumeDirs: []volstore.Entry{home, cache}}
+	plan := Make(inv, Options{Kinds: Kinds{Volumes: true}, ProjectID: live})
+	if diff := cmp.Diff([]string{
+		"volume " + mounts.VolumeName(live, "go-mod"),
+		"volume " + mounts.VolumeName(live, "home"),
+	}, render(plan.Remove)); diff != "" {
+		t.Errorf("remove (-want +got):\n%s", diff)
+	}
+
+	// A remaining sandbox keeps the directories, with the usual reason.
+	inv.Containers = []engine.Container{ctr(liveRoot, "default", "running", "p1")}
+	plan = Make(inv, Options{Kinds: Kinds{Volumes: true}, ProjectID: live})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 2 || !strings.Contains(plan.Keep[0].Reason, "sandbox") {
+		t.Errorf("with sandbox: remove %q, keep %q", render(plan.Remove), render(plan.Keep))
+	}
+
+	// --orphaned uses the metadata root of a deleted project even when only
+	// host volume dirs remain.
+	plan = Make(Inventory{VolumeDirs: []volstore.Entry{{
+		ProjectID: gone, Project: goneRoot, Suffix: "home",
+		Path: "/data/volumes/" + gone + "/home", Home: true,
+	}}}, Options{Kinds: Kinds{Volumes: true}, Scope: ScopeOrphaned, Exists: exists})
+	if diff := cmp.Diff([]string{"volume " + mounts.VolumeName(gone, "home")}, render(plan.Remove)); diff != "" {
+		t.Errorf("orphaned remove (-want +got):\n%s", diff)
+	}
+	for _, it := range plan.Remove {
+		if !it.HostVolume || it.Suffix != "home" || it.Project != goneRoot {
+			t.Errorf("host volume item = %+v", it)
+		}
 	}
 }
 

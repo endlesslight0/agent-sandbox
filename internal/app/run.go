@@ -27,6 +27,7 @@ import (
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/selfbin"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
@@ -186,7 +187,17 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("staging the agent-sandbox binary: %w", err)
 	}
-	plan, err := mounts.Build(mounts.Input{Root: tree, Deny: denyPresent, Worktree: gitMount, ID: proj.ID, Home: p.Home, Binary: binPath, Config: cfg})
+	volumesDir := ""
+	if runtime.GOOS == "darwin" {
+		// Apple container attaches a named volume to one VM at a time, so
+		// home and cache state are per-project host directories shared by
+		// every sandbox VM (spec 3.5, 12.3).
+		volumesDir = volstore.Root(p.DataDir)
+	}
+	plan, err := mounts.Build(mounts.Input{
+		Root: tree, Deny: denyPresent, Worktree: gitMount, ID: proj.ID,
+		Home: p.Home, Binary: binPath, Config: cfg, VolumesDir: volumesDir,
+	})
 	if err != nil {
 		return 1, err
 	}

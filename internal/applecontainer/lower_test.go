@@ -51,12 +51,13 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 	t.Helper()
 	p := project.Project{Root: "/Users/u/src/proj", HasGit: true, ID: "proj-1a2b3c4d"}
 	plan, err := mounts.Build(mounts.Input{
-		Root:   p.Root,
-		Deny:   deny,
-		ID:     p.ID,
-		Home:   home,
-		Binary: dataDir + "/bin/0123456789abcdef/agent-sandbox",
-		Config: cfg,
+		Root:       p.Root,
+		Deny:       deny,
+		ID:         p.ID,
+		Home:       home,
+		Binary:     dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config:     cfg,
+		VolumesDir: dataDir + "/volumes",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +86,76 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 			}
 			return isDir, nil
 		},
+	}
+}
+
+// Upgrading agent-sandbox changes the content-addressed staged binary path,
+// which is only stale, not a configuration change. The hash still covers
+// every real policy field (resources, mounts, init flags, and so on).
+func TestConfigHashIgnoresStagedBinaryPath(t *testing.T) {
+	cfg := config.Defaults()
+	p, in := lowerFixture(t, []string{".git", ".agent-sandbox"}, cfg)
+	h, err := applecontainer.ConfigHash(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherBinary := in
+	otherBinary.Plan.Mounts = slices.Clone(in.Plan.Mounts)
+	for i := range otherBinary.Plan.Mounts {
+		if otherBinary.Plan.Mounts[i].Dst == mounts.BinaryPath {
+			otherBinary.Plan.Mounts[i].Src = dataDir + "/bin/fedcba9876543210/agent-sandbox"
+		}
+	}
+	if got, err := applecontainer.ConfigHash(otherBinary); err != nil || got != h {
+		t.Errorf("staged binary path changed the hash: %q, %v; want %q", got, err, h)
+	}
+
+	same := map[string]func(*applecontainer.Input){
+		"image":  func(i *applecontainer.Input) { i.Image = "localhost/asb-p:other" },
+		"labels": func(i *applecontainer.Input) { i.Labels = labels.Container(p, "default", "ro", "cafe", "f00d") },
+	}
+	for name, mod := range same {
+		cp := in
+		mod(&cp)
+		if got, err := applecontainer.ConfigHash(cp); err != nil || got != h {
+			t.Errorf("%s changed the config hash: %q, %v", name, got, err)
+		}
+	}
+	otherCmd := in
+	otherCmd.Command = append(slices.Clone(in.Command), "--host-addr=192.0.2.1/24")
+	if got, err := applecontainer.ConfigHash(otherCmd); err != nil || got != h {
+		t.Errorf("host address changed the config hash: %q, %v", got, err)
+	}
+
+	differ := map[string]func(*applecontainer.Input){
+		"resources": func(i *applecontainer.Input) { i.Resources.Memory = "1g" },
+		"init flags": func(i *applecontainer.Input) {
+			i.Command = append(slices.Clone(in.Command), "--allow-cidr=10.0.0.0/8")
+		},
+		"mounts": func(i *applecontainer.Input) {
+			i.Plan.Mounts = slices.Clone(in.Plan.Mounts)
+			for j := range i.Plan.Mounts {
+				if i.Plan.Mounts[j].Dst == p.Root+"/.git" {
+					i.Plan.Mounts[j].RO = false
+				}
+			}
+		},
+		"volume dir": func(i *applecontainer.Input) {
+			i.Plan.Mounts = slices.Clone(in.Plan.Mounts)
+			for j := range i.Plan.Mounts {
+				if i.Plan.Mounts[j].HostVolume {
+					i.Plan.Mounts[j].Src += "-other"
+					break
+				}
+			}
+		},
+	}
+	for name, mod := range differ {
+		cp := in
+		mod(&cp)
+		if got, err := applecontainer.ConfigHash(cp); err != nil || got == h {
+			t.Errorf("%s did not change the config hash: %q, %v", name, got, err)
+		}
 	}
 }
 
@@ -231,6 +302,151 @@ func TestExecArgsSecretNames(t *testing.T) {
 	}))
 }
 
+// A later --env NAME overrides an earlier --env NAME=VALUE in `container
+// exec`; secrets must never override a key the wrapper sets, even if one
+// reaches ExecArgs directly.
+func TestExecArgsSkipsReservedSecretNames(t *testing.T) {
+	args := applecontainer.ExecArgs(sandbox.ExecInput{
+		Container:   "c",
+		UID:         502,
+		GID:         20,
+		Workdir:     "/w",
+		Env:         []string{"HOME=/Users/u", "HTTPS_PROXY=http://127.0.0.1:3128"},
+		SecretNames: []string{"HOME", "HTTPS_PROXY", "GIT_CONFIG_COUNT", "GOCACHE", "MY-VAR"},
+		Cmd:         []string{"true"},
+	})
+	// Find the --env values after the container name: none of the reserved
+	// names may be passed at all.
+	i := slices.Index(args, "c")
+	if i < 0 {
+		t.Fatalf("container name missing: %q", args)
+	}
+	for _, a := range args[:i] {
+		for _, reserved := range []string{"HOME", "HTTPS_PROXY", "GIT_CONFIG_COUNT", "GOCACHE"} {
+			if a == reserved {
+				t.Errorf("reserved secret %s passed in argv: %q", reserved, args)
+			}
+		}
+	}
+	for _, want := range []string{"HOME=/Users/u", "HTTPS_PROXY=http://127.0.0.1:3128", "MY-VAR"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("argv lacks %q: %q", want, args)
+		}
+	}
+}
+
+// Home and cache volumes are host-directory binds on Apple container, not
+// named volumes attached to one VM.
+func TestLowerHostVolumeDirs(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Caches = []string{"go"}
+	_, in := lowerFixture(t, []string{".git"}, cfg)
+	args, _, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	volRoot := dataDir + "/volumes/proj-1a2b3c4d"
+	wants := [][]string{
+		{"--mount", "type=bind,source=" + volRoot + "/home,target=" + home},
+		{"--mount", "type=bind,source=" + volRoot + "/go-mod,target=/cache/go-mod"},
+		{"--mount", "type=bind,source=" + volRoot + "/go-build,target=/cache/go-build"},
+	}
+	for _, want := range wants {
+		if !containsSeq(args.Args, want) {
+			t.Errorf("run argv lacks %q:\n%q", want, args.Args)
+		}
+	}
+	if slices.Contains(args.Args, "-v") {
+		t.Errorf("host volume lowered to -v named volume: %q", args.Args)
+	}
+	if strings.Contains(strings.Join(args.Args, " "), volRoot+"/home,target="+home+",readonly") {
+		t.Errorf("home host volume is read-only: %q", args.Args)
+	}
+}
+
+func TestAppleVolumeInitArgs(t *testing.T) {
+	args := applecontainer.VolumeInitArgs("vol", 502, 20, "img", "/tmp/seed", labels.VolumeInit("vol", map[string]string{
+		labels.Managed: labels.ManagedValue,
+	}))
+	wantLabels := []string{"run", "--rm",
+		"--label", labels.Managed + "=" + labels.ManagedValue,
+		"--label", labels.VolumeName + "=vol",
+	}
+	if !containsSeq(args, wantLabels) {
+		t.Errorf("init argv lacks labels: %q", args)
+	}
+	for _, want := range []string{"CHOWN", "DAC_OVERRIDE"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("init argv lacks capability %s: %q", want, args)
+		}
+	}
+	cmd := args[len(args)-1]
+	// The marker check makes initialization idempotent, so volumes from
+	// earlier versions and interrupted retries are safe.
+	if !strings.Contains(cmd, "if [ -e /v/.agent-sandbox-volume ]; then exit 0; fi") {
+		t.Errorf("init script lacks marker check: %q", cmd)
+	}
+	// The marker is the last step, after seed copy and chown.
+	if strings.Index(cmd, "chown -R 502:20 /v") > strings.Index(cmd, "touch /v/.agent-sandbox-volume") {
+		t.Errorf("marker written before chown: %q", cmd)
+	}
+	if !strings.Contains(cmd, "cp -R --preserve=mode,timestamps /seed/. /v/") {
+		t.Errorf("seed not copied: %q", cmd)
+	}
+}
+
+// The migration helper copies an initialized old named volume into a host
+// directory staging bind; it is labelled like the R6 init helper and checks
+// the marker first so an uninitialized old volume is never copied.
+func TestCopyVolumeArgs(t *testing.T) {
+	args, err := applecontainer.CopyVolumeArgs("asb-p-1-home", "/Users/u/data/staging", "img", labels.VolumeInit("asb-p-1-home", map[string]string{
+		labels.Managed: labels.ManagedValue,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsSeq(args, []string{"run", "--rm",
+		"--label", labels.Managed + "=" + labels.ManagedValue,
+		"--label", labels.VolumeName + "=asb-p-1-home",
+	}) {
+		t.Errorf("migration argv lacks labels: %q", args)
+	}
+	if !slices.Contains(args, "DAC_OVERRIDE") {
+		t.Errorf("migration argv lacks DAC_OVERRIDE: %q", args)
+	}
+	if !containsSeq(args, []string{"-v", "asb-p-1-home:/from"}) {
+		t.Errorf("migration argv lacks old volume mount: %q", args)
+	}
+	if !containsSeq(args, []string{"--mount", "type=bind,source=/Users/u/data/staging,target=/to"}) {
+		t.Errorf("migration argv lacks staging bind: %q", args)
+	}
+	cmd := args[len(args)-1]
+	if !strings.Contains(cmd, "if [ ! -e /from/.agent-sandbox-volume ]; then exit 0; fi") {
+		t.Errorf("migration script does not check the old marker: %q", cmd)
+	}
+	// Copy each top-level entry, not /from/. to /to/: virtiofs does not
+	// allow preserving the source root's times/mode on the bind mount root.
+	for _, want := range []string{
+		`for f in /from/* /from/.[!.]* /from/..?*; do`,
+		`[ -e "$f" ] || [ -L "$f" ] || continue`,
+		`cp -R --preserve=mode,timestamps "$f" /to/`,
+		"done",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("migration script lacks %q: %q", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "/from/. /to/") {
+		t.Errorf("migration script copies the source root onto the virtiofs bind root: %q", cmd)
+	}
+	if strings.Index(cmd, "cp -R") > strings.Index(cmd, "touch /to/.agent-sandbox-volume") {
+		t.Errorf("migration marker written before copy: %q", cmd)
+	}
+	if _, err := applecontainer.CopyVolumeArgs("asb-p-1-home", "/bad,path", "img", nil); err == nil {
+		t.Error("migration argv with path delimiter accepted")
+	}
+}
+
 // Worktree mode: the main .git is a read-only bind with narrow writable
 // openings, and every read-only file inside a host bind (commondir, gitdir,
 // config.worktree, the worktree .git file) is a guest bind.
@@ -244,13 +460,14 @@ func TestLowerWorktree(t *testing.T) {
 	admin := gitDir + "/worktrees/wt"
 	p := project.Project{Root: root, HasGit: true, ID: "proj-1a2b3c4d"}
 	plan, err := mounts.Build(mounts.Input{
-		Root:     wt,
-		Deny:     []string{".git", ".agent-sandbox"},
-		Worktree: &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: true},
-		ID:       p.ID,
-		Home:     home,
-		Binary:   dataDir + "/bin/0123456789abcdef/agent-sandbox",
-		Config:   cfg,
+		Root:       wt,
+		Deny:       []string{".git", ".agent-sandbox"},
+		Worktree:   &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: true},
+		ID:         p.ID,
+		Home:       home,
+		Binary:     dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config:     cfg,
+		VolumesDir: dataDir + "/volumes",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -480,7 +697,9 @@ func TestLowerRefusesColonInVolumeMount(t *testing.T) {
 	_, in := lowerFixture(t, []string{".git"}, config.Defaults())
 	ms := slices.Clone(in.Plan.Mounts)
 	for i := range ms {
-		if ms[i].Volume {
+		if ms[i].HostVolume {
+			ms[i].HostVolume = false
+			ms[i].Volume = true
 			ms[i].Dst = "/Users/a:ro"
 			break
 		}

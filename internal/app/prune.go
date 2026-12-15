@@ -21,6 +21,7 @@ import (
 	"k8c.io/agent-sandbox/internal/prune"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
@@ -141,6 +142,9 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 	if inv.Volumes, err = e.pm.ListVolumes(ctx, labels.Owned()); err != nil {
 		return inv, err
 	}
+	if inv.VolumeDirs, err = volstore.List(volstore.Root(e.paths.DataDir)); err != nil {
+		return inv, err
+	}
 	if inv.Networks, err = e.pm.ListNetworks(ctx, labels.Owned()); err != nil {
 		return inv, err
 	}
@@ -211,6 +215,12 @@ func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 	case prune.Network:
 		return e.pm.NetworkRemove(ctx, it.Ref)
 	case prune.Volume:
+		if it.HostVolume {
+			return volstore.RemoveVolume(volstore.Root(e.paths.DataDir), volstore.Entry{
+				ProjectID: it.ProjectID, Project: it.Project,
+				Suffix: it.Suffix, Path: it.Ref, Home: it.Suffix == "home",
+			})
+		}
 		return e.pm.VolumeRemoveUnused(ctx, it.Ref)
 	case prune.Image:
 		return e.pm.ImageRemove(ctx, it.Ref)

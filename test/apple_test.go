@@ -18,7 +18,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +26,11 @@ import (
 
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 type appleEnv struct {
@@ -886,29 +887,26 @@ func (e *appleEnv) containers() []appleContainerInfo {
 	return mine
 }
 
-func (e *appleEnv) volumes() []string {
+func (e *appleEnv) baseImageTag() string {
 	e.t.Helper()
-	var vs []struct {
+	var is []struct {
 		Configuration struct {
-			Name   string            `json:"name"`
-			Labels map[string]string `json:"labels"`
+			Name string `json:"name"`
 		} `json:"configuration"`
 	}
-	out, err := exec.Command("container", "volume", "list", "--format", "json").Output()
+	out, err := exec.Command("container", "image", "list", "--format", "json").Output()
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := json.Unmarshal(out, &vs); err != nil {
+	if err := json.Unmarshal(out, &is); err != nil {
 		e.t.Fatal(err)
 	}
-	var names []string
-	for _, v := range vs {
-		if v.Configuration.Labels[labels.ProjectID] == e.id {
-			names = append(names, v.Configuration.Name)
+	for _, im := range is {
+		if strings.HasPrefix(im.Configuration.Name, "localhost/agent-sandbox-base:") {
+			return im.Configuration.Name
 		}
 	}
-	slices.Sort(names)
-	return names
+	return ""
 }
 
 func (e *appleEnv) projectImages() []string {
@@ -1033,6 +1031,21 @@ func TestAppleSessionCountAndStop(t *testing.T) {
 	}
 }
 
+func (e *appleEnv) hostVolumeDirs() []volstore.Entry {
+	e.t.Helper()
+	ents, err := volstore.List(volstore.Root(e.dataHome))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var mine []volstore.Entry
+	for _, v := range ents {
+		if v.ProjectID == e.id {
+			mine = append(mine, v)
+		}
+	}
+	return mine
+}
+
 func TestApplePruneProject(t *testing.T) {
 	e := newAppleProject(t)
 	e.mustRun(e.root, "", "init")
@@ -1048,12 +1061,12 @@ func TestApplePruneProject(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = exec.Command("container", "volume", "delete", decoy).Run() })
 
-	// Without --force a running sandbox keeps itself and its volumes.
+	// Without --force a running sandbox keeps itself and its host volume dirs.
 	e.mustRun(e.root, "", "prune", "all", "-y")
 	if cs := e.containers(); len(cs) != 1 || cs[0].Status.State != "running" {
 		t.Errorf("containers after prune without --force = %+v", cs)
 	}
-	if vs := e.volumes(); len(vs) == 0 {
+	if vs := e.hostVolumeDirs(); len(vs) == 0 {
 		t.Error("prune removed the volumes of a running sandbox")
 	}
 
@@ -1061,8 +1074,8 @@ func TestApplePruneProject(t *testing.T) {
 	if cs := e.containers(); len(cs) != 0 {
 		t.Errorf("containers after prune --force = %+v", cs)
 	}
-	if vs := e.volumes(); len(vs) != 0 {
-		t.Errorf("volumes after prune --force = %q", vs)
+	if vs := e.hostVolumeDirs(); len(vs) != 0 {
+		t.Errorf("host volume dirs after prune --force = %+v", vs)
 	}
 	if ns := e.networks(); len(ns) != 0 {
 		t.Errorf("networks after prune --force = %q", ns)
@@ -1462,6 +1475,83 @@ func TestAppleFileMountsSurviveIdleRestart(t *testing.T) {
 	}
 }
 
+// An initialized named volume from an earlier version is migrated into the
+// host-directory-backed home state: its contents (including hidden and
+// nested entries) appear in $HOME, the old volume is removed, and the host
+// directory is complete/ready.
+func TestAppleMigratesOldNamedVolume(t *testing.T) {
+	e := newAppleProject(t)
+	baseTag := e.baseImageTag()
+	if baseTag == "" {
+		e.mustRun(e.root, "", "build")
+		baseTag = e.baseImageTag()
+	}
+	if baseTag == "" {
+		t.Fatal("no localhost/agent-sandbox-base image tag found")
+	}
+	vol := mounts.VolumeName(e.id, "home")
+	create := append([]string{"volume", "create"},
+		labels.Args(labels.Volume(project.Project{Root: e.root, ID: e.id}))...)
+	create = append(create, vol)
+	if out, err := exec.Command("container", create...).CombinedOutput(); err != nil {
+		t.Fatalf("creating old volume: %v\n%s", err, out)
+	}
+	fill := fmt.Sprintf(`set -e
+touch /v/.agent-sandbox-volume
+printf 'legacy\n' > /v/legacy.txt
+chmod 640 /v/legacy.txt
+mkdir -p /v/nested
+printf 'nested\n' > /v/nested/file
+printf 'hidden\n' > /v/.hidden
+chown -R %d:%d /v
+`, os.Getuid(), os.Getgid())
+	if out, err := exec.Command("container", "run", "--rm",
+		"--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
+		"--network", "none", "-v", vol+":/v", baseTag, "sh", "-c", fill,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("filling old volume: %v\n%s", err, out)
+	}
+
+	got := e.mustRun(e.root, "", "--", "sh", "-c", "cat ~/legacy.txt; cat ~/nested/file; cat ~/.hidden")
+	if got != "legacy\nnested\nhidden\n" {
+		t.Errorf("migrated home contents = %q", got)
+	}
+	if err := exec.Command("container", "volume", "inspect", vol).Run(); err == nil {
+		t.Error("old named volume still exists after migration")
+	}
+	ents := e.hostVolumeDirs()
+	var home *volstore.Entry
+	for i := range ents {
+		if ents[i].Suffix == "home" {
+			home = &ents[i]
+		}
+	}
+	if home == nil {
+		t.Fatalf("migrated host home dir missing: %+v", ents)
+	}
+	projectDir, err := volstore.ProjectDir(volstore.Root(e.dataHome), e.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := volstore.Complete(projectDir, "home"); err != nil || !ok {
+		t.Errorf("migrated host volume not complete/ready: %v, %v", ok, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(home.Path, "legacy.txt")); err != nil || string(b) != "legacy\n" {
+		t.Errorf("host legacy.txt = %q, %v", b, err)
+	}
+	if fi, err := os.Stat(filepath.Join(home.Path, "legacy.txt")); err != nil || fi.Mode().Perm() != 0o640 {
+		t.Errorf("host legacy.txt mode = %v, %v", fi, err)
+	}
+	for rel, want := range map[string]string{
+		"nested/file": "nested\n",
+		".hidden":     "hidden\n",
+	} {
+		if b, err := os.ReadFile(filepath.Join(home.Path, rel)); err != nil || string(b) != want {
+			t.Errorf("host %s = %q, %v", rel, b, err)
+		}
+	}
+}
+
 func TestAppleCachesAndHomeSeed(t *testing.T) {
 	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig+"caches = [\"go\"]\n")
 	seedDir := filepath.Join(e.cfgHome, "agent-sandbox", "home")
@@ -1475,6 +1565,71 @@ func TestAppleCachesAndHomeSeed(t *testing.T) {
 		"cat ~/seed.txt; touch $GOCACHE/x $GOMODCACHE/y && echo caches-ok")
 	if got != "seeded\ncaches-ok\n" {
 		t.Errorf("seed/caches = %q", got)
+	}
+	ents := e.hostVolumeDirs()
+	if len(ents) != 3 {
+		t.Errorf("host volume dirs = %+v, want home + 2 go caches", ents)
+	}
+}
+
+// Two concurrent sandboxes of one project bind the same per-project host
+// home/cache directories (spec 3.5), so they can run at the same time and
+// share login/history/cache state without Apple's one-VM-per-volume limit.
+func TestAppleConcurrentSandboxesShareProjectState(t *testing.T) {
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig+"caches = [\"go\"]\n")
+	done := make(chan result, 1)
+	go func() {
+		done <- e.run(e.root, "", "-n", "a", "--", "sh", "-c",
+			"echo from-a > ~/shared.txt; touch $GOCACHE/a $GOMODCACHE/a; while [ ! -e ~/done ]; do sleep 0.2; done")
+	}()
+	// Wait until the first sandbox has written its shared home state while
+	// its first session is still running.
+	shared := filepath.Join(volstore.Root(e.dataHome), e.id, "home", "shared.txt")
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if b, err := os.ReadFile(shared); err == nil && string(b) == "from-a\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first sandbox never wrote shared home state at %s", shared)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	out := e.mustRun(e.root, "", "-n", "b", "--", "sh", "-c",
+		"cat ~/shared.txt; test -f $GOCACHE/a && test -f $GOMODCACHE/a && touch $GOCACHE/b $GOMODCACHE/b && echo b-ok; touch ~/done")
+	if want := "from-a\nb-ok\n"; out != want {
+		t.Errorf("second sandbox shared state = %q, want %q", out, want)
+	}
+	r := <-done
+	if r.code != 0 {
+		t.Errorf("first concurrent session: exit %d, stderr %q", r.code, r.stderr)
+	}
+	out = e.mustRun(e.root, "", "-n", "a", "--", "sh", "-c",
+		"cat ~/shared.txt; test -f $GOCACHE/b && test -f $GOMODCACHE/b && echo caches-shared")
+	if want := "from-a\ncaches-shared\n"; out != want {
+		t.Errorf("first sandbox did not see second's state: %q, want %q", out, want)
+	}
+	cs := e.containers()
+	if len(cs) != 2 {
+		t.Fatalf("containers = %+v, want 2 concurrent sandboxes", cs)
+	}
+	for _, c := range cs {
+		if c.Status.State != "running" {
+			t.Errorf("sandbox %s state = %q, want running", c.ID, c.Status.State)
+		}
+	}
+	if ents := e.hostVolumeDirs(); len(ents) != 3 {
+		t.Errorf("host volume dirs = %+v, want shared home + 2 caches", ents)
+	}
+	out = e.mustRun(e.root, "", "status", "--all")
+	for _, name := range []string{
+		mounts.VolumeName(e.id, "home"),
+		mounts.VolumeName(e.id, "go-mod"),
+		mounts.VolumeName(e.id, "go-build"),
+	} {
+		if !strings.Contains(out, name) {
+			t.Errorf("status --all lacks %s:\n%s", name, out)
+		}
 	}
 }
 

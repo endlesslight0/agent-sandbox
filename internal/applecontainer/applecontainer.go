@@ -405,6 +405,16 @@ func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, ima
 	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, l)})
 }
 
+// CopyVolumeToDir implements engine.Engine with the labelled one-shot helper
+// that copies an old named volume into a host staging directory (spec 3.5, 12.3).
+func (c Client) CopyVolumeToDir(ctx context.Context, volume, dir, image string, l map[string]string) error {
+	args, err := CopyVolumeArgs(volume, dir, image, l)
+	if err != nil {
+		return err
+	}
+	return c.Run(ctx, engine.RunSpec{Args: args})
+}
+
 // VolumeExists implements engine.Engine. Only a "not found" diagnostic means
 // missing; any other inspect failure is an error.
 func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {

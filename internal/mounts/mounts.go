@@ -9,15 +9,17 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
-// Mount is one -v argument.
+// Mount is one -v argument or Apple host-directory bind.
 type Mount struct {
-	Src     string // host path, or volume name when Volume
-	Dst     string
-	Volume  bool
-	RO      bool
-	Relabel bool // ":z", a one-time shared SELinux relabel
+	Src        string // host path, or volume name when Volume
+	Dst        string
+	Volume     bool // runtime named volume (podman -v)
+	HostVolume bool // host directory backing a project volume (Apple bind)
+	RO         bool
+	Relabel    bool // ":z", a one-time shared SELinux relabel
 }
 
 // Arg renders the mount as a podman -v value.
@@ -36,10 +38,12 @@ func (m Mount) Arg() string {
 	return s
 }
 
-// Volume is a named volume that must exist before podman run.
+// Volume is a named volume that must exist before podman run, or a host
+// directory backing one on Apple container (Dir non-empty).
 type Volume struct {
 	Name string
-	Home bool // the home volume, which receives the home seed
+	Home bool   // the home volume, which receives the home seed
+	Dir  string // host directory on Apple container; "" means named runtime volume
 }
 
 // BinaryPath is where the agent-sandbox binary is mounted in the container.
@@ -47,13 +51,14 @@ const BinaryPath = "/usr/local/bin/agent-sandbox"
 
 // Input is everything the plan depends on.
 type Input struct {
-	Root     string    // the mounted tree, a real path: the project root, or the worktree
-	Deny     []string  // existing deny-list paths under Root, relative (ResolveDeny)
-	Worktree *GitMount // worktree mode: the main .git and its openings
-	ID       string    // project ID
-	Home     string    // $HOME, also the home volume mount point
-	Binary   string    // staged agent-sandbox binary (selfbin.Stage)
-	Config   config.Config
+	Root       string    // the mounted tree, a real path: the project root, or the worktree
+	Deny       []string  // existing deny-list paths under Root, relative (ResolveDeny)
+	Worktree   *GitMount // worktree mode: the main .git and its openings
+	ID         string    // project ID
+	Home       string    // $HOME, also the home volume mount point
+	Binary     string    // staged agent-sandbox binary (selfbin.Stage)
+	Config     config.Config
+	VolumesDir string // if non-empty, back volumes with host dirs under it (Apple; spec 3.5)
 }
 
 // GitMount describes the main repository's .git in worktree mode.
@@ -112,15 +117,30 @@ func Build(in Input) (Plan, error) {
 	}
 	p.Mounts = append(p.Mounts, Mount{Src: in.Binary, Dst: BinaryPath, RO: true, Relabel: true})
 
-	home := VolumeName(in.ID, "home")
-	p.Volumes = append(p.Volumes, Volume{Name: home, Home: true})
-	p.Mounts = append(p.Mounts, Mount{Src: home, Dst: in.Home, Volume: true})
-
+	addVolume := func(suffix, dst string, home bool) error {
+		name := VolumeName(in.ID, suffix)
+		v := Volume{Name: name, Home: home}
+		m := Mount{Src: name, Dst: dst, Volume: true}
+		if in.VolumesDir != "" {
+			dir, err := volstore.VolumeDir(in.VolumesDir, in.ID, suffix)
+			if err != nil {
+				return err
+			}
+			v.Dir = dir
+			m = Mount{Src: dir, Dst: dst, HostVolume: true}
+		}
+		p.Volumes = append(p.Volumes, v)
+		p.Mounts = append(p.Mounts, m)
+		return nil
+	}
+	if err := addVolume("home", in.Home, true); err != nil {
+		return Plan{}, err
+	}
 	for _, preset := range in.Config.Caches {
 		for _, cv := range config.CachePresets[preset] {
-			name := VolumeName(in.ID, cv.Suffix)
-			p.Volumes = append(p.Volumes, Volume{Name: name})
-			p.Mounts = append(p.Mounts, Mount{Src: name, Dst: cv.Dst, Volume: true})
+			if err := addVolume(cv.Suffix, cv.Dst, false); err != nil {
+				return Plan{}, err
+			}
 			p.Env = append(p.Env, cv.EnvVar+"="+cv.Dst)
 		}
 	}

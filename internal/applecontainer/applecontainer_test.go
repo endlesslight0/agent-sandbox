@@ -2,6 +2,9 @@ package applecontainer_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,7 +22,11 @@ import (
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/prune"
+	"k8c.io/agent-sandbox/internal/sandbox"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 func client(f *applecontainertest.Fake) applecontainer.Client {
@@ -419,6 +426,124 @@ func TestVolumesAndMounts(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{"volume", "create", "--label", "a=1", "--label", "b=2", "v3"}, f.CallsWith("volume", "create")[0]); diff != "" {
 		t.Errorf("volume create argv (-want +got):\n%s", diff)
+	}
+}
+
+// A leftover one-shot migration helper from an interrupted first start is
+// found by its label, removed, the old named volume is migrated into the
+// host directory, and the old volume is removed afterwards (spec 3.5, 12.3).
+func TestAppleSandboxRecoversLeftoverVolumeInit(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projRoot := filepath.Join(base, "src", "x")
+	if err := os.MkdirAll(projRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proj := project.Project{Root: projRoot, ID: project.ComputeID(projRoot)}
+	dataDir := t.TempDir()
+	vol := mounts.VolumeName(proj.ID, "home")
+	homeDir, err := volstore.VolumeDir(volstore.Root(dataDir), proj.ID, "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperLabels := labels.VolumeInit(vol, labels.Volume(proj))
+	leftover := true
+	oldVolume := true
+	copies := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "volume" && args[1] == "inspect":
+			if oldVolume {
+				return applecontainertest.Result{Out: "[]"}
+			}
+			return applecontainertest.Result{Code: 1, Out: "Error: volume not found: " + args[2]}
+		case args[0] == "volume" && args[1] == "delete":
+			if args[len(args)-1] == vol {
+				oldVolume = false
+			}
+			return applecontainertest.Result{}
+		case args[0] == "list":
+			if leftover {
+				l, _ := json.Marshal(helperLabels)
+				return applecontainertest.Result{Out: fmt.Sprintf(
+					`[{"id":"init-old","configuration":{"labels":%s},"status":{"state":"running","exitCode":0}}]`, l)}
+			}
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "delete":
+			if args[len(args)-1] == "init-old" {
+				leftover = false
+			}
+			return applecontainertest.Result{}
+		case args[0] == "run" && len(args) > 1 && args[1] == "--rm":
+			copies++
+			for _, a := range args {
+				if src, ok := strings.CutPrefix(a, "type=bind,source="); ok {
+					src, _, _ = strings.Cut(src, ",target=/to")
+					if err := os.WriteFile(filepath.Join(src, "old-state"), []byte("old\n"), 0o600); err != nil {
+						return applecontainertest.Result{Err: err}
+					}
+					if err := os.WriteFile(filepath.Join(src, engine.VolumeMarker), nil, 0o600); err != nil {
+						return applecontainertest.Result{Err: err}
+					}
+				}
+			}
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	s := &sandbox.Sandbox{
+		Engine:       client(f),
+		Log:          io.Discard,
+		Container:    project.ContainerName(proj.ID, "default"),
+		Lookup:       labels.Lookup(proj.ID, "default"),
+		DataDir:      dataDir,
+		LockDir:      t.TempDir(),
+		Volumes:      []mounts.Volume{{Name: vol, Home: true, Dir: homeDir}},
+		VolumeLabels: labels.Volume(proj),
+		VolumeImage:  "img",
+		RunArgv:      []string{"run", "-d", "--name", project.ContainerName(proj.ID, "default"), "img"},
+		UID:          1000,
+		GID:          1000,
+		TmpDir:       t.TempDir(),
+	}
+	if err := s.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if leftover {
+		t.Error("leftover Apple migration helper not removed")
+	}
+	if len(f.CallsWith("delete", "--force", "init-old")) != 1 {
+		t.Errorf("delete calls = %q", f.CallsWith("delete"))
+	}
+	if copies != 1 {
+		t.Errorf("migration runs = %d, want 1", copies)
+	}
+	if oldVolume {
+		t.Error("old named volume not removed after migration")
+	}
+	if b, err := os.ReadFile(filepath.Join(homeDir, "old-state")); err != nil || string(b) != "old\n" {
+		t.Errorf("migrated home data = %q, %v", b, err)
+	}
+	if ok, err := volstore.Complete(filepath.Dir(homeDir), "home"); err != nil || !ok {
+		t.Errorf("migrated home not complete: %v, %v", ok, err)
+	}
+	copyArgs := f.CallsWith("run", "--rm")
+	if len(copyArgs) != 1 || !slices.Contains(copyArgs[0], labels.VolumeName+"="+vol) {
+		t.Errorf("migration argv lacks volume label: %q", copyArgs)
+	}
+}
+
+func TestCopyVolumeToDir(t *testing.T) {
+	f := &applecontainertest.Fake{}
+	err := client(f).CopyVolumeToDir(context.Background(), "asb-p-1-home", "/tmp/staging", "img", labels.VolumeInit("asb-p-1-home", labels.Volume(project.Project{Root: "/src/p", ID: "p-1"})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := f.CallsWith("run", "--rm")
+	if len(calls) != 1 || !slices.Contains(calls[0], labels.VolumeName+"=asb-p-1-home") {
+		t.Errorf("CopyVolumeToDir argv = %q", calls)
 	}
 }
 
