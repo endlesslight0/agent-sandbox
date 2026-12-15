@@ -852,9 +852,13 @@ and `container system status` == running. agent-sandbox never starts the service
 
 `applecontainer.Lower` is pure (`Stat` injected) and turns the same `mounts.Plan` into:
 
-- directories: `--mount type=bind,source=X,target=X[,readonly]`; volumes: `-v name:dst` (no `:z`);
-- read-only files inside a host bind (project, worktree, main `.git`): guest `--ro-bind=PATH`;
-- read-only files outside every host bind (a `mounts` entry such as `~/.kube/kind.yaml`): copied to
+- directories: `--mount type=bind,source=X,target=X[,readonly]`; volumes: `-v name:dst` (no `:z`; a `:` in either part
+  is refused);
+- read-only files that a host bind already shows (project, worktree, main `.git`): guest `--ro-bind=PATH`. This is
+  only for a file whose guest path is provided by the deepest mount covering it, if that is a host bind mapping the
+  path to exactly the file's source; a volume in between, or a bind of another directory, means the guest path is not
+  that file, and it is staged instead;
+- all other read-only files (a `mounts` entry such as `~/.kube/kind.yaml`): copied to
   `<data>/staged/<container>/<n>/` and mounted read-only at `/run/asb-files/<n>`, then
   `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; the staging dir is cleared before each start;
 - read-write files: the file's real parent directory is mounted read-write at `/run/asb-shares/<n>` (once per

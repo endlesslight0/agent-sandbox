@@ -350,3 +350,82 @@ func TestLowerUsesTheSandboxNetwork(t *testing.T) {
 		t.Errorf("init command lacks --vmnet-gateway: %q", in.Command)
 	}
 }
+
+// A read-only file is remounted in place only if the mount that provides its
+// guest path is a host bind that maps the path to the file's own source.
+func TestLowerROFileInPlaceOnlyFromItsOwnBind(t *testing.T) {
+	root := "/Users/u/src/proj"
+	file := func(src, dst string) mounts.Mount { return mounts.Mount{Src: src, Dst: dst, RO: true} }
+	proj := mounts.Mount{Src: root, Dst: root}
+	cases := []struct {
+		name       string
+		plan       []mounts.Mount
+		wantInPlc  []string
+		wantStaged []string // Src of staged files
+	}{
+		{
+			name:      "deny-list file under the project",
+			plan:      []mounts.Mount{proj, file(root+"/.envrc", root+"/.envrc")},
+			wantInPlc: []string{root + "/.envrc"},
+		},
+		{
+			name: "other bind, same layout",
+			plan: []mounts.Mount{proj,
+				{Src: "/Users/u/data", Dst: "/data"},
+				file("/Users/u/data/x.conf", "/data/x.conf")},
+			wantInPlc: []string{"/data/x.conf"},
+		},
+		{
+			// /data/x.conf in the guest is the other bind's file; the
+			// source ~/x.conf is not visible anywhere.
+			name: "other bind provides another file",
+			plan: []mounts.Mount{proj,
+				{Src: "/Users/u/data", Dst: "/data"},
+				file("/Users/u/x.conf", "/data/x.conf")},
+			wantStaged: []string{"/Users/u/x.conf"},
+		},
+		{
+			name: "volume between the bind and the file",
+			plan: []mounts.Mount{proj,
+				{Src: "asb-vol", Dst: root + "/sub", Volume: true},
+				file(root+"/sub/f", root+"/sub/f")},
+			wantStaged: []string{root + "/sub/f"},
+		},
+		{
+			name: "deepest bind wins over an outer one",
+			plan: []mounts.Mount{proj,
+				{Src: "/Users/u/other", Dst: root + "/sub"},
+				file(root+"/sub/f", root+"/sub/f")},
+			wantStaged: []string{root + "/sub/f"},
+		},
+		{
+			name: "not covered by any mount",
+			plan: []mounts.Mount{proj,
+				file("/Users/u/.kube/kind.yaml", "/Users/u/.kube/config")},
+			wantStaged: []string{"/Users/u/.kube/kind.yaml"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, in := lowerFixture(t, nil, config.Defaults())
+			in.Plan = mounts.Plan{Mounts: c.plan}
+			in.Stat = func(p string) (bool, error) {
+				return !strings.Contains(p, ".") && !strings.HasSuffix(p, "/f"), nil
+			}
+			args, binds, err := applecontainer.Lower(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(c.wantInPlc, binds.Ro); diff != "" {
+				t.Errorf("in place (-want +got):\n%s", diff)
+			}
+			var staged []string
+			for _, s := range args.Staged {
+				staged = append(staged, s.Src)
+			}
+			if diff := cmp.Diff(c.wantStaged, staged); diff != "" {
+				t.Errorf("staged (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

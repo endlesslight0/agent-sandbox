@@ -72,9 +72,10 @@ type GuestBinds struct {
 // as a plan for the caller to materialize.
 //
 // Apple's CLI cannot mount single files (only directories), so file-level
-// overlays happen inside the guest. A read-only file outside the project,
-// and every read-write file, is staged into a directory mounted at
-// /run/asb-files/<n>.
+// overlays happen inside the guest. A read-only file that no host bind
+// already shows is staged (copied) into a directory mounted at
+// /run/asb-files/<n>; a read-write file is shared from its real parent
+// directory at /run/asb-shares/<n> (lowerRWFile).
 func Lower(in Input) (RunArgs, GuestBinds, error) {
 	hash, err := ConfigHash(in)
 	if err != nil {
@@ -142,9 +143,9 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 				return RunArgs{}, GuestBinds{}, fmt.Errorf("stat %s: %w", m.Src, err)
 			}
 			if !isDir {
-				if m.RO && visibleIn(m.Dst, in.Plan.Mounts, i) {
-					// Visible through the writable project mount; _init
-					// binds it to itself and remounts it read-only.
+				if m.RO && providedInPlace(m, in.Plan.Mounts, i) {
+					// A host bind already shows this very file; _init binds
+					// it to itself and remounts it read-only.
 					binds.Ro = append(binds.Ro, m.Dst)
 					continue
 				}
@@ -192,20 +193,32 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 	return out, binds, nil
 }
 
-// visibleIn reports whether path is already visible inside the container
-// through a host bind (not a volume: a volume holds the sandbox's own home or
-// cache, not the host file). Such files can be remounted read-only in place
-// by _init; everything else must be staged.
-func visibleIn(path string, ms []mounts.Mount, skip int) bool {
-	for i, m := range ms {
-		if i == skip || m.Volume {
+// providedInPlace reports whether the guest path m.Dst is served by a host
+// bind of m.Src itself. The mount that provides a guest path is the deepest
+// one covering it, volumes included: a volume in between shadows an outer
+// bind, and a bind of another directory shows that directory's file, not
+// m.Src. Only when the provider is a host bind that maps the path to exactly
+// m.Src can _init remount the file read-only in place (Apple mounts nested
+// destinations by depth, not argv order; verified); everything else is
+// staged, which is always safe. Equal destinations are ambiguous and staged.
+func providedInPlace(m mounts.Mount, ms []mounts.Mount, skip int) bool {
+	best := -1
+	for i, o := range ms {
+		if i == skip || o.Dst == mounts.BinaryPath || o.Dst == m.Dst || !fspath.Within(m.Dst, o.Dst) {
 			continue
 		}
-		if fspath.Within(path, m.Dst) {
-			return true
+		if best < 0 || len(o.Dst) > len(ms[best].Dst) {
+			best = i
+		} else if len(o.Dst) == len(ms[best].Dst) {
+			return false
 		}
 	}
-	return false
+	if best < 0 || ms[best].Volume {
+		return false
+	}
+	p := ms[best]
+	rel := strings.TrimPrefix(strings.TrimPrefix(m.Dst, p.Dst), "/")
+	return filepath.Join(p.Src, rel) == m.Src
 }
 
 // checkMountPath refuses what Apple's --mount parser would split or

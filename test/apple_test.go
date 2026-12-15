@@ -1217,6 +1217,48 @@ func TestAppleReadOnlyFileMount(t *testing.T) {
 	}
 }
 
+// A read-only file mounted inside another mount's directory is the file of
+// its own source, not the same-named file of that directory, and the directory's
+// own file stays as it is on the host.
+func TestAppleReadOnlyFileInsideAnotherMount(t *testing.T) {
+	base, err := os.MkdirTemp(os.Getenv("HOME"), "asb-nest-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base, err = filepath.EvalSymlinks(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	data := filepath.Join(base, "data")
+	if err := os.Mkdir(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inner := filepath.Join(data, "x.conf")
+	outer := filepath.Join(base, "x.conf")
+	if err := os.WriteFile(inner, []byte("inner\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outer, []byte("outer\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := openAppleConfig + "mounts = [{ src = " + strconv.Quote(data) + ", dst = \"~/data\" }, " +
+		"{ src = " + strconv.Quote(outer) + ", dst = \"~/data/x.conf\", ro = true }]\n"
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	f := os.Getenv("HOME") + "/data/x.conf"
+	if got := e.mustRun(e.root, "", "--", "cat", f); got != "outer\n" {
+		t.Errorf("guest file = %q, want the source of the read-only mount", got)
+	}
+	if r := e.run(e.root, "", "--", "sh", "-c", "echo x >> "+f); r.code == 0 {
+		t.Error("writing the read-only file mount succeeded")
+	}
+	if b, _ := os.ReadFile(inner); string(b) != "inner\n" {
+		t.Errorf("the directory's own file changed: %q", b)
+	}
+	if b, _ := os.ReadFile(outer); string(b) != "outer\n" {
+		t.Errorf("the mount source changed: %q", b)
+	}
+}
+
 // A read-write file mount behaves as podman's single-file bind mount on
 // Linux: writes in place reach the host file and back, also after the host
 // looks the file up by its own path; replacing it by rename fails, so an
