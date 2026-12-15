@@ -137,6 +137,10 @@ func lower(in Input) (RunArgs, GuestBinds, error) {
 			}
 			args = append(args, "--mount", "type=bind,source="+dir+",target="+filepath.Dir(BinaryPath)+",readonly")
 		case m.Volume:
+			// -v splits at ':' and reads what follows the second as options.
+			if strings.Contains(m.Src+m.Dst, ":") {
+				return RunArgs{}, GuestBinds{}, fmt.Errorf("volume %s -> %s contains ':', which Apple container's -v syntax cannot express", m.Src, m.Dst)
+			}
 			args = append(args, "-v", m.Src+":"+m.Dst)
 		default:
 			isDir, err := in.Stat(m.Src)

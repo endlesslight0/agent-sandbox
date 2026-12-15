@@ -473,3 +473,20 @@ func TestPrepareStagedRefusesSymlinkAndFIFO(t *testing.T) {
 		t.Fatal("PrepareStaged hangs on a FIFO source")
 	}
 }
+
+// `-v name:dst` splits at ':' (and takes options after a second one), so a
+// volume destination with one would mount something else than intended.
+func TestLowerRefusesColonInVolumeMount(t *testing.T) {
+	_, in := lowerFixture(t, []string{".git"}, config.Defaults())
+	ms := slices.Clone(in.Plan.Mounts)
+	for i := range ms {
+		if ms[i].Volume {
+			ms[i].Dst = "/Users/a:ro"
+			break
+		}
+	}
+	in.Plan.Mounts = ms
+	if _, _, err := applecontainer.Lower(in); err == nil {
+		t.Error("a volume destination with ':' was lowered")
+	}
+}

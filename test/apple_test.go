@@ -293,6 +293,26 @@ func TestAppleUserNamespaceCannotUndoReadOnlyOverlay(t *testing.T) {
 	}
 }
 
+// git = "ro" is the default: reading history works inside the sandbox, and
+// git does not trip over the ownership of the files it sees. For about the
+// first second after a sandbox starts, the roots of its virtiofs mounts show
+// as owned by 0:0, and git then refuses them as dubiously owned; later they
+// show as the session user's. So git must be the first session of a fresh
+// sandbox here: do not run anything else in it before.
+func TestAppleGitStatusAndLogWorkInReadOnlyMode(t *testing.T) {
+	cfg := openAppleConfig
+	e := newAppleProjectAt(t, mustHomeDir(t), cfg)
+	e.commitReadme()
+	got := e.mustRun(e.root, "", "--", "sh", "-c", "git status --short && git log --oneline && echo done")
+	if !strings.HasSuffix(got, " init\ndone\n") {
+		t.Errorf("git status/log in ro mode = %q", got)
+	}
+	// And the repository cannot be changed from inside.
+	if r := e.run(e.root, "", "--", "git", "commit", "--allow-empty", "-qm", "x"); r.code == 0 {
+		t.Error("committed from inside a git = \"ro\" sandbox")
+	}
+}
+
 func TestAppleNftablesIsImmutable(t *testing.T) {
 	e := newAppleProject(t)
 	data, err := os.ReadFile(nftflushBin)

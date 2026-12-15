@@ -8,3 +8,6 @@ func SetNetworkPacing(poll, settle time.Duration) (restore func()) {
 	networkPoll, networkSettle = poll, settle
 	return func() { networkPoll, networkSettle = p, s }
 }
+
+// NetworkTimeoutError exposes the hang diagnostic.
+var NetworkTimeoutError = func(args []string) error { return networkTimeoutError(args) }

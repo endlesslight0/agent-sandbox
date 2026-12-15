@@ -500,11 +500,16 @@ func (c Client) Remove(ctx context.Context, nameOrID string) error {
 // ignoreNotFound treats the CLI's "not found" diagnostics as success, so
 // cleanup is idempotent like podman's --ignore.
 func ignoreNotFound(err error) error {
-	var ee *engine.ExitError
-	if errors.As(err, &ee) && strings.Contains(strings.ToLower(ee.Stderr), "not found") {
+	if isNotFound(err) {
 		return nil
 	}
 	return err
+}
+
+// isNotFound reports whether err is the CLI's "not found" diagnostic.
+func isNotFound(err error) bool {
+	var ee *engine.ExitError
+	return errors.As(err, &ee) && strings.Contains(strings.ToLower(ee.Stderr), "not found")
 }
 
 // Logs implements engine.Engine.
@@ -580,19 +585,28 @@ func (c Client) networkOutput(ctx context.Context, args ...string) ([]byte, erro
 	defer cancel()
 	out, err := c.R.Output(ctx, append([]string{"network"}, args...)...)
 	if ctx.Err() == context.DeadlineExceeded {
-		name := args[len(args)-1]
-		return out, fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
-			"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
-			args[0], networkTimeout, os.Getuid(), name)
+		return out, networkTimeoutError(args)
 	}
 	return out, err
+}
+
+// networkTimeoutError explains a hung `container network` call. Every
+// subcommand but list ends in the name of the one network it works on, which
+// names the helper to restart.
+func networkTimeoutError(args []string) error {
+	if args[0] == "list" {
+		return fmt.Errorf("`container network list` did not finish in %s: Apple's network helpers may be wedged; "+
+			"try `container system stop` and `container system start`, then retry", networkTimeout)
+	}
+	return fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
+		"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
+		args[0], networkTimeout, os.Getuid(), args[len(args)-1])
 }
 
 // inspectNetwork returns the network, or ok=false if it does not exist.
 func (c Client) inspectNetwork(ctx context.Context, name string) (networkJSON, bool, error) {
 	out, err := c.networkOutput(ctx, "inspect", name)
-	var ee *engine.ExitError
-	if errors.As(err, &ee) && ee.Code == 1 && strings.Contains(ee.Stderr, "not found") {
+	if isNotFound(err) {
 		return networkJSON{}, false, nil
 	}
 	if err != nil {

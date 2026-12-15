@@ -601,6 +601,32 @@ func TestGuestPathsAreReservedInConfig(t *testing.T) {
 	}
 }
 
+// The wedged-helper hint names the sandbox's network; `network list` has
+// none, so it must not invent one from its last argument.
+func TestNetworkTimeoutHint(t *testing.T) {
+	del := applecontainer.NetworkTimeoutError([]string{"delete", "asb-p-default"}).Error()
+	if !strings.Contains(del, "container-network-vmnet.asb-p-default`") {
+		t.Errorf("delete hint = %q", del)
+	}
+	list := applecontainer.NetworkTimeoutError([]string{"list", "--format", "json"}).Error()
+	if strings.Contains(list, "vmnet.json") || strings.Contains(list, "launchctl bootout") {
+		t.Errorf("list hint names a network: %q", list)
+	}
+	if !strings.Contains(list, "container network list") {
+		t.Errorf("list hint = %q", list)
+	}
+}
+
+// One check decides "not found" for networks and for cleanup.
+func TestNotFoundIsCaseInsensitiveForNetworkInspect(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: "Error: Network Not Found: gone"}
+	}}
+	if err := client(f).NetworkRemove(context.Background(), "gone"); err != nil {
+		t.Errorf("a missing network was an error: %v", err)
+	}
+}
+
 // `container image delete` removes an image a container uses (verified on
 // 1.7.1), so ImageRemove must refuse itself.
 func TestImageRemoveRefusesImagesInUse(t *testing.T) {

@@ -213,7 +213,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	var runArgv, execArgv []string
 	var cfgHash string
 	var guestOverlaid []string
-	var sessionEnv []string
+	var secretEnv []string
 	var secretNames []string
 	var stage func() error
 	if runtime.GOOS == "darwin" && hasSecrets {
@@ -222,7 +222,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			return 1, err
 		}
 		for _, v := range vars {
-			sessionEnv = append(sessionEnv, v.Name+"="+v.Value)
+			secretEnv = append(secretEnv, v.Name+"="+v.Value)
 			secretNames = append(secretNames, v.Name)
 		}
 		execIn.SecretNames = secretNames
@@ -274,12 +274,14 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		// the host uid, so HOME would be "/" (verified). The home volume is
 		// mounted at the host user's home: say so explicitly.
 		execIn.Env = append(execIn.Env, "HOME="+p.Home)
-		if cfg.Git == "worktree" {
-			// virtiofs files show 0:0 in the guest, so git refuses the
-			// worktree as dubiously owned. Inside the sandbox the host user
-			// owns everything the session can see.
-			execIn.Env = sandbox.GitConfigAdd(execIn.Env, "safe.directory", "*")
-		}
+		// Right after the sandbox starts, the roots of the virtiofs mounts
+		// (the project, the main .git) show as owned by 0:0 in the guest;
+		// after about a second they show as the session user's (verified).
+		// git refuses a repository owned by another uid ("dubious
+		// ownership"), so an early session, such as the first command of a
+		// fresh sandbox, fails in both git modes. Inside the sandbox the host
+		// user owns everything the session can see, so trust every directory.
+		execIn.Env = sandbox.GitConfigAdd(execIn.Env, "safe.directory", "*")
 		execArgv = applecontainer.ExecArgs(execIn)
 	} else {
 		runIn := sandbox.RunInput{
@@ -320,7 +322,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		GitOverride:  o.Git != "",
 		ConfigHash:   cfgHash,
 		Replace:      o.Replace,
-		SessionEnv:   sessionEnv,
+		SessionEnv:   secretEnv,
 		Stage:        stage,
 	}
 	if err := sb.Ensure(ctx); err != nil {
@@ -383,7 +385,7 @@ func (e *env) caseCheck(cfg config.Config, dirs []string) (bool, error) {
 
 // caseDirs returns the paths whose case-insensitivity matters: the project,
 // worktree and main .git, plus read-write mounts. Read-only mounts are
-// staged copies (files) or host-enforced directory binds (PLAN.md 3.5), so
+// staged copies (files) or host-enforced directory binds (spec 12.6), so
 // the case bypass does not apply to them.
 func caseDirs(cfg config.Config, dirs []string) []string {
 	all := slices.Clone(dirs)
