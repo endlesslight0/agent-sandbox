@@ -602,3 +602,16 @@ func TestVolumeInitializedRequiresRegularNonSymlinkMarker(t *testing.T) {
 		t.Errorf("regular marker = %v, %v; want initialized", ok, err)
 	}
 }
+
+// The readiness probe runs the staged binary by absolute path as nobody, in
+// /: never a PATH-resolved `test` as the container's root (spec 4.2).
+func TestProbeReadyIsUnprivilegedAbsolute(t *testing.T) {
+	f := &podmantest.Fake{}
+	if code, err := (podman.Client{R: f}).ProbeReady(context.Background(), "c"); err != nil || code != 0 {
+		t.Fatalf("ProbeReady = %d, %v", code, err)
+	}
+	want := [][]string{{"exec", "--user", "65534:65534", "--workdir", "/", "c", "/usr/local/bin/agent-sandbox", "_ready"}}
+	if diff := cmp.Diff(want, f.Calls()); diff != "" {
+		t.Errorf("probe argv (-want +got):\n%s", diff)
+	}
+}

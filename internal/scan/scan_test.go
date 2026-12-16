@@ -5,8 +5,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -193,6 +195,84 @@ func TestScanFoldsDenyListCase(t *testing.T) {
 		if got := Scan(in); len(got) != 0 {
 			t.Errorf("case-sensitive scan reported %+v", got)
 		}
+	}
+}
+
+// A fold that cannot enumerate (here: a deny entry that is not root-relative)
+// must not drop the exact configured spelling from the check.
+func TestDenyCandidatesKeepsExactSpellingWhenFoldFails(t *testing.T) {
+	root := realTemp(t)
+	abs := filepath.Join(root, "abs")
+	if err := os.WriteFile(abs, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := denyCandidates(root, "/abs", true); !slices.Contains(got, abs) {
+		t.Errorf("denyCandidates = %q, want the exact spelling %q", got, abs)
+	}
+	// Scan resolves the exact spelling under the root even though folding
+	// rejected the entry, so the path is still reported.
+	got := Scan(Input{Root: root, Deny: []string{"/abs"}, CaseInsensitive: true})
+	want := []Finding{{Path: abs, Reason: reasonUnprotected}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("scan with failed fold (-want +got):\n%s", diff)
+	}
+}
+
+// A partial fold (one sibling directory unreadable, another case-folded
+// sibling readable) still reports the folded candidate; the exact spelling
+// under the unreadable directory is skipped, and the walk reports that
+// directory as unscanned.
+func TestScanPartialFoldWithUnreadableSibling(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	root := realTemp(t)
+	if cs, err := hostfs.CaseSensitive(root); err != nil || !cs {
+		t.Skip("needs a case-sensitive filesystem: a readable SUB and an unreadable sub sibling cannot coexist otherwise")
+	}
+	mk(t, root, map[string]string{"sub/": "", "SUB/.ENVRC": "planted"})
+	if err := os.Chmod(filepath.Join(root, "sub"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "sub"), 0o755) })
+
+	got := Scan(Input{Root: root, Deny: []string{"sub/.envrc"}, CaseInsensitive: true})
+	folded := filepath.Join(root, "SUB", ".ENVRC")
+	var haveFolded, haveWalkWarn bool
+	for _, f := range got {
+		switch f.Path {
+		case folded:
+			haveFolded = f.Reason == reasonUnprotected
+		case filepath.Join(root, "sub"):
+			haveWalkWarn = strings.Contains(f.Reason, "could not be scanned")
+		case filepath.Join(root, "sub", ".envrc"):
+			t.Errorf("reported the exact spelling under an unreadable directory: %+v", f)
+		}
+	}
+	if !haveFolded || !haveWalkWarn {
+		t.Errorf("findings = %+v, want folded %s and an unscanned-directory warning", got, folded)
+	}
+}
+
+// When the exact spelling's parent directory cannot be opened, the no-follow
+// lookup fails and the candidate is skipped: the only report is the walk's
+// unscanned-directory warning. This pins the documented limit of keeping the
+// exact spelling as a candidate (spec 7).
+func TestScanExactSpellingUnreadableParent(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	root := realTemp(t)
+	mk(t, root, map[string]string{"locked/.envrc": "x"})
+	if err := os.Chmod(filepath.Join(root, "locked"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, "locked"), 0o755) })
+
+	got := Scan(Input{Root: root, Deny: []string{"locked/.envrc"}, CaseInsensitive: true})
+	want := []Finding{{Path: filepath.Join(root, "locked")}}
+	if len(got) != 1 || got[0].Path != want[0].Path || !strings.Contains(got[0].Reason, "could not be scanned") {
+		t.Errorf("findings = %+v, want only the unscanned-directory warning for %s", got, want[0].Path)
 	}
 }
 
@@ -650,14 +730,23 @@ func TestScanSymlinkedDenyParentReportsFindings(t *testing.T) {
 // A Unix-domain socket at a protected path is a non-regular entry: snapshots
 // skip it instead of failing on the nonblocking open's ENXIO.
 func TestSnapshotSkipsUnixSocket(t *testing.T) {
-	root := realTemp(t)
+	// sun_path is 104 bytes on macOS and t.TempDir() is longer there, so
+	// bind the socket under a short directory instead of skipping.
+	root, err := os.MkdirTemp("/tmp", "scan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	if root, err = filepath.EvalSymlinks(root); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(root, ".claude"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	sock := filepath.Join(root, ".claude", "settings.json")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
-		t.Skipf("Unix sockets are not supported here: %v", err)
+		t.Skipf("Unix sockets are not supported here (path %d bytes): %v", len(sock), err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	snap, err := Snapshot(root, []string{".claude/settings.json"})
@@ -722,4 +811,24 @@ func TestSnapshotModeBitsAndSymlinkBehavior(t *testing.T) {
 	if b, err := os.ReadFile(target); err != nil || string(b) != "secret\n" {
 		t.Errorf("symlink target changed: %q, %v", b, err)
 	}
+}
+
+// The post-session scan must not hang on a held state lock (the wrapper
+// ignores signals while it runs): LockStateWithin gives up, and succeeds
+// once the lock is free.
+func TestLockStateWithinTimesOut(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "findings")
+	unlock, err := LockState(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LockStateWithin(state, 100*time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Errorf("held lock: %v, want a timeout error", err)
+	}
+	unlock()
+	unlock, err = LockStateWithin(state, 5*time.Second)
+	if err != nil {
+		t.Fatalf("free lock: %v", err)
+	}
+	unlock()
 }

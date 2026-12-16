@@ -7,23 +7,34 @@ import (
 	"strings"
 )
 
-// parseMountinfo parses /proc/self/mountinfo once into mountPoint -> readOnly.
-// Lines without at least the mount point field are ignored fail-closed (a
-// missing target is not considered mounted); a line without options is
-// mounted but not read-only, so every check stays conservative.
-func parseMountinfo(data []byte) map[string]bool {
-	mounted := map[string]bool{}
+// mountinfoEntry is one parsed mount point. valid is false for a malformed
+// line that has a mount point but no mount-options field.
+type mountinfoEntry struct {
+	ro    bool
+	valid bool
+}
+
+// parseMountinfo parses /proc/self/mountinfo into mountPoint -> entry. A line
+// with at least the mount-point field is retained even when the mount-options
+// field is missing (valid=false), so no predicate mistakes a malformed line for
+// an absent one: the read-only and mount-point checks treat it as not a valid
+// mount point, and CheckDetached treats it as mounted (all fail closed).
+func parseMountinfo(data []byte) map[string]mountinfoEntry {
+	mounted := map[string]mountinfoEntry{}
 	for _, line := range strings.Split(string(data), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 5 {
 			continue
 		}
 		mountPoint := unescapeMountinfo(f[4])
-		ro := false
-		if len(f) >= 6 {
-			ro = slices.Contains(strings.Split(f[5], ","), "ro")
+		if len(f) < 6 {
+			mounted[mountPoint] = mountinfoEntry{}
+			continue
 		}
-		mounted[mountPoint] = ro
+		mounted[mountPoint] = mountinfoEntry{
+			ro:    slices.Contains(strings.Split(f[5], ","), "ro"),
+			valid: true,
+		}
 	}
 	return mounted
 }
@@ -36,11 +47,11 @@ func parseMountinfo(data []byte) map[string]bool {
 func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
 	mounted := parseMountinfo(mountinfo)
 	for _, t := range targets {
-		ro, ok := mounted[t]
-		if !ok {
+		e, ok := mounted[t]
+		if !ok || !e.valid {
 			return fmt.Errorf("%s is not a mount point; refusing to run with it writable", t)
 		}
-		if !ro {
+		if !e.ro {
 			return fmt.Errorf("%s is not read-only; refusing to run with it writable", t)
 		}
 	}
@@ -53,7 +64,7 @@ func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
 func CheckMountPoints(mountinfo []byte, targets []string) error {
 	mounted := parseMountinfo(mountinfo)
 	for _, t := range targets {
-		if _, ok := mounted[t]; !ok {
+		if e, ok := mounted[t]; !ok || !e.valid {
 			return fmt.Errorf("%s is not a mount point; refusing to run with its parent renameable", t)
 		}
 	}
@@ -62,7 +73,8 @@ func CheckMountPoints(mountinfo []byte, targets []string) error {
 
 // CheckDetached verifies that no target is still a mount point. A read-write
 // file's shared parent directory must be gone before the ready file exists:
-// mounted, it would expose the file's siblings to sessions.
+// mounted, it would expose the file's siblings to sessions. A malformed line
+// that names the target counts as mounted (fail closed).
 func CheckDetached(mountinfo []byte, targets []string) error {
 	mounted := parseMountinfo(mountinfo)
 	for _, t := range targets {
@@ -90,19 +102,42 @@ func unescapeMountinfo(s string) string {
 
 func isOctal(b byte) bool { return b >= '0' && b <= '7' }
 
-// SplitBindFrom splits a --ro-bind-from or --bind-from (flag) value
-// "src:dst" and requires both sides to be absolute. Nothing expands "~", so
-// a typo cannot silently bind a relative path.
-func SplitBindFrom(flag, s string) (src, dst string, err error) {
+// Bind is one parsed --ro-bind-from or --bind-from source/destination pair.
+type Bind struct {
+	Src string
+	Dst string
+}
+
+// String renders the CLI flag value "SRC:DST".
+func (b Bind) String() string { return b.Src + ":" + b.Dst }
+
+// Validate requires absolute non-empty paths without ':'. The CLI encodes a
+// Bind as SRC:DST, split at the first colon, so a colon in either field cannot
+// round-trip and would bind a different pair. Nothing expands "~", so a typo
+// cannot silently bind a relative path.
+func (b Bind) Validate(flag string) error {
+	if b.Src == "" || b.Dst == "" {
+		return fmt.Errorf("--%s %q: empty path", flag, b.String())
+	}
+	if strings.Contains(b.Src, ":") || strings.Contains(b.Dst, ":") {
+		return fmt.Errorf("--%s %q: SRC:DST cannot express ':' in a path", flag, b.String())
+	}
+	if !filepath.IsAbs(b.Src) || !filepath.IsAbs(b.Dst) {
+		return fmt.Errorf("--%s %q: both paths must be absolute", flag, b.String())
+	}
+	return nil
+}
+
+// ParseBindFrom parses a --ro-bind-from or --bind-from CLI flag value and
+// validates it; this is the only place the SRC:DST encoding is decoded.
+func ParseBindFrom(flag, s string) (Bind, error) {
 	src, dst, ok := strings.Cut(s, ":")
 	if !ok {
-		return "", "", fmt.Errorf("--%s %q: want SRC:DST", flag, s)
+		return Bind{}, fmt.Errorf("--%s %q: want SRC:DST", flag, s)
 	}
-	if !filepath.IsAbs(src) || !filepath.IsAbs(dst) {
-		return "", "", fmt.Errorf("--%s %q: both paths must be absolute", flag, s)
+	b := Bind{Src: src, Dst: dst}
+	if err := b.Validate(flag); err != nil {
+		return Bind{}, err
 	}
-	if src == "" || dst == "" {
-		return "", "", fmt.Errorf("--%s %q: empty path", flag, s)
-	}
-	return src, dst, nil
+	return b, nil
 }

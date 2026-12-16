@@ -15,6 +15,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -191,6 +192,24 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 // localMountPoints is hostfs.LocalMountPoints, injectable in tests.
 var localMountPoints = hostfs.LocalMountPoints
 
+// worktreeRoots returns the worktree directories of the projects' own
+// volumes for the mount points, deduplicated: on macOS "/" and
+// "/System/Volumes/Data" are the same tree through the firmlink, so both
+// spellings would otherwise list one directory twice.
+func worktreeRoots(mps []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, mp := range mps {
+		mp = fspath.Canonical(mp)
+		if seen[mp] {
+			continue
+		}
+		seen[mp] = true
+		out = append(out, filepath.Join(mp, worktree.VolumeDirName))
+	}
+	return out
+}
+
 // pruneDirs lists the per-project directories in the data dir. Empty
 // worktree dirs are left out: there is nothing to warn about.
 func pruneDirs(dataDir string) ([]prune.Dir, error) {
@@ -214,8 +233,8 @@ func pruneDirs(dataDir string) ([]prune.Dir, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, mp := range mps {
-		sources = append(sources, source{prune.Worktrees, filepath.Join(mp, worktree.VolumeDirName), true})
+	for _, dir := range worktreeRoots(mps) {
+		sources = append(sources, source{prune.Worktrees, dir, true})
 	}
 	for _, src := range sources {
 		entries, err := os.ReadDir(src.dir)

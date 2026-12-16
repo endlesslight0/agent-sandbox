@@ -3,6 +3,7 @@
 package app
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -14,13 +15,13 @@ import (
 // the first invocation's staging and container run.
 func TestLockBinStageSerializesInvocations(t *testing.T) {
 	e := &env{paths: paths.Paths{DataDir: t.TempDir()}}
-	unlock, err := e.lockBinStage()
+	unlock, err := e.lockBinStage(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	acquired := make(chan func(), 1)
 	go func() {
-		u, err := e.lockBinStage()
+		u, err := e.lockBinStage(context.Background())
 		if err != nil {
 			t.Errorf("second lockBinStage: %v", err)
 			return

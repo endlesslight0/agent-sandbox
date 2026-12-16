@@ -115,5 +115,3 @@ func ruleExprs(r Rule) ([]expr.Any, error) {
 	}
 	return e, nil
 }
-
-// prefixMask returns a byte mask with the first bits bits set.

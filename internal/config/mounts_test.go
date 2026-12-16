@@ -180,10 +180,6 @@ func TestResolveMountRefuses(t *testing.T) {
 		{"inside project", Mount{Src: "~/src/proj/.git", Dst: "/g"}, "overlaps"},
 		{"rw dotfile", Mount{Src: "~/.bashrc", Dst: "/x"}, "dot"},
 		{"rw inside dot-dir", Mount{Src: "~/.local/bin", Dst: "/x"}, "dot"},
-		{"rw nested dot-dir", Mount{Src: "~/notes/.hidden", Dst: "/x"}, "dot"},
-		{"rw file in nested dot-dir", Mount{Src: "~/notes/.hidden/todo.txt", Dst: "/x"}, "dot"},
-		{"rw nested dotfile", Mount{Src: "~/notes/.env", Dst: "/x"}, "dot"},
-		{"rw deep nested dot-dir", Mount{Src: "~/src/other/.aws/credentials", Dst: "/x"}, "dot"},
 		{"rw PATH dir", Mount{Src: "~/bin", Dst: "/x"}, "$PATH"},
 		{"missing src", Mount{Src: "~/nope", Dst: "/x", RO: true}, "no such file"},
 		{"tilde user", Mount{Src: "~root/x", Dst: "/x", RO: true}, "only ~"},
@@ -217,8 +213,23 @@ func TestResolveMountRefuses(t *testing.T) {
 	}
 }
 
+// The read-write dot rule for mounts covers every dot component below
+// $HOME, not only the first (stricter than earlier releases; README, spec 3.1).
+func TestResolveMountRefusesNestedDotDirectoryDirs(t *testing.T) {
+	env := mountEnv(t)
+	for _, src := range []string{
+		"~/notes/.hidden", "~/src/other/.aws",
+		"~/notes/.hidden/todo.txt", "~/src/other/.aws/credentials",
+	} {
+		if _, err := resolveMount(Mount{Src: src, Dst: "/x"}, env); err == nil || !strings.Contains(err.Error(), "dot") {
+			t.Errorf("rw %s: %v, want the dot refusal", src, err)
+		}
+	}
+}
+
 // A read-write file's shared folder (Apple container) must not be a
-// dot-directory at any depth below $HOME: the VM sees the whole folder.
+// dot-directory at any depth below $HOME: the VM sees the whole folder,
+// siblings included, not just the file the user named.
 func TestCheckShareRefusesNestedDotDirectories(t *testing.T) {
 	env := mountEnv(t)
 	for _, dir := range []string{
@@ -456,5 +467,43 @@ func TestCheckDstResolvesSymlinkedEnvPaths(t *testing.T) {
 	}
 	if _, err := resolveMount(Mount{Src: src, Dst: env.Home, RO: true}, env); err == nil || !strings.Contains(err.Error(), "home volume") {
 		t.Errorf("raw symlink HOME dst = %v, want home volume refusal", err)
+	}
+}
+
+// The guest gets the raw destination spelling and its filesystem is
+// case-sensitive: host case canonicalization must not hide a reserved path.
+func TestCheckDstReservedUsesRawSpelling(t *testing.T) {
+	// With a host directory /opt/Agent-Sandbox, Canonical rewrites
+	// /opt/agent-sandbox/bin, but the guest still mounts the raw spelling.
+	if err := checkDstReserved("darwin", "/opt/agent-sandbox/bin", "/opt/Agent-Sandbox/bin"); err == nil {
+		t.Error("raw reserved spelling accepted after canonicalization hid it")
+	}
+	if err := checkDstReserved("darwin", "/data/x", "/data/x"); err != nil {
+		t.Errorf("unreserved destination refused: %v", err)
+	}
+}
+
+// A /.vol/<fsid>/<inode> path aliases another file invisibly to every
+// path-based check, so it is refused as a mount source on macOS (confirmed
+// on a Mac: /.vol/<dev>/<ino> of $HOME lists its .ssh).
+func TestCheckSrcRefusesVolAlias(t *testing.T) {
+	if hostOS() != "darwin" {
+		t.Skip("synthetic /.vol paths are macOS only")
+	}
+	for _, src := range []string{"/.vol", "/.vol/", "/.vol/16777230/66173"} {
+		if err := checkSrc(src, true, mountEnv(t)); err == nil || !strings.Contains(err.Error(), "/.vol") {
+			t.Errorf("checkSrc(%s) = %v, want the alias refusal", src, err)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "vol")
+	if err := os.Symlink("/.vol", link); err != nil {
+		t.Fatal(err)
+	}
+	real, err := filepath.EvalSymlinks(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSrc(real, true, mountEnv(t)); err == nil || !strings.Contains(err.Error(), "/.vol") {
+		t.Errorf("checkSrc(symlink to /.vol) = %v, want the alias refusal", err)
 	}
 }

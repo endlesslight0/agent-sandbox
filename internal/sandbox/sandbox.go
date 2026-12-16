@@ -13,6 +13,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 )
@@ -20,6 +21,16 @@ import (
 // errReusedGone reports that a reused running container stopped or vanished
 // before its ready probe completed; ensure falls through to starting fresh.
 var errReusedGone = errors.New("reused container stopped before ready")
+
+// ErrSessionNotStarted reports that the session command never ran: the
+// context was cancelled before its exec, the engine could not start it, or
+// the idle-race restart failed. The caller can skip the post-session scan
+// (nothing ran), while any other error still scans what the session changed.
+var ErrSessionNotStarted = errors.New("session did not start")
+
+// cleanupTimeout bounds best-effort cleanup steps (log reads and similar)
+// that run on a non-cancelled context; a variable for tests.
+var cleanupTimeout = 15 * time.Second
 
 // Sandbox is one named sandbox of one project, fully resolved.
 type Sandbox struct {
@@ -75,6 +86,13 @@ type Sandbox struct {
 	// container's mounts never change under it.
 	Stage func() error
 
+	// OnSession is called just before the session's exec, and OnRetry just
+	// before the idle-race retry's startup work. The CLI stops treating
+	// signals as fatal for the session and re-arms that for the retry
+	// (spec 4.2).
+	OnSession func()
+	OnRetry   func()
+
 	ensured bool // Ensure ran; Exec does not repeat it
 }
 
@@ -113,15 +131,28 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 		}
 	}
 	execOnce := func() (int, error) {
+		if s.OnSession != nil {
+			s.OnSession()
+		}
+		// A signal between the caller's startup check and here still ends
+		// the wait: never start a session on an already cancelled context.
+		if err := ctx.Err(); err != nil {
+			return 1, fmt.Errorf("%w: %w", ErrSessionNotStarted, err)
+		}
 		stdio := s.Stdio
 		if len(s.SessionEnv) > 0 {
 			stdio.Env = s.SessionEnv
 		}
-		return s.Engine.Exec(ctx, stdio, engine.ExecSpec{Args: execArgv})
+		// The session itself is not cancellable: a signal during it belongs
+		// to the session, and the wrapper must survive to run the
+		// post-session scan (spec 4.2, 7). Startup around it stays
+		// cancellable.
+		return s.Engine.Exec(context.WithoutCancel(ctx), stdio, engine.ExecSpec{Args: execArgv})
 	}
 	code, err := execOnce()
-	if err != nil || code != 125 {
-		return code, err
+	if err != nil && code < 0 {
+		// The engine CLI could not start: the command never ran.
+		return code, fmt.Errorf("%w: %w", ErrSessionNotStarted, err)
 	}
 	// 125 is podman's own failure code. Retry only if the container is gone.
 	// Other engines (Apple container) pass a command's own exit code through
@@ -130,18 +161,28 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 	// (verified on 1.7.1), which cannot be told from the command's own exit 1,
 	// and retrying could run the command twice. A lost idle race surfaces as
 	// the CLI's error and the user runs the command again (spec 2.4, 12.3).
-	if !s.Engine.RetriesExecOn125() {
-		return code, nil
+	if err == nil && code == 125 && s.Engine.RetriesExecOn125() {
+		running, rerr := s.running(ctx)
+		if rerr == nil && !running {
+			fmt.Fprintln(s.Log, "agent-sandbox: the sandbox stopped before the session started; starting it again")
+			// The restart is startup again: re-arm signal handling.
+			if s.OnRetry != nil {
+				s.OnRetry()
+			}
+			if serr := s.ensureLocked(ctx); serr != nil {
+				// The restart failed, so the session ends here: hand
+				// signals back to the session mode that protects the
+				// post-session scan.
+				if s.OnSession != nil {
+					s.OnSession()
+				}
+				code, err = 1, fmt.Errorf("%w: %w", ErrSessionNotStarted, serr)
+			} else {
+				code, err = execOnce()
+			}
+		}
 	}
-	running, err := s.running(ctx)
-	if err != nil || running {
-		return code, nil
-	}
-	fmt.Fprintln(s.Log, "agent-sandbox: the sandbox stopped before the session started; starting it again")
-	if err := s.ensureLocked(ctx); err != nil {
-		return 1, err
-	}
-	return execOnce()
+	return code, err
 }
 
 func (s *Sandbox) ensureLocked(ctx context.Context) error {
@@ -318,10 +359,18 @@ func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 			}
 			return err
 		}
-		if code == 0 {
+		if code == initd.ReadyOK {
 			return nil
 		}
-		if code != 1 { // not just "no file yet": is the container still there?
+		if code == initd.ReadyUncheckable {
+			// The probe could not check the ready file (permission or a
+			// non-regular file): retrying cannot help.
+			if fresh {
+				return s.failStart(ctx, "the ready check could not check the ready file", nil)
+			}
+			return fmt.Errorf("the ready check could not check the ready file in the running sandbox %s", s.Container)
+		}
+		if code != initd.ReadyNotYet { // not just "no file yet": is the container still there?
 			running, err := s.running(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -388,7 +437,11 @@ func (s *Sandbox) failStart(ctx context.Context, msg string, cause error) error 
 	} else {
 		fmt.Fprintf(s.Log, "agent-sandbox: %s; its logs:\n", msg)
 	}
-	if err := s.Engine.Logs(cleanupCtx, s.Container, s.Log); err != nil {
+	// Bound the log read like the other cleanup paths: a wedged engine CLI
+	// must not keep the wrapper here.
+	logsCtx, cancel := context.WithTimeout(cleanupCtx, cleanupTimeout)
+	defer cancel()
+	if err := s.Engine.Logs(logsCtx, s.Container, s.Log); err != nil {
 		fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
 	}
 	s.removeForCleanup(ctx, "removing the failed sandbox")
@@ -468,6 +521,21 @@ func (s *Sandbox) ensureRuntimeVolume(ctx context.Context, v mounts.Volume) erro
 		}
 		created = true
 	}
+	// Fast path: an initialized volume needs neither helper cleanup nor the
+	// one-shot init. The marker is written last, so if it exists any helper
+	// from an interrupted run is stale and `prune containers` removes it; do
+	// not list containers on every start for that.
+	if !created {
+		if mc, ok := s.Engine.(volumeMarkerChecker); ok {
+			initialized, err := mc.VolumeInitialized(ctx, v.Name)
+			if err != nil {
+				return err
+			}
+			if initialized {
+				return nil
+			}
+		}
+	}
 	// A leftover one-shot helper (init or migration) from an interrupted
 	// earlier start can still hold a volume, whether or not the volume was
 	// just created.
@@ -534,27 +602,15 @@ type volumeMarkerChecker interface {
 // read-only marker directory trees (spec 3.5).
 func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume, created bool) error {
 	seed := ""
-	existing := !created
-	if v.Home {
-		if mc, ok := s.Engine.(volumeMarkerChecker); ok {
-			initialized, err := mc.VolumeInitialized(ctx, v.Name)
-			if err != nil {
-				return err
-			}
-			if initialized {
-				return nil
-			}
+	if v.Home && created {
+		dir, cleanup, err := stageSeed(s.SeedDir, s.TmpDir)
+		if err != nil {
+			return err
 		}
-		if created {
-			dir, cleanup, err := stageSeed(s.SeedDir, s.TmpDir)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-			seed = dir
-		}
+		defer cleanup()
+		seed = dir
 	}
-	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels), existing)
+	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels), !created)
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

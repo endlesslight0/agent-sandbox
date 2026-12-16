@@ -10,8 +10,8 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   keep comments and the spec in sync when behavior changes. Section 12 covers the Apple container engine.
 - `README.md` is the user-facing contract: CLI, config keys, residual risks.
 - `cmd/agent-sandbox/main.go` is the CLI; `internal/app` wires the commands. `_init` (container PID 1), `_proxy`
-  (allowlist proxy), `_session` (no-new-privileges shim) and `_sessions` (session count for Apple container) are
-  hidden subcommands, not user API.
+  (allowlist proxy), `_session` (no-new-privileges shim), `_sessions` (session count for Apple container) and
+  `_ready` (readiness probe, run as nobody by absolute path) are hidden subcommands, not user API.
 
 ## Commands
 
@@ -40,7 +40,9 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   the `agent-sandbox.config` policy-hash label in `internal/sandbox/testdata/run-{ro,worktree}.golden`, because the
   policy hash no longer includes the staged binary path (spec 12.8); the podman mount plan itself is unchanged.
   The Apple `run-worktree.golden` intentionally gained guest `--lock-ancestor` flags, `--ro-runtime` flags for
-  runtime read-only directory mount targets, and a hash change for host-volume-covered overlays; Linux
+  runtime read-only directory mount targets, and a hash change for host-volume-covered overlays; the Apple
+  `run-ro.golden` gained `--lock-ancestor=/Users/u/src` and the matching policy-hash change from the same
+  overlay-ancestor locking fix; Linux
   `run-worktree.golden` remains unchanged from `62b99fa` (no Linux `--lock-ancestor`/`--ro-runtime` flags, because
   Linux containers drop CAP_SYS_ADMIN and Linux lowers no Apple runtime directory mounts).
 - The Linux files are rewritten with `go test ./internal/sandbox ./internal/initd -update` (flag after the package

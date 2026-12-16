@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"path/filepath"
 	"regexp"
@@ -117,14 +118,13 @@ func checkRelPath(p string) error {
 // validate checks one file and resolves its mounts in place. project reports
 // whether path is the project config file, so global-only rules stay in the
 // validation layer with the file path in their error.
-func (f *file) validate(path string, env Env, project ...bool) error {
-	isProject := len(project) > 0 && project[0]
+func (f *file) validate(path string, env Env, project bool) error {
 	var errs []error
 	bad := func(key, format string, a ...any) {
 		errs = append(errs, fmt.Errorf("%s: %s: %s", path, key, fmt.Sprintf(format, a...)))
 	}
 
-	if isProject && f.AllowCaseInsensitiveFS != nil {
+	if project && f.AllowCaseInsensitiveFS != nil {
 		bad("allow_case_insensitive_fs", "is global only; a project cannot relax host protection")
 	}
 
@@ -187,6 +187,9 @@ func (f *file) validate(path string, env Env, project ...bool) error {
 		}
 		if r.CPUs != nil && *r.CPUs <= 0 {
 			bad("resources.cpus", "must be positive")
+		}
+		if r.CPUs != nil && hostOS() == "darwin" && float64(*r.CPUs) != math.Trunc(float64(*r.CPUs)) {
+			bad("resources.cpus", "%v is not a whole number; Apple container's --cpus takes an integer", *r.CPUs)
 		}
 		if r.PIDs != nil && *r.PIDs <= 0 {
 			bad("resources.pids", "must be positive")

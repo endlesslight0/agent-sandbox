@@ -29,6 +29,7 @@ import (
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/selfbin"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
@@ -74,6 +75,32 @@ type runState struct {
 // cancelled start still cleans up; a variable for tests.
 var networkCleanupTimeout = 15 * time.Second
 
+// postScanInspectTimeout bounds the post-session engine inspect and
+// postScanLockTimeout the wait for the project state lock: the wrapper ignores
+// signals while the scan runs, so neither may block forever. On timeout the
+// scan falls back to this run's mount plan, or reports findings without
+// updating the baseline. Variables for tests.
+var (
+	postScanInspectTimeout = 15 * time.Second
+	postScanLockTimeout    = 15 * time.Second
+)
+
+// mountDestinationsLister is the part of the engine the post-session scan
+// needs, so the bound is testable without a full engine.
+type mountDestinationsLister interface {
+	MountDestinations(ctx context.Context, container string) ([]string, error)
+}
+
+// mountDestinationsBounded inspects the container's mount destinations,
+// bounded so a wedged engine CLI cannot hang the post-session scan (which
+// runs after the wrapper stopped letting signals kill it): on timeout the
+// caller falls back to the plan's mounts.
+func mountDestinationsBounded(ctx context.Context, pm mountDestinationsLister, container string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, postScanInspectTimeout)
+	defer cancel()
+	return pm.MountDestinations(ctx, container)
+}
+
 // sandboxLockPath is the per-sandbox lock Sandbox.ensure takes.
 func (e *env) sandboxLockPath(container string) string {
 	return filepath.Join(e.paths.RuntimeDir, container+".lock")
@@ -89,7 +116,7 @@ func (e *env) sandboxLockPath(container string) string {
 // (and ensures the network again), so a failed start never removes a
 // network another start adopted and is about to use (spec 12.5).
 func (e *env) withSandboxLock(ctx context.Context, rs *runState, start func() error) error {
-	unlock, err := flock.Lock(e.sandboxLockPath(rs.container))
+	unlock, err := flock.LockContext(ctx, e.sandboxLockPath(rs.container))
 	if err != nil {
 		return err
 	}
@@ -138,6 +165,13 @@ type RunOptions struct {
 	GC      bool     // worktree mode: git gc on the host before starting
 	Replace bool     // replace a running sandbox that does not match
 	Git     string   // overrides the config's git mode for this run; "" means the config's
+	// OnSession, if set, is called just before the session's exec, and
+	// OnRetry when the idle-race retry resumes startup. The CLI uses them to
+	// stop treating SIGINT/SIGTERM as fatal while the session runs and to
+	// re-arm that for the retry, so the wrapper survives the session to run
+	// the post-session scan (spec 4.2, 7).
+	OnSession func()
+	OnRetry   func()
 }
 
 // Run is the main entry: trust, ensure images, ensure running, exec. It
@@ -254,7 +288,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	// On macOS, serialize selfbin staging/pruning with container creation so
 	// another invocation cannot prune a staged directory this start is about
 	// to reference in `container run` (spec 3.1, 12.3). Released before Exec.
-	releaseBinStage, err := e.lockBinStage()
+	releaseBinStage, err := e.lockBinStage(ctx)
 	if err != nil {
 		return 1, err
 	}
@@ -268,9 +302,15 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("staging the agent-sandbox binary: %w", err)
 	}
+	var hostVolumeDir func(projectID, suffix string) (string, error)
+	if volumesRoot := e.volumesDir(p.DataDir); volumesRoot != "" {
+		hostVolumeDir = func(projectID, suffix string) (string, error) {
+			return volstore.VolumeDir(volumesRoot, projectID, suffix)
+		}
+	}
 	plan, err := mounts.Build(mounts.Input{
 		Root: tree, Deny: denyPresent, Worktree: gitMount, ID: proj.ID,
-		Home: p.Home, Binary: binPath, Config: cfg, VolumesDir: e.volumesDir(p.DataDir),
+		Home: p.Home, Binary: binPath, Config: cfg, HostVolumeDir: hostVolumeDir,
 	})
 	if err != nil {
 		return 1, err
@@ -301,7 +341,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	var baseline *scan.Baseline
 	if caseFold {
 		baselinePath = scan.TreeBaselinePath(p.DataDir, proj.ID, proj.Root, tree)
-		if baseline, err = e.initBaseline(statePath, baselinePath, tree, denyPresent, externalPaths); err != nil {
+		if baseline, err = e.initBaseline(ctx, statePath, baselinePath, tree, denyPresent, externalPaths); err != nil {
 			return 1, err
 		}
 	}
@@ -356,35 +396,53 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	releaseBinStage()
 	binStageHeld = false
 	releasePrune()
-	code, err := sb.Exec(ctx, rs.execArgv)
-	if err != nil {
-		return code, err
-	}
-	e.postScan(ctx, rs.container, caseScan{
-		in: scan.Input{
-			Root:            tree,
-			RootHadGit:      proj.HasGit,
-			GitDir:          gitDir,
-			Deny:            deny,
-			External:        externalFiles,
-			CaseInsensitive: caseFold,
-		},
-		guestOverlaid: rs.guestOverlaid,
-		plan:          plan,
-		statePath:     statePath,
-		baselinePath:  baselinePath,
-		baseline:      baseline,
-		// Snapshot and compare happen under the state lock in postScan,
-		// after the session, so a concurrent session's baseline marker or
-		// files cannot be overwritten.
-		snap: treeSnapshot{
-			enabled: caseFold,
-			tree:    tree,
-			deny:    denyPresent,
-			extra:   externalPaths,
-		},
+	return runSession(ctx, func(ctx context.Context) (int, error) {
+		return sb.Exec(ctx, rs.execArgv)
+	}, func(ctx context.Context) {
+		e.postScan(ctx, rs.container, caseScan{
+			in: scan.Input{
+				Root:            tree,
+				RootHadGit:      proj.HasGit,
+				GitDir:          gitDir,
+				Deny:            deny,
+				External:        externalFiles,
+				CaseInsensitive: caseFold,
+			},
+			guestOverlaid: rs.guestOverlaid,
+			plan:          plan,
+			statePath:     statePath,
+			baselinePath:  baselinePath,
+			baseline:      baseline,
+			// Snapshot and compare happen under the state lock in postScan,
+			// after the session, so a concurrent session's baseline marker or
+			// files cannot be overwritten.
+			snap: treeSnapshot{
+				enabled: caseFold,
+				tree:    tree,
+				deny:    denyPresent,
+				extra:   externalPaths,
+			},
+		})
 	})
-	return code, nil
+}
+
+// runSession runs the session and then the post-session scan (spec 7). A
+// signal that arrived during startup still ends it with ctx.Err() before the
+// session starts. The scan runs on a context without cancellation whatever
+// the session returned, so detection is never skipped; the session's own exec
+// is uncancellable too (Sandbox.Exec), so a signal during it cannot stop the
+// wrapper.
+func runSession(ctx context.Context, session func(context.Context) (int, error), postScan func(context.Context)) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 1, err
+	}
+	code, err := session(ctx)
+	// The scan runs after any session attempt that ran the command (even a
+	// failed one), but not when nothing ran: there is nothing to detect.
+	if !errors.Is(err, sandbox.ErrSessionNotStarted) {
+		postScan(context.WithoutCancel(ctx))
+	}
+	return code, err
 }
 
 // newSandbox is the sandbox Run starts and execs in, from the built run.
@@ -415,6 +473,8 @@ func (e *env) newSandbox(rs *runState) *sandbox.Sandbox {
 		Replace:      rs.o.Replace,
 		SessionEnv:   rs.sessionEnv,
 		Stage:        rs.stage,
+		OnSession:    rs.o.OnSession,
+		OnRetry:      rs.o.OnRetry,
 	}
 }
 
@@ -423,8 +483,8 @@ func (e *env) newSandbox(rs *runState) *sandbox.Sandbox {
 // findings file following a reported change, and adds protected files that
 // appeared since the baseline was recorded while keeping old keys so their
 // deletion is still reported.
-func (e *env) initBaseline(statePath, baselinePath, tree string, deny, extra []string) (*scan.Baseline, error) {
-	unlock, err := scan.LockState(statePath)
+func (e *env) initBaseline(ctx context.Context, statePath, baselinePath, tree string, deny, extra []string) (*scan.Baseline, error) {
+	unlock, err := scan.LockStateContext(ctx, statePath)
 	if err != nil {
 		return nil, err
 	}
@@ -596,16 +656,9 @@ func verifyAppleMountTargets(plan mounts.Plan, sources []applecontainer.SourceCh
 		if sc.Type != applecontainer.SourceDirectory {
 			continue // file mounts are staged or created no-follow by _init
 		}
-		best := -1
-		for j, o := range plan.Mounts {
-			if j == i || o.Dst == m.Dst || !fspath.Within(m.Dst, o.Dst) {
-				continue
-			}
-			if best < 0 || len(o.Dst) > len(plan.Mounts[best].Dst) {
-				best = j
-			} else if len(o.Dst) == len(plan.Mounts[best].Dst) {
-				return fmt.Errorf("mount destination %s is covered by ambiguous mounts %s and %s; refusing to mount there", m.Dst, plan.Mounts[best].Dst, o.Dst)
-			}
+		best, tie := mounts.DeepestCover(plan.Mounts, m.Dst, i, false)
+		if tie >= 0 {
+			return fmt.Errorf("mount destination %s is covered by ambiguous mounts %s and %s; refusing to mount there", m.Dst, plan.Mounts[best].Dst, plan.Mounts[tie].Dst)
 		}
 		if best < 0 {
 			continue
@@ -820,8 +873,8 @@ type caseScan struct {
 // under the per-project state lock, serialized with every other session.
 func (e *env) postScan(ctx context.Context, container string, cs caseScan) {
 	overlaid := map[string]bool{}
-	dsts, err := e.pm.MountDestinations(ctx, container)
-	if err != nil { // the sandbox is gone; fall back to this run's plan
+	dsts, err := mountDestinationsBounded(ctx, e.pm, container)
+	if err != nil { // the sandbox is gone or the inspect timed out; fall back to this run's plan
 		for _, m := range cs.plan.Mounts {
 			dsts = append(dsts, m.Dst)
 		}
@@ -838,7 +891,7 @@ func (e *env) postScan(ctx context.Context, container string, cs caseScan) {
 	// Serialize with other sessions of the project: a clean scan must never
 	// load or replace a baseline another session just marked, or delete a
 	// finding it wrote.
-	unlock, err := scan.LockState(cs.statePath)
+	unlock, err := scan.LockStateWithin(cs.statePath, postScanLockTimeout)
 	if err != nil {
 		current := append([]scan.Finding{}, scanned...)
 		current = append(current, cs.extra...)

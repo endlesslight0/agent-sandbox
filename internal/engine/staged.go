@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 // StagedDir is where an Apple container's staged read-only file mounts live.
@@ -43,14 +44,23 @@ func ListStaged(dataDir string) ([]string, error) {
 	return out, nil
 }
 
+// CheckStagedName refuses a container name that is not a single path
+// component, so it cannot turn a staging directory into an arbitrary path.
+func CheckStagedName(container string) error {
+	if container == "" || strings.Contains(container, "/") || container == "." || container == ".." {
+		return fmt.Errorf("refusing staging for %q", container)
+	}
+	return nil
+}
+
 // RemoveStaged deletes a container's staged file copies. It refuses a
 // container name that is not a single path component, so a caller cannot
 // turn it into an arbitrary RemoveAll. A symlink at the entry is removed
 // itself: os.RemoveAll unlinks the final component without following it
 // and descends with no-follow opens.
 func RemoveStaged(dataDir, container string) error {
-	if container == "" || filepath.Base(container) != container || container == "." || container == ".." {
-		return fmt.Errorf("refusing to remove staging for %q", container)
+	if err := CheckStagedName(container); err != nil {
+		return err
 	}
 	return os.RemoveAll(StagedDir(dataDir, container))
 }

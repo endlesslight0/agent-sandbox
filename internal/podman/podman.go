@@ -20,6 +20,7 @@ import (
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 )
 
 // The engine seam's shared types; aliases keep the podman package's
@@ -418,7 +419,7 @@ func BuildArgs(spec engine.BuildSpec) []string {
 	for _, b := range spec.BuildArgs {
 		args = append(args, "--build-arg", b)
 	}
-	args = append(args, labelArgs(spec.Labels)...)
+	args = append(args, labels.Args(spec.Labels)...)
 	switch {
 	case spec.Pull:
 		args = append(args, "--pull=always", "--no-cache")
@@ -426,14 +427,6 @@ func BuildArgs(spec engine.BuildSpec) []string {
 		args = append(args, "--no-cache")
 	}
 	return append(args, spec.ContextDir)
-}
-
-func labelArgs(l map[string]string) []string {
-	args := make([]string, 0, 2*len(l))
-	for _, k := range slices.Sorted(maps.Keys(l)) {
-		args = append(args, "--label", k+"="+l[k])
-	}
-	return args
 }
 
 // Build implements engine.Engine: stream the build to stdio.
@@ -461,10 +454,19 @@ func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (in
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
+// ReadyArgs is the readiness probe's argv (spec 4.2): the staged binary's
+// _ready subcommand, by absolute path, as nobody, in /. Running a
+// PATH-resolved `test` as the container's root would let a mount on root's
+// PATH substitute a program that runs with the sandbox's added capabilities.
+func ReadyArgs(container string) []string {
+	nobody := strconv.Itoa(initd.NobodyID)
+	return []string{"exec", "--user", nobody + ":" + nobody, "--workdir", "/", container, mounts.BinaryPath, "_ready"}
+}
+
 // ProbeReady implements engine.Engine. It runs through Output, which stops
 // with ctx, unlike the interactive Stream.
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
-	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
+	_, err := c.R.Output(ctx, ReadyArgs(container)...)
 	return engine.ExitCode(ctx, err)
 }
 

@@ -1,7 +1,9 @@
 // Package labels is the one definition of the podman labels agent-sandbox
 // puts on its containers, volumes, networks and images (spec 2.1). Lookup,
-// status, stop and prune all find objects by them; nothing is parsed back
-// from names.
+// status, stop and prune all find objects by them, never by names. The one
+// exception is the local staged-copy directory layout (engine.StagedDir):
+// its container-name directory is recognized for cleanup only (spec 2.5,
+// 12.3), never to reconstruct labels or ownership of running objects.
 //
 // Labels outlive the binary that set them, so a key or value must never
 // change: containers, volumes and images created by an older version would

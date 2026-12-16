@@ -35,18 +35,22 @@ func (s procStatus) value(key string) (string, bool) {
 }
 
 // CheckUnprivileged verifies a /proc/PID/status of a process that PID 1
-// started for the vmnet profile: all four ids are uid, no capabilities in the
-// inheritable, permitted, effective or ambient sets, no_new_privs set and
-// the seccomp filter in force (mode 2). The bounding set is not checked:
-// the container cannot lower it. A missing field is a failure.
-func CheckUnprivileged(status []byte, uid int) error {
+// started for the vmnet profile: all four Uid fields are uid and all four Gid
+// fields gid, no supplementary groups (startProxy sets an empty list), no
+// capabilities in the inheritable, permitted, effective or ambient sets,
+// no_new_privs set and the seccomp filter in force (mode 2), as strict as
+// _session's CheckSessionStatus. The bounding set is not checked: the
+// container cannot lower it. A missing field is a failure.
+func CheckUnprivileged(status []byte, uid, gid int) error {
 	fields, err := parseProcStatus(status)
 	if err != nil {
 		return err
 	}
-	ids := fmt.Sprintf("%d\t%d\t%d\t%d", uid, uid, uid, uid)
+	ids := func(id int) string { return fmt.Sprintf("%d\t%d\t%d\t%d", id, id, id, id) }
 	want := []struct{ key, val string }{
-		{"Uid", ids},
+		{"Uid", ids(uid)},
+		{"Gid", ids(gid)},
+		{"Groups", ""},
 		{"CapInh", "0000000000000000"},
 		{"CapPrm", "0000000000000000"},
 		{"CapEff", "0000000000000000"},

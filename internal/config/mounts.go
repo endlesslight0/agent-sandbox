@@ -66,10 +66,11 @@ func checkReserved(goos, dst string) error {
 // Apple container's --mount parser would split or misread it (lowering keeps
 // the same fail-closed check).
 func checkMountPathChars(p string) error {
-	if strings.ContainsAny(p, ":,") {
+	bad := fspath.MountPathBadChars(p, hostOS())
+	if strings.ContainsAny(bad, ":,") {
 		return fmt.Errorf("%q: ':' and ',' are not allowed in mount paths", p)
 	}
-	if hostOS() == "darwin" && strings.Contains(p, "=") {
+	if bad != "" {
 		return fmt.Errorf("%q: '=' is not allowed in mount paths on macOS (Apple container's --mount syntax cannot express it)", p)
 	}
 	return nil
@@ -144,6 +145,9 @@ func expandHome(p, home string) (string, error) {
 }
 
 func checkSrc(real string, rw bool, env Env) error {
+	if hostOS() == "darwin" && fspath.IsVolAlias(real) {
+		return errors.New("/.vol paths alias another file, which cannot be checked against the protected paths")
+	}
 	real = fspath.Canonical(real)
 	home := fspath.Canonical(fspath.Real(env.Home))
 	if real == "/" || real == home {
@@ -188,9 +192,9 @@ func checkSrc(real string, rw bool, env Env) error {
 	if rw {
 		// Every component below $HOME counts, not only the first: a
 		// dot-directory such as ~/notes/.hidden or ~/src/x/.aws is as
-		// sensitive as ~/.aws, and on Apple container a read-write file's
-		// whole folder is shared with the VM (checkShare).
-		if rel, err := filepath.Rel(home, real); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		// sensitive as ~/.aws. This is stricter than earlier releases on
+		// every host (README, spec 3.1).
+		if rel, ok := relHome(home, real); ok {
 			for _, comp := range strings.Split(rel, string(filepath.Separator)) {
 				if strings.HasPrefix(comp, ".") {
 					return errors.New("read-write mounts of dotfiles or anything inside dot-directories under $HOME are not allowed")
@@ -221,7 +225,19 @@ func checkShare(dir string, env Env) error {
 	dir = fspath.Canonical(dir)
 	// checkSrc already refuses a directory containing $HOME or any protected
 	// path (canonicalized, including symlink and firmlink aliases).
-	return checkSrc(dir, true, env)
+	if err := checkSrc(dir, true, env); err != nil {
+		return err
+	}
+	return nil
+}
+
+// relHome returns real relative to home when real lies below home.
+func relHome(home, real string) (string, bool) {
+	rel, err := filepath.Rel(home, real)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
 }
 
 // deniedPaths are the host paths no mount may reach.
@@ -241,11 +257,15 @@ func deniedPaths(env Env) []string {
 		// Library/Application Support/com.apple.container), and the whole
 		// $TMPDIR subtree even when XDG_RUNTIME_DIR points elsewhere.
 		denied = append(denied, filepath.Join(env.Home, "Library"), os.TempDir())
+		// The volfs alias tree reaches every file invisibly to the other
+		// protected-path spellings.
+		denied = append(denied, "/.vol")
 	}
 	return denied
 }
 
 func checkDst(dst string, env Env) error {
+	raw := filepath.Clean(dst)
 	dst = fspath.Canonical(dst)
 	home := fspath.Canonical(fspath.Real(env.Home))
 	rawHome := fspath.Canonical(filepath.Clean(env.Home))
@@ -261,5 +281,20 @@ func checkDst(dst string, env Env) error {
 	if worktree.InVolumeDir(dst) {
 		return fmt.Errorf("must not shadow a worktree in %s", worktree.VolumeDirName)
 	}
-	return checkReserved(hostOS(), dst)
+	return checkDstReserved(hostOS(), raw, dst)
+}
+
+// checkDstReserved checks the reserved guest paths under both the raw
+// spelling the guest gets and its host-canonicalized form: the guest's
+// filesystem is case-sensitive, so only the raw spelling can actually shadow
+// a reserved path, while host case canonicalization can hide it from the
+// check.
+func checkDstReserved(goos, raw, canonical string) error {
+	if err := checkReserved(goos, raw); err != nil {
+		return err
+	}
+	if canonical == raw {
+		return nil
+	}
+	return checkReserved(goos, canonical)
 }

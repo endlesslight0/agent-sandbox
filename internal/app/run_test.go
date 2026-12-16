@@ -3,6 +3,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -135,7 +138,7 @@ func TestInitBaselineMergesNewAndAcceptsAfterReview(t *testing.T) {
 	baselinePath := scan.TreeBaselinePath(data, "p-1", tree, tree)
 	deny := []string{".envrc", ".mcp.json"}
 
-	b, err := e.initBaseline(statePath, baselinePath, tree, deny, nil)
+	b, err := e.initBaseline(context.Background(), statePath, baselinePath, tree, deny, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +153,7 @@ func TestInitBaselineMergesNewAndAcceptsAfterReview(t *testing.T) {
 	mcp := filepath.Join(tree, ".mcp.json")
 	writeTestFile(t, mcp, "new\n")
 	writeTestFile(t, envrc, "two\n")
-	b, err = e.initBaseline(statePath, baselinePath, tree, deny, nil)
+	b, err = e.initBaseline(context.Background(), statePath, baselinePath, tree, deny, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +178,7 @@ func TestInitBaselineMergesNewAndAcceptsAfterReview(t *testing.T) {
 	if err := os.Remove(statePath); err != nil {
 		t.Fatal(err)
 	}
-	b, err = e.initBaseline(statePath, baselinePath, tree, deny, nil)
+	b, err = e.initBaseline(context.Background(), statePath, baselinePath, tree, deny, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +236,7 @@ func TestPostScanScanOnlyFindingMarksBaseline(t *testing.T) {
 	if err := os.Remove(statePath); err != nil {
 		t.Fatal(err)
 	}
-	b, err = e.initBaseline(statePath, baselinePath, tree, deny, nil)
+	b, err = e.initBaseline(context.Background(), statePath, baselinePath, tree, deny, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1326,5 +1329,162 @@ func TestVerifyAppleMountTargetsRefusesNestedConfigSymlink(t *testing.T) {
 	}}
 	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "named volume") {
 		t.Errorf("nested under named volume = %v, want refusal", err)
+	}
+}
+
+// A signal that arrived during startup still ends the run without a session.
+func TestRunSessionStartupCancelSkipsSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ran := false
+	code, err := runSession(ctx, func(context.Context) (int, error) {
+		ran = true
+		return 0, nil
+	}, func(context.Context) { ran = true })
+	if ran || code != 1 || err != context.Canceled {
+		t.Errorf("ran=%v code=%d err=%v; want the startup cancellation without a session", ran, code, err)
+	}
+}
+
+// Once the session starts, a cancellation of the run context does not reach
+// the post-session scan, which always runs after it on an uncancelled
+// context; the session itself may see the cancellation (its exec does not).
+func TestRunSessionAlwaysScansAfterSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	code, err := runSession(ctx, func(context.Context) (int, error) {
+		cancel() // a late cancellation must not leak into the scan
+		return 7, nil
+	}, func(sctx context.Context) {
+		if sctx.Err() != nil {
+			t.Error("post-scan context was cancelled")
+		}
+	})
+	if code != 7 || err != nil {
+		t.Errorf("code %d, err %v; want the session's 7", code, err)
+	}
+}
+
+// The scan runs even when the session returns an engine error: it is the
+// detection step, and its result does not change the session's outcome.
+func TestRunSessionScansAfterSessionError(t *testing.T) {
+	scanned := false
+	wantErr := errors.New("engine failed")
+	code, err := runSession(context.Background(), func(context.Context) (int, error) {
+		return 3, wantErr
+	}, func(context.Context) { scanned = true })
+	if !scanned || code != 3 || !errors.Is(err, wantErr) {
+		t.Errorf("scanned=%v code=%d err=%v; want the scan and the session's error", scanned, code, err)
+	}
+}
+
+// newSandbox wires the CLI signal hooks into the sandbox: OnSession marks the
+// session, OnRetry re-arms startup handling for the idle-race retry.
+func TestNewSandboxWiresSessionHooks(t *testing.T) {
+	var got []string
+	rs := &runState{o: RunOptions{
+		OnSession: func() { got = append(got, "session") },
+		OnRetry:   func() { got = append(got, "retry") },
+	}}
+	sb := (&env{}).newSandbox(rs)
+	if sb.OnSession == nil || sb.OnRetry == nil {
+		t.Fatal("session hooks not wired into the sandbox")
+	}
+	sb.OnSession()
+	sb.OnRetry()
+	if want := []string{"session", "retry"}; !slices.Equal(got, want) {
+		t.Errorf("hooks = %q, want %q", got, want)
+	}
+}
+
+// The post-session inspect is bounded: a wedged engine CLI returns on the
+// timeout instead of hanging the scan.
+func TestMountDestinationsBounded(t *testing.T) {
+	old := postScanInspectTimeout
+	postScanInspectTimeout = 50 * time.Millisecond
+	defer func() { postScanInspectTimeout = old }()
+	// The outer deadline makes the test fail (not hang) if the bound is
+	// removed: the call would then return only when this context expires.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := mountDestinationsBounded(ctx, blockingMountLister{}, "c"); err == nil {
+		t.Fatal("blocking inspect returned no error")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("inspect returned after %v, want the 50ms bound", d)
+	}
+}
+
+type blockingMountLister struct{}
+
+func (blockingMountLister) MountDestinations(ctx context.Context, _ string) ([]string, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A destination covered by two mounts of the same depth is ambiguous, so it is
+// refused instead of mounted under an arbitrary one.
+func TestVerifyAppleMountTargetsRefusesAmbiguousCover(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, inner := filepath.Join(base, "a"), filepath.Join(base, "b"), filepath.Join(base, "inner")
+	for _, d := range []string{a, b, inner} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := mounts.Plan{Mounts: []mounts.Mount{
+		{Src: a, Dst: "/mnt/data"},
+		{Src: b, Dst: "/mnt/data"},
+		{Src: inner, Dst: "/mnt/data/x"},
+	}}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("ambiguous cover = %v, want refusal", err)
+	}
+}
+
+// A session that never ran leaves nothing to scan for; the error is kept.
+func TestRunSessionSkipsScanWhenSessionDidNotStart(t *testing.T) {
+	scanned := false
+	code, err := runSession(context.Background(), func(context.Context) (int, error) {
+		return 1, fmt.Errorf("%w: %w", sandbox.ErrSessionNotStarted, context.Canceled)
+	}, func(context.Context) { scanned = true })
+	if scanned || code != 1 || !errors.Is(err, sandbox.ErrSessionNotStarted) {
+		t.Errorf("scanned=%v code=%d err=%v; want no scan and the session error", scanned, code, err)
+	}
+}
+
+// A handled signal (context cancellation) ends the wait for the sandbox lock
+// instead of blocking until the concurrent start finishes.
+func TestWithSandboxLockHonoursContext(t *testing.T) {
+	rt := t.TempDir()
+	e := &env{paths: paths.Paths{RuntimeDir: rt}}
+	rs := &runState{container: "asb-x-default"}
+	unlock, err := flock.Lock(filepath.Join(rt, rs.container+".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	done := make(chan error, 1)
+	go func() {
+		done <- e.withSandboxLock(ctx, rs, func() error { started = true; return nil })
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want the cancellation", err)
+		}
+		if started {
+			t.Error("start ran after cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("withSandboxLock did not return after cancellation")
 	}
 }

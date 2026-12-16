@@ -146,6 +146,8 @@ Differences on macOS:
   and removed, including non-empty `0555`/`0000` and nested read-only directories, then the regular marker is
   written with `touch`) without copying the seed or recursively chowning existing files
   (the repair init mounts the volume without `:U`), and volumes initialized by earlier versions keep working.
+  An initialized volume is skipped before any helper listing or one-shot init container runs; a leftover one-shot
+  helper on it is removed by `prune containers`.
   `status --all` lists them by their logical volume names, and `prune volumes` removes the directories and project
   metadata when no sandbox remains. An
   existing unmarked project directory is adopted only when it is empty or contains solely our own regular
@@ -252,9 +254,12 @@ The first run builds the base image (Fedora by default, with git, ripgrep, gcc, 
 takes a few minutes. The sandbox keeps running between sessions and stops itself after `idle_timeout` (10 minutes) without one.
 If the config changes while it runs (network, mounts, `readonly`, resources, ...), new sessions are refused until you
 stop it (or pass `--replace`, which stops it and starts a new one, ending its other sessions), so a sandbox never
-enforces an older policy. Ctrl-C/SIGTERM during startup cancels the wait, removes a container this invocation started
-and its staged files, and exits 1; interactive prompts also stop on a signal, and a second signal terminates even a
-command that ignores cancellation.
+enforces an older policy. Ctrl-C/SIGTERM during startup (before the sandbox is ready) cancels the wait, removes a
+container this invocation started and its staged files, and exits 1; interactive prompts also stop on a signal, and
+a second signal terminates even a command that ignores cancellation. Once the session has started, SIGINT/SIGTERM
+belong to it: the wrapper is not stopped by them and always runs the post-session scan when the session ends; a
+signal then only aborts a restart of the sandbox (the idle race), and the scan's engine call and state-lock wait
+are bounded.
 
 | Command | |
 |---|---|
@@ -264,7 +269,7 @@ command that ignores cancellation.
 | `agent-sandbox build [--no-cache] [--pull]` | rebuild images; `--pull` refreshes image and the agents |
 | `agent-sandbox status [--all]` | this project's sandboxes (`--all`: every project's, plus volumes) |
 | `agent-sandbox stop [-n NAME \| --all]` | stop a sandbox of this project now (`--all`: all of this project's) |
-| `agent-sandbox worktree list` | worktree-mode worktrees: branch, commits ahead, dirty, running |
+| `agent-sandbox worktree list` | worktree-mode worktrees: branch, commits ahead, dirty, running, path |
 | `agent-sandbox worktree rm NAME [--force] [--delete-branch]` | remove a worktree (the branch stays by default) |
 | `agent-sandbox prune KIND... [--orphaned \| --all-projects] [--base] [--force] [--dry-run] [-y]` | remove this project's `containers`, `volumes`, `images`, `state` or `all`; see [Cleaning up](#cleaning-up) |
 
@@ -331,11 +336,12 @@ project config setting this key is an error.
 `mounts` refuses anything that would undo the sandbox: `/`, `$HOME`, system dirs, `$XDG_RUNTIME_DIR` (the podman
 socket), `~/.ssh`, `~/.gnupg`, `~/.config`, podman's storage, parents of the project, **any source that contains a
 protected path** (for example a parent of `$HOME`, `$XDG_RUNTIME_DIR`, `$TMPDIR`, the data dir or container storage),
-and read-write mounts of dotfiles or anything inside dot-directories under `$HOME` (at any depth, not only directly
-under it), or `$PATH` directories. Mount
+and read-write mounts of dotfiles or anything inside dot-directories under `$HOME` at any depth (stricter than
+earlier releases), or `$PATH` directories. Mount
 paths containing `:` or `,` are refused after `~`
 expansion and symlink resolution; on macOS `=` in a mount source or destination is also refused during config
-validation (Apple container's `--mount` syntax cannot express it). Reserved guest paths include `/run/asb*` and their `/var/run/asb*` aliases
+validation (Apple container's `--mount` syntax cannot express it). The project root is refused for the same
+characters (on macOS including `=`). Reserved guest paths include `/run/asb*` and their `/var/run/asb*` aliases
 (/var/run is a symlink to /run in the guest images). On macOS it also refuses `~/Library`, `~/.config/container`, the
 whole `$TMPDIR` subtree (even when `XDG_RUNTIME_DIR` points elsewhere), `/Volumes` itself and the Data-volume roots
 `/System`, `/System/Volumes` and bare `/System/Volumes/Data` (Keychains, cookies, Apple container's volume images,
@@ -490,12 +496,14 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
   process environment, which a process running as your user could read; the agent can still read the tokens.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
   with an attacker's API key.
-- `open` mode can reach the host through `host.containers.internal`, and the LAN.
+- `open` mode can reach the host through `host.containers.internal` (Linux) or the sandbox network's gateway
+  (`x.y.z.1`, macOS), and the LAN.
 - `restricted` and `allowlist` block the host's own addresses as they were when the sandbox started. An address the
   host gains later (a VPN coming up, another network) stays reachable until the sandbox restarts (`stop`).
 - Protected paths that did not exist when the sandbox started are not protected; the post-session scan only detects
   them.
-- An approved project Containerfile runs its `RUN` steps on the host with podman's unrestricted build network. Review
+- An approved project Containerfile runs its `RUN` steps on the host with podman's unrestricted build network
+  (on macOS, in Apple's BuildKit builder VM on the `default` network). Review
   it like any script you run.
 - The agent can change any project file, including build scripts, `Makefile`, `package.json` scripts and tests that
   you later run on the host. Review diffs before running project code on the host.

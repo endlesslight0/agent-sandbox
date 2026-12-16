@@ -114,8 +114,11 @@ func (t *TailBuffer) Bytes() []byte {
 // commands: SIGINT and SIGQUIT reach the child directly through the
 // terminal's process group, so the wrapper ignores them; SIGTERM and SIGHUP
 // are forwarded. A child killed by a signal reports 128+signal, like a shell.
-func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
-	cmd := exec.Command(c.bin(), args...)
+func (c CLI) Stream(ctx context.Context, s Stdio, args ...string) (int, error) {
+	// Honour ctx: non-interactive callers (log reads) bound it, and the
+	// session exec passes a context without cancellation, so an interactive
+	// session is unaffected.
+	cmd := exec.CommandContext(ctx, c.bin(), args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.In, s.Out, s.Err
 	if len(s.Env) > 0 {
 		cmd.Env = mergeEnv(os.Environ(), s.Env)

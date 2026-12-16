@@ -23,18 +23,19 @@ import (
 type hostEngine struct {
 	engine.Engine // embedded nil: unused methods would panic loudly
 
-	mu                sync.Mutex
-	oldVolumes        map[string]bool
-	oldLabels         map[string]map[string]string
-	initialized       map[string]bool
-	oldData           map[string]string
-	copyFails         bool
-	copyCalls         int
-	removedOld        []string
-	removeCalls       int
-	removeOldFail     bool
-	leftovers         []engine.Container
-	projectContainers []engine.Container
+	mu                   sync.Mutex
+	oldVolumes           map[string]bool
+	oldLabels            map[string]map[string]string
+	initialized          map[string]bool
+	oldData              map[string]string
+	copyFails            bool
+	copyCalls            int
+	removedOld           []string
+	removeCalls          int
+	removeOldFail        bool
+	leftovers            []engine.Container
+	projectContainers    []engine.Container
+	lateProjectContainer []engine.Container
 }
 
 func newHostEngine() *hostEngine {
@@ -134,6 +135,10 @@ func (h *hostEngine) VolumeRemoveUnused(_ context.Context, name string) error {
 	defer h.mu.Unlock()
 	h.removeCalls++
 	if h.removeOldFail {
+		if len(h.lateProjectContainer) > 0 {
+			h.projectContainers = append(h.projectContainers, h.lateProjectContainer...)
+			h.lateProjectContainer = nil
+		}
 		return fmt.Errorf("volume %s is in use", name)
 	}
 	if h.oldVolumes[name] {
@@ -536,6 +541,45 @@ func TestHostVolumeCompleteRemovalFailureNamesRemainingSandboxes(t *testing.T) {
 	}
 }
 
+// The first migration's post-publish old-volume removal failure also names
+// the sandboxes that may still hold the old volume, like the complete-volume
+// retry branch.
+func TestHostVolumeMigratedRemovalFailureNamesSandboxes(t *testing.T) {
+	p := hostProject(t)
+	dataDir := hostTempDir(t)
+	home, mod := hostVolumes(t, dataDir, p, true, true)
+	e := newHostEngine()
+	e.oldVolumes[home.Name] = true
+	e.oldLabels[home.Name] = labels.Volume(p)
+	e.initialized[home.Name] = true
+	e.oldData[home.Name] = "kept"
+	e.removeOldFail = true
+	e.lateProjectContainer = []engine.Container{
+		{ID: "asb-old-c", State: "stopped", Labels: labels.Container(p, "c", "ro", "img", "")},
+	}
+	s := newHostSandbox(t, e, dataDir, t.TempDir(), p, home, mod)
+	err := s.ensureVolumes(context.Background())
+	if err == nil {
+		t.Fatal("old-volume removal failure ignored")
+	}
+	for _, want := range []string{"removing migrated volume", "asb-old-c", "stop -n c", "prune containers"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if ok, cerr := volstore.Complete(filepath.Dir(home.Dir), "home"); cerr != nil || !ok {
+		t.Errorf("migrated home not complete after failed old-volume removal: %v, %v", ok, cerr)
+	}
+	e.removeOldFail = false
+	e.projectContainers = nil
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatalf("retry after old sandbox removed: %v", err)
+	}
+	if e.oldVolumes[home.Name] {
+		t.Error("old volume not removed on retry")
+	}
+}
+
 func TestHostVolumeConcurrentMigration(t *testing.T) {
 	p := hostProject(t)
 	dataDir := hostTempDir(t)
@@ -714,5 +758,32 @@ func TestHostVolumeRecoversSymlinkVolumeAndMarker(t *testing.T) {
 	}
 	if ok, err := volstore.Complete(projectDir, "home"); err != nil || !ok {
 		t.Errorf("home not complete after recovery: %v, %v", ok, err)
+	}
+}
+
+// A symlink swapped in for the marker is never followed: the target is not
+// truncated, and the marker becomes a regular file.
+func TestOpenMarkerNeverFollowsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, engine.VolumeMarker)
+	if err := os.Symlink(victim, link); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openMarker(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "keep\n" {
+		t.Errorf("victim = %q, %v; want it untouched", b, err)
+	}
+	if fi, err := os.Lstat(link); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("marker = %v, %v; want a regular file", fi, err)
 	}
 }

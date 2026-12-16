@@ -148,8 +148,8 @@ type Engine interface {
 	// the marker is written last, after the seed (if seedDir is not "") is
 	// copied and ownership fixed. An already-initialized volume (marker
 	// present) is left untouched: podman checks the marker on the host
-	// mountpoint and starts no container; Apple container's one-shot script
-	// starts, checks the marker first and exits 0. existing reports that the
+	// mountpoint and starts no container. Apple container has no runtime named
+	// volumes (home and cache state are host directories), so it refuses. existing reports that the
 	// volume already existed before this start, so its seed is not copied and
 	// the initializer only restores the marker without recursively changing
 	// ownership of existing files; any non-regular marker entry (including
@@ -189,8 +189,10 @@ type Engine interface {
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
 	Run(ctx context.Context, spec RunSpec) error
 	Exec(ctx context.Context, stdio Stdio, spec ExecSpec) (int, error)
-	// ProbeReady runs `test -s` on the ready file in the container and
-	// returns its exit code (0: ready, 1: not yet; the engine's own failure
+	// ProbeReady runs the staged binary's `_ready` (by absolute path, as
+	// nobody: never a PATH-resolved program as the guest's root) on the ready
+	// file in the container and returns its exit code (0: ready, 1: not yet;
+	// 2: the file cannot be checked; the engine's own failure
 	// codes mean the container may be gone). It must stop with ctx, which
 	// is returned as the error.
 	ProbeReady(ctx context.Context, container string) (int, error)

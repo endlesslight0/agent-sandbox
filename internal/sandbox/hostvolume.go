@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
@@ -67,13 +68,8 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 			return err
 		}
 		if err := s.Engine.VolumeRemoveUnused(ctx, v.Name); err != nil {
-			err = fmt.Errorf("removing old named volume %s after migration: %w", v.Name, err)
-			// Apple refuses to delete a volume any container uses, a stopped
-			// one too: name the sandboxes that may still hold it.
-			if cs, lerr := s.projectSandboxes(ctx, projectID); lerr == nil && len(cs) > 0 {
-				return fmt.Errorf("%w; %s", err, sandboxesInTheWay(cs))
-			}
-			return err
+			return s.withSandboxesInTheWay(ctx, projectID,
+				fmt.Errorf("removing old named volume %s after migration: %w", v.Name, err))
 		}
 		return nil
 	}
@@ -169,10 +165,21 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 	}
 	if migrated {
 		if err := s.Engine.VolumeRemoveUnused(ctx, v.Name); err != nil {
-			return fmt.Errorf("removing migrated volume %s: %w", v.Name, err)
+			return s.withSandboxesInTheWay(ctx, projectID,
+				fmt.Errorf("removing migrated volume %s: %w", v.Name, err))
 		}
 	}
 	return nil
+}
+
+// withSandboxesInTheWay appends the project's still-existing sandboxes to an
+// old-volume removal error: Apple refuses to delete a volume any container
+// uses, a stopped one too, and the error should name the blockers.
+func (s *Sandbox) withSandboxesInTheWay(ctx context.Context, projectID string, err error) error {
+	if cs, lerr := s.projectSandboxes(ctx, projectID); lerr == nil && len(cs) > 0 {
+		return fmt.Errorf("%w; %s", err, sandboxesInTheWay(cs))
+	}
+	return err
 }
 
 // projectSandboxes lists the project's sandbox containers in any state,
@@ -274,9 +281,23 @@ func touchHostMarker(dir string) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := openMarker(p)
 	if err != nil {
 		return err
 	}
 	return f.Close()
+}
+
+// openMarker creates or truncates the regular marker at p without ever
+// following a symlink: a symlink swapped in after the caller's check is
+// unlinked and retried once, and a second swap fails closed.
+func openMarker(p string) (*os.File, error) {
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
+	if !errors.Is(err, syscall.ELOOP) {
+		return f, err
+	}
+	if err := os.Remove(p); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
 }

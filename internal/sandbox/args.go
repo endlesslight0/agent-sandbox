@@ -206,25 +206,53 @@ func ExecArgs(in ExecInput) []string {
 	return append(args, in.Cmd...)
 }
 
-// SessionEnvArgs returns the --env flags every engine's session argv shares:
-// the host's terminal variables, the wrapper's anti-telemetry defaults, then
-// the caller's env (config env first, wrapper env last, see SessionEnv).
-// Caller entries for the wrapper's own default keys are dropped, so config
-// env or a secret can never override them.
-func SessionEnvArgs(env []string) []string {
-	var args []string
+// SessionEnvEntry is one --env entry of a session argv. HasValue is false
+// for pass-through names such as HOME (--env HOME) and true for K=V entries.
+type SessionEnvEntry struct {
+	Key      string
+	Value    string
+	HasValue bool
+}
+
+// Arg returns the value passed after --env.
+func (e SessionEnvEntry) Arg() string {
+	if e.HasValue {
+		return e.Key + "=" + e.Value
+	}
+	return e.Key
+}
+
+// SessionEnvEntries returns the structured session env entries shared by the
+// engines: the host's terminal variables, the wrapper's anti-telemetry
+// defaults, then the caller's env (config env first, wrapper env last, see
+// SessionEnv). Caller entries for the wrapper's own default keys are dropped,
+// so config env or a secret can never override them.
+func SessionEnvEntries(env []string) []SessionEnvEntry {
+	var out []SessionEnvEntry
 	for _, k := range config.PassEnvKeys() {
-		args = append(args, "--env", k)
+		out = append(out, SessionEnvEntry{Key: k})
 	}
 	for _, kv := range config.SessionEnvDefaults() {
-		args = append(args, "--env", kv)
+		key, value, _ := strings.Cut(kv, "=")
+		out = append(out, SessionEnvEntry{Key: key, Value: value, HasValue: true})
 	}
 	for _, kv := range env {
-		key, _, _ := strings.Cut(kv, "=")
+		key, value, ok := strings.Cut(kv, "=")
 		if config.SessionDefaultKey(key) {
 			continue
 		}
-		args = append(args, "--env", kv)
+		out = append(out, SessionEnvEntry{Key: key, Value: value, HasValue: ok})
+	}
+	return out
+}
+
+// SessionEnvArgs returns the flat --env flags every engine's session argv
+// shares, rendering SessionEnvEntries.
+func SessionEnvArgs(env []string) []string {
+	entries := SessionEnvEntries(env)
+	args := make([]string, 0, 2*len(entries))
+	for _, e := range entries {
+		args = append(args, "--env", e.Arg())
 	}
 	return args
 }

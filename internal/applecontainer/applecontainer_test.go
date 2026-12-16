@@ -110,7 +110,7 @@ func TestListContainersFiltersLabels(t *testing.T) {
 		t.Fatalf("got %d containers, want 1: %+v", len(cs), cs)
 	}
 	c := cs[0]
-	if c.ID != "asb-fixture-1" || c.State != "running" || c.Labels["agent-sandbox.name"] != "default" {
+	if c.ID != "asb-fixture-1" || c.State != "running" || c.Labels[labels.Name] != "default" {
 		t.Errorf("container = %+v", c)
 	}
 	if c.StartedAt == 0 {
@@ -131,9 +131,10 @@ func TestListContainersFiltersLabels(t *testing.T) {
 // Apple's list has no exit code for a stopped container. _init reports it as
 // its last log line; without that line the code is unknown, never 0.
 func TestListContainersReadsExitFromInitLogs(t *testing.T) {
-	list := `[{"id":"done","configuration":{"labels":{"k":"v"}},"status":{"state":"stopped"}},
-		{"id":"killed","configuration":{"labels":{"k":"v"}},"status":{"state":"stopped"}},
-		{"id":"live","configuration":{"labels":{"k":"v"}},"status":{"state":"running"}}]`
+	list := `[{"id":"done","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
+		{"id":"killed","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
+		{"id":"foreign","configuration":{"labels":{}},"status":{"state":"stopped"}},
+		{"id":"live","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"running"}}]`
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
 		case args[0] == "list":
@@ -153,12 +154,23 @@ func TestListContainersReadsExitFromInitLogs(t *testing.T) {
 	for _, c := range cs {
 		got[c.ID] = c.ExitCode
 	}
-	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "live": 0}
+	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "foreign": engine.ExitUnknown, "live": 0}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("exit codes (-want +got):\n%s", diff)
 	}
 	if n := len(f.CallsWith("logs", "live")); n != 0 {
 		t.Errorf("logs read for a running container")
+	}
+	// A foreign stopped container has no _init marker: never read its log.
+	if n := len(f.CallsWith("logs", "foreign")); n != 0 {
+		t.Errorf("logs read for a foreign container")
+	}
+	// Only the last lines are requested: the marker is last, and a flooded
+	// log must not be streamed on every listing (the Apple CLI supports -n,
+	// checked on a real Mac).
+	wantLogs := [][]string{{"logs", "-n", "5", "done"}, {"logs", "-n", "5", "killed"}}
+	if diff := cmp.Diff(wantLogs, f.CallsWith("logs")); diff != "" {
+		t.Errorf("logs calls (-want +got):\n%s", diff)
 	}
 }
 
@@ -166,7 +178,7 @@ func TestListContainersReadsExitFromInitLogs(t *testing.T) {
 // allowlist mode). Reading the exit code keeps only a bounded tail of the
 // log in host memory, which still holds _init's last line.
 func TestListContainersReadsBoundedLogTail(t *testing.T) {
-	list := `[{"id":"flooded","configuration":{"labels":{"k":"v"}},"status":{"state":"stopped"}}]`
+	list := `[{"id":"flooded","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}}]`
 	flood := strings.Repeat("agent-sandbox _proxy: denied attacker-chosen.example\n", 200000) // ~10 MB
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch args[0] {
@@ -306,7 +318,7 @@ func TestSessionCount(t *testing.T) {
 	if err != nil || n != 3 {
 		t.Errorf("SessionCount = %d, %v", n, err)
 	}
-	want := []string{"exec", "c1", "/opt/agent-sandbox/bin/agent-sandbox", "_sessions"}
+	want := []string{"exec", "--uid", "65534", "--gid", "65534", "--workdir", "/", "c1", "/opt/agent-sandbox/bin/agent-sandbox", "_sessions"}
 	if diff := cmp.Diff(want, f.Calls()[0]); diff != "" {
 		t.Errorf("argv (-want +got):\n%s", diff)
 	}
@@ -327,28 +339,34 @@ func labelsJSON(m map[string]string) string {
 	return string(b)
 }
 
-const imageJSON = `[
+var imageJSON = fmt.Sprintf(`[
   {
     "id": "aaa",
     "configuration": {"name": "localhost/asb-p-1:one"},
-    "variants": [{"config": {"config": {"Labels": {"agent-sandbox": "1", "agent-sandbox.kind": "project"}}}}]
+    "variants": [{"config": {"config": {"Labels": %s}}}]
   },
   {
     "id": "aaa",
     "configuration": {"name": "localhost/asb-p-1:two"},
-    "variants": [{"config": {"config": {"Labels": {"agent-sandbox": "1", "agent-sandbox.kind": "project"}}}}]
+    "variants": [{"config": {"config": {"Labels": %s}}}]
   },
   {
     "id": "bbb",
     "configuration": {"name": "docker.io/library/python:3.12-slim"},
     "variants": [{"config": {"config": {"Labels": {}}}}]
   }
-]`
+]`,
+	labelsJSON(map[string]string{labels.Managed: labels.ManagedValue, labels.Kind: labels.KindProject}),
+	labelsJSON(map[string]string{labels.Managed: labels.ManagedValue, labels.Kind: labels.KindProject}),
+)
 
-const containerListJSON = `[
-  {"id": "c1", "configuration": {"labels": {"agent-sandbox": "1"}, "image": {"reference": "localhost/asb-p-1:one"}}, "status": {"state": "running"}},
-  {"id": "c2", "configuration": {"labels": {"agent-sandbox": "1"}, "image": {"reference": "localhost/asb-p-1:two"}}, "status": {"state": "stopped"}}
-]`
+var containerListJSON = fmt.Sprintf(`[
+  {"id": "c1", "configuration": {"labels": %s, "image": {"reference": "localhost/asb-p-1:one"}}, "status": {"state": "running"}},
+  {"id": "c2", "configuration": {"labels": %s, "image": {"reference": "localhost/asb-p-1:two"}}, "status": {"state": "stopped"}}
+]`,
+	labelsJSON(map[string]string{labels.Managed: labels.ManagedValue}),
+	labelsJSON(map[string]string{labels.Managed: labels.ManagedValue}),
+)
 
 // Exit 1 from inspect is "missing" only when the CLI says not found; other
 // failures must surface as errors, not be mistaken for a missing object.
@@ -483,10 +501,10 @@ func TestImages(t *testing.T) {
 }
 
 func TestVolumesAndMounts(t *testing.T) {
-	const volumes = `[
-	  {"id":"v1","configuration":{"name":"asb-p-1-home","labels":{"agent-sandbox":"1","agent-sandbox.project-id":"p-1"}}},
+	var volumes = fmt.Sprintf(`[
+	  {"id":"v1","configuration":{"name":"asb-p-1-home","labels":%s}},
 	  {"id":"v2","configuration":{"name":"other","labels":{}}}
-	]`
+	]`, labelsJSON(map[string]string{labels.Managed: labels.ManagedValue, labels.ProjectID: "p-1"}))
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
 		case args[0] == "volume" && args[1] == "list":
@@ -745,6 +763,34 @@ func TestEnsureNetworkRefusesWhenPoolIsFull(t *testing.T) {
 	}
 	if len(f.CallsWith("network", "create")) != 0 {
 		t.Error("created a network with the pool full")
+	}
+}
+
+// An unparseable or missing subnet in the listing must count toward the pool
+// so the guard fails closed instead of creating a 65th network.
+func TestEnsureNetworkRefusesWhenPoolHasUnparseableSubnet(t *testing.T) {
+	netLabels := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	var nets []string
+	for i := range 63 {
+		n := strconv.Itoa(64 + i)
+		nets = append(nets, networkJSON("n"+n, "192.168."+n+".0/24", "192.168."+n+".1", nil))
+	}
+	nets = append(nets, networkJSON("weird", "not-a-subnet", "192.168.99.1", nil))
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		case "list":
+			return applecontainertest.Result{Out: "[" + strings.Join(nets, ",") + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	_, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", netLabels)
+	if err == nil || !strings.Contains(err.Error(), "agent-sandbox prune") {
+		t.Errorf("unparseable-subnet pool: err = %v", err)
+	}
+	if len(f.CallsWith("network", "create")) != 0 {
+		t.Error("created a network with an unparseable-subnet pool entry")
 	}
 }
 
@@ -1415,6 +1461,12 @@ func TestProbeReadyTellsAGoneContainerFromAMissingFile(t *testing.T) {
 	if got, err := client(ok).ProbeReady(context.Background(), "c"); err != nil || got != 0 {
 		t.Errorf("ready: %d, %v", got, err)
 	}
+	// Never a PATH-resolved `test` as the guest's capability-holding root:
+	// the staged binary by absolute path, as nobody, in / (spec 12.4).
+	want := [][]string{{"exec", "--uid", "65534", "--gid", "65534", "--workdir", "/", "c", applecontainer.BinaryPath, "_ready"}}
+	if diff := cmp.Diff(want, ok.Calls()); diff != "" {
+		t.Errorf("probe argv (-want +got):\n%s", diff)
+	}
 }
 
 // A container without agent-sandbox labels using another tag of the same
@@ -1438,5 +1490,16 @@ func TestImageRemoveRefusesForeignContainerAnotherTag(t *testing.T) {
 	}
 	if n := len(f.CallsWith("image", "delete")); n != 0 {
 		t.Errorf("delete called %d times for an image in use", n)
+	}
+}
+
+// Runtime named volumes are never used on Apple container (home and cache
+// state are host directories), so InitVolume refuses instead of lowering a
+// dead path (spec 3.5, 12.3).
+func TestInitVolumeRefuses(t *testing.T) {
+	c := applecontainer.Client{}
+	err := c.InitVolume(context.Background(), "vol", 502, 20, "img", "", nil, false)
+	if err == nil || !strings.Contains(err.Error(), "host directories") {
+		t.Errorf("InitVolume = %v, want the host-directory refusal", err)
 	}
 }

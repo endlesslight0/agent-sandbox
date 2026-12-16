@@ -46,6 +46,11 @@ func TestCheckDetached(t *testing.T) {
 	if err := CheckDetached([]byte(mountinfoFixture), []string{"/Users/u/src/proj"}); err == nil {
 		t.Error("a mounted target passed")
 	}
+	// A malformed line that still names the target counts as mounted.
+	const malformed = "2 0 8:1 / /short\n"
+	if err := CheckDetached([]byte(malformed), []string{"/short"}); err == nil {
+		t.Error("a malformed mountinfo line naming the target passed as detached")
+	}
 }
 
 func TestCheckMountPoints(t *testing.T) {
@@ -57,8 +62,10 @@ func TestCheckMountPoints(t *testing.T) {
 	}
 }
 
-// All three predicates share the mountinfo parser, including octal-escaped
-// mount points and malformed short lines.
+// All three predicates share the mountinfo parser: octal-escaped mount
+// points are decoded, while a malformed line without mount options is not a
+// valid mount point for the read-only/mount-point checks and counts as
+// mounted for CheckDetached (all fail closed).
 func TestMountinfoSharedParserEscapesAndMalformedLines(t *testing.T) {
 	const escaped = "1 0 8:1 / /tmp/a\\040b ro,relatime - ext4 /dev/x rw\n" +
 		"2 0 8:1 / /short\n" +
@@ -67,20 +74,59 @@ func TestMountinfoSharedParserEscapesAndMalformedLines(t *testing.T) {
 	if err := CheckReadOnlyMounts([]byte(escaped), []string{space}); err != nil {
 		t.Errorf("escaped read-only mount = %v", err)
 	}
-	if err := CheckMountPoints([]byte(escaped), []string{space, "/short"}); err != nil {
-		t.Errorf("escaped/short mount point = %v", err)
+	if err := CheckMountPoints([]byte(escaped), []string{space}); err != nil {
+		t.Errorf("escaped mount point = %v", err)
+	}
+	if err := CheckMountPoints([]byte(escaped), []string{"/short"}); err == nil {
+		t.Error("malformed line without options treated as a mount point")
 	}
 	if err := CheckReadOnlyMounts([]byte(escaped), []string{"/short"}); err == nil {
-		t.Error("line without options treated as read-only")
+		t.Error("malformed line treated as read-only")
 	}
-	if err := CheckDetached([]byte(escaped), []string{space, "/short"}); err == nil || !strings.Contains(err.Error(), space) && !strings.Contains(err.Error(), "/short") {
-		t.Errorf("detached escaped/short target = %v, want mounted error", err)
+	if err := CheckDetached([]byte(escaped), []string{space}); err == nil || !strings.Contains(err.Error(), space) {
+		t.Errorf("detached escaped target = %v, want mounted error", err)
+	}
+	if err := CheckDetached([]byte(escaped), []string{"/short"}); err == nil || !strings.Contains(err.Error(), "/short") {
+		t.Errorf("detached malformed target = %v, want mounted error", err)
 	}
 	if err := CheckDetached([]byte(escaped), []string{"/rwmode"}); err == nil || !strings.Contains(err.Error(), "/rwmode") {
 		t.Errorf("detached rw target = %v, want mounted error", err)
 	}
 	if err := CheckDetached([]byte(escaped), []string{"/missing"}); err != nil {
 		t.Errorf("missing detached target = %v, want nil", err)
+	}
+}
+
+// Bind owns its SRC:DST encoding: a colon in either field cannot round-trip,
+// and ParseBindFrom delegates to Validate instead of duplicating its checks.
+func TestBindValidateAndParse(t *testing.T) {
+	for name, b := range map[string]Bind{
+		"colon in src": {Src: "/a:b", Dst: "/x"},
+		"colon in dst": {Src: "/a", Dst: "/x:y"},
+		"empty src":    {Dst: "/x"},
+		"relative":     {Src: "a", Dst: "/x"},
+	} {
+		if err := b.Validate("ro-bind-from"); err == nil {
+			t.Errorf("%s: Validate accepted %+v", name, b)
+		}
+	}
+	good := Bind{Src: "/a", Dst: "/x"}
+	if err := good.Validate("ro-bind-from"); err != nil {
+		t.Errorf("Validate(%+v) = %v", good, err)
+	}
+	if got := good.String(); got != "/a:/x" {
+		t.Errorf("String = %q, want /a:/x", got)
+	}
+	if b, err := ParseBindFrom("ro-bind-from", good.String()); err != nil || b != good {
+		t.Errorf("ParseBindFrom round trip = %+v, %v; want %+v", b, err, good)
+	}
+	if _, err := ParseBindFrom("ro-bind-from", "/a:/x:/b"); err == nil || !strings.Contains(err.Error(), ":") {
+		t.Errorf("extra colon = %v, want refusal", err)
+	}
+	for _, bad := range []string{"/a", ":/x", "/a:", "a:/x"} {
+		if _, err := ParseBindFrom("bind-from", bad); err == nil {
+			t.Errorf("ParseBindFrom(%q) accepted", bad)
+		}
 	}
 }
 

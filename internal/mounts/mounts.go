@@ -11,7 +11,6 @@ import (
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/fspath"
-	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 // Mount is one -v argument or Apple host-directory bind.
@@ -71,14 +70,16 @@ func NormalizeForHash(ms []Mount) []Mount {
 
 // Input is everything the plan depends on.
 type Input struct {
-	Root       string    // the mounted tree, a real path: the project root, or the worktree
-	Deny       []string  // existing deny-list paths under Root, relative (ResolveDeny)
-	Worktree   *GitMount // worktree mode: the main .git and its openings
-	ID         string    // project ID
-	Home       string    // $HOME, also the home volume mount point
-	Binary     string    // staged agent-sandbox binary (selfbin.Stage)
-	Config     config.Config
-	VolumesDir string // if non-empty, back volumes with host dirs under it (Apple; spec 3.5)
+	Root     string    // the mounted tree, a real path: the project root, or the worktree
+	Deny     []string  // existing deny-list paths under Root, relative (ResolveDeny)
+	Worktree *GitMount // worktree mode: the main .git and its openings
+	ID       string    // project ID
+	Home     string    // $HOME, also the home volume mount point
+	Binary   string    // staged agent-sandbox binary (selfbin.Stage)
+	Config   config.Config
+	// HostVolumeDir, if set, returns the host directory backing a volume
+	// (Apple; spec 3.5); nil keeps named runtime volumes (Linux).
+	HostVolumeDir func(projectID, suffix string) (string, error)
 }
 
 // GitMount describes the main repository's .git in worktree mode.
@@ -141,8 +142,8 @@ func Build(in Input) (Plan, error) {
 		name := VolumeName(in.ID, suffix)
 		v := Volume{Name: name, Home: home}
 		m := Mount{Src: name, Dst: dst, Volume: true}
-		if in.VolumesDir != "" {
-			dir, err := volstore.VolumeDir(in.VolumesDir, in.ID, suffix)
+		if in.HostVolumeDir != nil {
+			dir, err := in.HostVolumeDir(in.ID, suffix)
 			if err != nil {
 				return err
 			}
@@ -167,12 +168,45 @@ func Build(in Input) (Plan, error) {
 	return p, nil
 }
 
+// DeepestCover returns the deepest mount in ms whose destination strictly
+// contains dst, skipping the mount at index skip and (if skipBinary) the
+// staged binary mount. best is -1 if none covers dst. If two mounts tie at
+// the deepest destination length, tie is the second index; tie is -1
+// otherwise. Callers choose their ambiguity policy explicitly.
+func DeepestCover(ms []Mount, dst string, skip int, skipBinary bool) (best, tie int) {
+	best, tie = -1, -1
+	for j, o := range ms {
+		if j == skip || o.Dst == dst || !fspath.Within(dst, o.Dst) {
+			continue
+		}
+		if skipBinary && o.Dst == BinaryPath {
+			continue
+		}
+		switch {
+		case best < 0 || len(o.Dst) > len(ms[best].Dst):
+			best, tie = j, -1
+		case len(o.Dst) == len(ms[best].Dst):
+			if tie < 0 {
+				tie = j
+			}
+		}
+	}
+	return best, tie
+}
+
 // OverlayAncestors returns every guest ancestor directory of a read-only
 // overlay under a writable host bind or host-backed volume that must be made
-// a mountpoint (spec 4.1, 12.3, 12.4). Apple container applies them as
-// recursive self-binds inside the guest in _init, where PID 1 still has
-// CAP_SYS_ADMIN. Runtime named volumes are skipped (Linux containers drop
-// CAP_SYS_ADMIN and those paths live only inside the session-owned volume).
+// a mountpoint (spec 4.1, 12.3, 12.4). It walks the whole chain of mounts
+// covering the overlay, outermost first: each segment between consecutive
+// covering mounts is governed by its outer mount, so a directory between two
+// covering mounts is locked too (renaming it would move the inner mount and
+// the overlay away). Only Apple lowering calls it; _init applies the locks as
+// recursive self-binds in the guest, where PID 1 still has CAP_SYS_ADMIN.
+// Segments under the sandbox-private host-backed home/cache volumes are
+// locked defensively: that stabilizes the guest mount points but protects no
+// host file, since those directories are the sandbox's own state. Runtime
+// named volumes are refused by Apple lowering before this runs, so the skip
+// is only for direct callers of this pure helper.
 func OverlayAncestors(ms []Mount) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -180,49 +214,68 @@ func OverlayAncestors(ms []Mount) []string {
 		if !m.RO || m.Volume {
 			continue
 		}
-		best := -1
-		for j, o := range ms {
-			if j == i || o.Dst == m.Dst || !fspath.Within(m.Dst, o.Dst) {
+		covers := coveringMounts(ms, m.Dst, i)
+		for k, p := range covers {
+			// A read-only governor already protects its segment, and a
+			// runtime named volume has no host directory to lock (Apple
+			// lowering refuses those; kept for direct callers).
+			if p.RO || p.Volume {
 				continue
 			}
-			if best < 0 || len(o.Dst) > len(ms[best].Dst) {
-				best = j
+			end := m.Dst
+			if k+1 < len(covers) {
+				end = covers[k+1].Dst
 			}
-		}
-		if best < 0 {
-			continue
-		}
-		p := ms[best]
-		if p.RO {
-			continue
-		}
-		if p.Volume {
-			continue
-		}
-		rel := strings.TrimPrefix(strings.TrimPrefix(m.Dst, p.Dst), "/")
-		comps := strings.Split(rel, "/")
-		cur := p.Dst
-		for k := 1; k < len(comps); k++ {
-			if comps[k-1] == "" {
-				continue
-			}
-			cur = filepath.Join(cur, comps[k-1])
-			occupied := false
-			for _, o := range ms {
-				if o.Dst == cur {
-					occupied = true
-					break
-				}
-			}
-			if occupied || seen[cur] {
-				continue
-			}
-			seen[cur] = true
-			out = append(out, cur)
+			addMissingAncestors(ms, p.Dst, end, seen, &out)
 		}
 	}
 	slices.Sort(out)
 	return out
+}
+
+// coveringMounts returns the mounts in ms that strictly contain dst, except
+// the one at index skip, outermost first: by destination depth, then plan
+// order. Duplicate destinations are ambiguous; the first in plan order is
+// kept, matching DeepestCover's tie policy (verifyAppleMountTargets refuses
+// to start for an ambiguous nested directory destination).
+func coveringMounts(ms []Mount, dst string, skip int) []Mount {
+	seen := map[string]bool{}
+	var out []Mount
+	for j, o := range ms {
+		if j == skip || o.Dst == dst || !fspath.Within(dst, o.Dst) || seen[o.Dst] {
+			continue
+		}
+		seen[o.Dst] = true
+		out = append(out, o)
+	}
+	slices.SortStableFunc(out, func(a, b Mount) int { return len(a.Dst) - len(b.Dst) })
+	return out
+}
+
+// addMissingAncestors adds every directory strictly between from and to that
+// is not already a mountpoint (or recorded in seen).
+func addMissingAncestors(ms []Mount, from, to string, seen map[string]bool, out *[]string) {
+	rel := strings.TrimPrefix(strings.TrimPrefix(to, from), "/")
+	comps := strings.Split(rel, "/")
+	cur := from
+	for k := 1; k < len(comps); k++ {
+		if comps[k-1] == "" {
+			continue
+		}
+		cur = filepath.Join(cur, comps[k-1])
+		occupied := false
+		for _, o := range ms {
+			if o.Dst == cur {
+				occupied = true
+				break
+			}
+		}
+		if occupied || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		*out = append(*out, cur)
+	}
 }
 
 // ProvidedInPlace reports whether the guest path m.Dst is served by a host
@@ -235,18 +288,8 @@ func OverlayAncestors(ms []Mount) []string {
 // staged, which is always safe. Equal destinations are ambiguous and staged.
 // skip is the index of m in ms.
 func ProvidedInPlace(m Mount, ms []Mount, skip int) bool {
-	best := -1
-	for i, o := range ms {
-		if i == skip || o.Dst == BinaryPath || o.Dst == m.Dst || !fspath.Within(m.Dst, o.Dst) {
-			continue
-		}
-		if best < 0 || len(o.Dst) > len(ms[best].Dst) {
-			best = i
-		} else if len(o.Dst) == len(ms[best].Dst) {
-			return false
-		}
-	}
-	if best < 0 || ms[best].Volume || ms[best].HostVolume {
+	best, tie := DeepestCover(ms, m.Dst, skip, true)
+	if best < 0 || tie >= 0 || ms[best].Volume || ms[best].HostVolume {
 		return false
 	}
 	p := ms[best]

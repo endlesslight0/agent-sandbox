@@ -231,8 +231,16 @@ func Make(inv Inventory, o Options) Plan {
 				continue
 			}
 			id := stagedProjectID(name, roots, o.ProjectID)
-			if o.Scope != ScopeAll && !selected(id) {
-				continue
+			switch o.Scope {
+			case ScopeProject:
+				if !stagedForProject(name, o.ProjectID) {
+					continue
+				}
+			case ScopeOrphaned:
+				// Staged copies are useless without their container, so any
+				// entry whose container is absent is orphaned regardless of
+				// whether its owning project root still exists.
+			case ScopeAll:
 			}
 			p.Remove = append(p.Remove, item(Staged, name, name, id))
 		}
@@ -415,8 +423,7 @@ func stagedProjectID(name string, roots map[string]string, current string) strin
 		if id == "" || len(id) <= len(best) {
 			return
 		}
-		rest, ok := strings.CutPrefix(name, "asb-"+id+"-")
-		if ok && project.ValidateName(rest) == nil {
+		if stagedForProject(name, id) {
 			best = id
 		}
 	}
@@ -425,6 +432,17 @@ func stagedProjectID(name string, roots map[string]string, current string) strin
 		try(id)
 	}
 	return best
+}
+
+// stagedForProject reports whether a staged-copy container name belongs to
+// projectID. Staged copies are named after their container (project.ContainerName);
+// this naming check is only used to scope an explicit project prune.
+func stagedForProject(name, projectID string) bool {
+	if projectID == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(name, "asb-"+projectID+"-")
+	return ok && project.ValidateName(rest) == nil
 }
 
 // stopped reports whether a container in this state runs nothing, so

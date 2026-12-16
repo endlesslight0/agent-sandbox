@@ -50,7 +50,9 @@ func sessionsMain(procDir string, self int, out io.Writer) int {
 			return true
 		}
 		// PID 1 and the allowlist proxy are not sessions. The proxy runs as
-		// ProxyID; PID 1 is excluded by CountSessions itself.
+		// ProxyID, and processes that arrived at nobody (NobodyID) are
+		// excluded too, matching podman's SessionCount; PID 1 is excluded
+		// by pid in CountSessions itself.
 		uid, ok := ProcUID(procDir, pid)
 		return ok && (uid == ProxyID || uid == NobodyID)
 	})
@@ -70,22 +72,23 @@ func ProcUID(procDir string, pid int) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		v, ok := strings.CutPrefix(line, "Uid:")
-		if !ok {
-			continue
-		}
-		f := strings.Fields(v)
-		if len(f) == 0 {
-			return 0, false
-		}
-		uid, err := strconv.Atoi(f[0])
-		if err != nil {
-			return 0, false
-		}
-		return uid, true
+	status, err := parseProcStatus(b)
+	if err != nil {
+		return 0, false
 	}
-	return 0, false
+	v, ok := status.value("Uid")
+	if !ok {
+		return 0, false
+	}
+	f := strings.Fields(v)
+	if len(f) == 0 {
+		return 0, false
+	}
+	uid, err := strconv.Atoi(f[0])
+	if err != nil {
+		return 0, false
+	}
+	return uid, true
 }
 
 // procState returns the state letter from /proc/<pid>/stat.

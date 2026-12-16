@@ -51,13 +51,13 @@ type Options struct {
 	// container cannot mount single files from the host, so _init binds
 	// them after nftables and before the privilege drop (spec 4.2, 12.3, 12.4).
 	RoBinds    []string // paths remounted read-only in place
-	RoBindFrom []string // "SRC:DST" staged files bound over DST
+	RoBindFrom []Bind   // staged files bound over Dst
 	// BindFrom are read-write file mounts (Apple container): files in a
-	// shared parent directory bound over DST, applied before the read-only
+	// shared parent directory bound over Dst, applied before the read-only
 	// overlays so those win where they overlap. Detach are those shared
 	// directories (under SharesDir), unmounted right after the binds so
 	// sessions see the files and not their siblings.
-	BindFrom []string // "SRC:DST"
+	BindFrom []Bind
 	Detach   []string
 	// LockAncestors are guest directories that must be mountpoints so a
 	// read-only overlay's parent directory cannot be renamed to move the
@@ -115,13 +115,13 @@ func (o Options) Validate() error {
 			return fmt.Errorf("--ro-bind %q: path must be absolute", p)
 		}
 	}
-	for _, s := range o.RoBindFrom {
-		if _, _, err := SplitBindFrom("ro-bind-from", s); err != nil {
+	for _, b := range o.RoBindFrom {
+		if err := b.Validate("ro-bind-from"); err != nil {
 			return err
 		}
 	}
-	for _, s := range o.BindFrom {
-		if _, _, err := SplitBindFrom("bind-from", s); err != nil {
+	for _, b := range o.BindFrom {
+		if err := b.Validate("bind-from"); err != nil {
 			return err
 		}
 	}

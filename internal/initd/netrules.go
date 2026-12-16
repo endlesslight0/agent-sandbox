@@ -232,6 +232,7 @@ func normalize(p netip.Prefix) netip.Prefix {
 	return p.Masked()
 }
 
+// prefixMask returns a byte mask with the first bits bits set.
 func prefixMask(bits, n int) []byte {
 	m := make([]byte, n)
 	for i := range m {

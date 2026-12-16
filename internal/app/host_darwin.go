@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
@@ -45,8 +44,8 @@ func (e *env) stageBinaryOptions(ctx context.Context) []selfbin.StageOptions {
 // lockBinStage serializes selfbin staging/pruning with container creation on
 // macOS so a concurrent start cannot prune a staged directory another
 // invocation is about to reference in `container run` (spec 3.1, 12.3).
-func (e *env) lockBinStage() (func(), error) {
-	return flock.Lock(filepath.Join(e.paths.DataDir, "bin-stage.lock"))
+func (e *env) lockBinStage(ctx context.Context) (func(), error) {
+	return flock.LockContext(ctx, filepath.Join(e.paths.DataDir, "bin-stage.lock"))
 }
 
 // buildRun builds the Apple container run and exec argv.
@@ -106,10 +105,8 @@ func (e *env) buildRun(rs *runState) error {
 	rs.runArgv, rs.cfgHash = lowered.Args, lowered.Hash
 	rs.guestOverlaid = slices.Clone(binds.Ro)
 	// Every mount destination counts, as podman lists them all on Linux.
-	for _, rf := range slices.Concat(binds.RoFrom, binds.RwFrom) {
-		if _, dst, ok := strings.Cut(rf, ":"); ok {
-			rs.guestOverlaid = append(rs.guestOverlaid, dst)
-		}
+	for _, b := range slices.Concat(binds.RoFrom, binds.RwFrom) {
+		rs.guestOverlaid = append(rs.guestOverlaid, b.Dst)
 	}
 	// Apple container starts exec processes without a passwd entry for the
 	// host uid, so HOME would be "/" (verified). The home volume is mounted

@@ -30,7 +30,7 @@ func (e *env) stageBinaryOptions(context.Context) []selfbin.StageOptions { retur
 
 // lockBinStage is a no-op on Linux: a running sandbox's single-file bind
 // mount keeps the old binary inode after the staged path is pruned.
-func (e *env) lockBinStage() (func(), error) { return func() {}, nil }
+func (e *env) lockBinStage(context.Context) (func(), error) { return func() {}, nil }
 
 // buildRun builds the podman run and exec argv.
 func (e *env) buildRun(rs *runState) error {

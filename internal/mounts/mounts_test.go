@@ -7,7 +7,14 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
+
+func volumeDirFunc(root string) func(string, string) (string, error) {
+	return func(projectID, suffix string) (string, error) {
+		return volstore.VolumeDir(root, projectID, suffix)
+	}
+}
 
 func TestArg(t *testing.T) {
 	for m, want := range map[Mount]string{
@@ -66,7 +73,7 @@ func TestBuildHostVolumes(t *testing.T) {
 	p, err := Build(Input{
 		Root: "/Users/u/src/proj", Deny: []string{".git"}, ID: "proj-1a2b3c4d",
 		Home: "/Users/u", Binary: "/Users/u/.local/share/agent-sandbox/bin/0123/agent-sandbox",
-		Config: cfg, VolumesDir: volRoot,
+		Config: cfg, HostVolumeDir: volumeDirFunc(volRoot),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +114,7 @@ func TestBuildHostVolumes(t *testing.T) {
 	// Unsafe project IDs are refused rather than turned into paths.
 	if _, err := Build(Input{
 		Root: "/Users/u/src/proj", ID: "../escape", Home: "/Users/u", Binary: "/b",
-		Config: config.Defaults(), VolumesDir: volRoot,
+		Config: config.Defaults(), HostVolumeDir: volumeDirFunc(volRoot),
 	}); err == nil {
 		t.Error("unsafe project ID accepted in host volume plan")
 	}
@@ -223,6 +230,60 @@ func TestOverlayAncestors(t *testing.T) {
 	}
 }
 
+// Every segment of the covering-mount chain is locked when its outer mount is
+// a writable host bind or host-backed volume: a non-mountpoint directory
+// between two covering mounts is renameable too. A read-only intermediate
+// cover adds no locks under it, and the runtime named-volume case stays as a
+// defensive unit test for direct callers (Apple lowering refuses runtime
+// named volumes before OverlayAncestors runs).
+func TestOverlayAncestorsNestedMounts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ms   []Mount
+		want []string
+	}{
+		"writable outer and inner": {
+			ms: []Mount{
+				{Src: "/host/data", Dst: "/mnt/data"},
+				{Src: "/host/data/x/B", Dst: "/mnt/data/x/B"},
+				{Src: "/host/data/x/B/.git", Dst: "/mnt/data/x/B/.git", RO: true},
+			},
+			want: []string{"/mnt/data/x"},
+		},
+		"host volume outer": {
+			ms: []Mount{
+				{Src: "/vols/p/home", Dst: "/home/u", HostVolume: true},
+				{Src: "/host/data/x/B", Dst: "/home/u/x/B"},
+				{Src: "/host/data/x/B/.git", Dst: "/home/u/x/B/.git", RO: true},
+			},
+			want: []string{"/home/u/x"},
+		},
+		"read-only intermediate": {
+			ms: []Mount{
+				{Src: "/host/data", Dst: "/mnt/data"},
+				{Src: "/host/data/x", Dst: "/mnt/data/x", RO: true},
+				{Src: "/host/data/x/y/B", Dst: "/mnt/data/x/y/B"},
+				{Src: "/host/data/x/y/B/.git", Dst: "/mnt/data/x/y/B/.git", RO: true},
+			},
+			want: nil,
+		},
+		"named volume intermediate": {
+			ms: []Mount{
+				{Src: "/host/data", Dst: "/mnt/data"},
+				{Src: "asb-p-cache", Dst: "/mnt/data/x", Volume: true},
+				{Src: "/host/data/x/y/B", Dst: "/mnt/data/x/y/B"},
+				{Src: "/host/data/x/y/B/.git", Dst: "/mnt/data/x/y/B/.git", RO: true},
+			},
+			want: nil,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := OverlayAncestors(tc.ms); !slices.Equal(got, tc.want) {
+				t.Errorf("OverlayAncestors = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // A read-only overlay under a host-backed volume (for example ~/.kube/config
 // under the home volume) gets its missing ancestor locked inside the guest.
 func TestOverlayAncestorsHostVolume(t *testing.T) {
@@ -232,7 +293,7 @@ func TestOverlayAncestorsHostVolume(t *testing.T) {
 	}
 	p, err := Build(Input{
 		Root: "/p", ID: "p-1", Home: "/home/u", Binary: "/b",
-		Config: cfg, VolumesDir: "/vols",
+		Config: cfg, HostVolumeDir: volumeDirFunc("/vols"),
 	})
 	if err != nil {
 		t.Fatal(err)

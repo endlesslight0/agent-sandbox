@@ -495,9 +495,12 @@ func TestMakeOrphanedStagedCopies(t *testing.T) {
 			remove: []string{"container asb-" + live + "-dev", "staged asb-" + live + "-killed"},
 		},
 		{
-			name:   "orphaned",
-			opts:   Options{Kinds: Kinds{Containers: true}, Scope: ScopeOrphaned},
-			remove: []string{"container asb-" + gone + "-default", "staged asb-" + gone + "-x"},
+			name: "orphaned",
+			opts: Options{Kinds: Kinds{Containers: true}, Scope: ScopeOrphaned},
+			remove: []string{
+				"container asb-" + gone + "-default",
+				"staged asb-" + gone + "-x", "staged asb-" + live + "-killed", "staged asb-unknown-0badc0de-y",
+			},
 		},
 		{
 			name: "all projects",

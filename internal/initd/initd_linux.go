@@ -39,14 +39,7 @@ func (o *Options) defaults() {
 // Main runs PID 1 and returns its exit code. Messages go to log, which ends
 // up in the engine's logs.
 func Main(o Options, log io.Writer) int {
-	code := run(o, log)
-	if o.Profile == "vmnet" {
-		// Apple container's CLI does not report the exit code; this last
-		// line does (ExitMarker). Podman reports it, so Linux logs are
-		// unchanged.
-		fmt.Fprintln(log, FormatExit(code))
-	}
-	return code
+	return finish(o.Profile, run(o, log), log)
 }
 
 func run(o Options, log io.Writer) int {
@@ -79,7 +72,7 @@ func setup(o Options, log io.Writer) (int, error) {
 	if err := o.Validate(); err != nil {
 		return 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(o.ReadyFile), 0o755); err != nil {
+	if err := ensureReadyDir(filepath.Dir(o.ReadyFile)); err != nil {
 		return 0, err
 	}
 	ready, err := os.OpenFile(o.ReadyFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
@@ -204,7 +197,7 @@ func startProxy(o Options) (int, error) {
 		// state, not PID 1's.
 		st, err := os.ReadFile(filepath.Join(o.ProcDir, strconv.Itoa(p.Pid), "status"))
 		if err == nil {
-			err = CheckUnprivileged(st, ProxyID)
+			err = CheckUnprivileged(st, ProxyID, ProxyID)
 		}
 		if err != nil {
 			_ = p.Kill()
@@ -231,8 +224,18 @@ func startProxy(o Options) (int, error) {
 	}
 }
 
+// sessionExcluder reports whether pid is not a session: the allowlist proxy
+// and the nobody-uid probes the Apple engine runs (`_ready`, `_sessions`),
+// matching podman's SessionCount. Counting a probe would reset the idle
+// timer and keep a sandbox without real sessions alive.
+func sessionExcluder(procDir string) func(pid int) bool {
+	return func(pid int) bool {
+		uid, ok := ProcUID(procDir, pid)
+		return ok && (uid == ProxyID || uid == NobodyID)
+	}
+}
+
 func supervise(o Options, proxyPID int, sigs <-chan os.Signal, log io.Writer) int {
-	isProxy := func(pid int) bool { return proxyPID != 0 && pid == proxyPID }
 	tick := time.NewTicker(o.Interval)
 	defer tick.Stop()
 	idle := idleTracker{timeout: o.Idle, lastActive: time.Now()}
@@ -253,7 +256,7 @@ func supervise(o Options, proxyPID int, sigs <-chan os.Signal, log io.Writer) in
 				fmt.Fprintln(log, "agent-sandbox _init: the proxy exited, exiting")
 				return 1
 			}
-			n, err := CountSessions(o.ProcDir, isProxy)
+			n, err := CountSessions(o.ProcDir, sessionExcluder(o.ProcDir))
 			if err != nil {
 				// Keep running: a scan error must not end live sessions.
 				fmt.Fprintf(log, "agent-sandbox _init: scanning sessions: %v\n", err)
@@ -313,4 +316,22 @@ func reap(proxyPID int) bool {
 			proxyDied = true
 		}
 	}
+}
+
+// ensureReadyDir creates the ready file's directory and makes it
+// world-searchable: the readiness probe runs as nobody (spec 4.2) and must
+// traverse it, whatever the container's umask. A non-directory (including a
+// symlink) is refused instead of chmod'ing through it.
+func ensureReadyDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	return os.Chmod(dir, 0o755)
 }

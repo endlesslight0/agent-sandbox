@@ -16,6 +16,7 @@ import (
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/sandbox"
@@ -101,8 +102,8 @@ type RunArgs struct {
 // directories' mounts, removed once the files are bound (spec 12.3, 12.4).
 type GuestBinds struct {
 	Ro     []string
-	RoFrom []string // "src:dst"
-	RwFrom []string // "src:dst"
+	RoFrom []initd.Bind
+	RwFrom []initd.Bind
 	Detach []string
 	// Lock are ancestor directories of read-only overlays that _init makes
 	// recursive self-bind mountpoints, so renaming a parent cannot move an
@@ -164,10 +165,10 @@ type loweredMounts struct {
 func lowerMounts(in Input) (loweredMounts, error) {
 	var lm loweredMounts
 	if in.Stat == nil {
-		return lm, fmt.Errorf("Lower needs a Stat callback")
+		return lm, fmt.Errorf("lowering needs a Stat callback")
 	}
 	if in.Resolve == nil {
-		return lm, fmt.Errorf("Lower needs a Resolve callback")
+		return lm, fmt.Errorf("lowering needs a Resolve callback")
 	}
 	if len(in.Plan.Mounts) == 0 {
 		return lm, fmt.Errorf("the mount plan is empty")
@@ -183,6 +184,16 @@ func lowerMounts(in Input) (loweredMounts, error) {
 	staged := 0
 	shares := map[string]string{} // shared parent directory -> guest target
 	for i, m := range in.Plan.Mounts {
+		// Apple's lowering has no read-only form for runtime volumes
+		// (named or host-backed): refuse fail-closed instead of silently
+		// mounting them writable.
+		if m.RO && (m.HostVolume || m.Volume) {
+			kind := "host volume"
+			if m.Volume {
+				kind = "volume"
+			}
+			return lm, fmt.Errorf("%s mount %s -> %s cannot be read-only", kind, m.Src, m.Dst)
+		}
 		switch {
 		case m.Dst == mounts.BinaryPath:
 			// The staged binary is a file, which Apple cannot mount. Mount
@@ -204,9 +215,6 @@ func lowerMounts(in Input) (loweredMounts, error) {
 		case m.HostVolume:
 			// Home and cache state are host directories on Apple container,
 			// shared by every sandbox VM of a project (spec 3.5, 12.3).
-			if m.RO {
-				return lm, fmt.Errorf("host volume mount %s -> %s cannot be read-only", m.Src, m.Dst)
-			}
 			if err := checkHostVolumeSource(in, m.Src); err != nil {
 				return lm, err
 			}
@@ -216,11 +224,10 @@ func lowerMounts(in Input) (loweredMounts, error) {
 			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: m.Src, Type: SourceDirectory})
 			push("--mount", "type=bind,source="+m.Src+",target="+m.Dst)
 		case m.Volume:
-			// -v splits at ':' and reads what follows the second as options.
-			if strings.Contains(m.Src+m.Dst, ":") {
-				return lm, fmt.Errorf("volume %s -> %s contains ':', which Apple container's -v syntax cannot express", m.Src, m.Dst)
-			}
-			push("-v", m.Src+":"+m.Dst)
+			// Apple plans always use HostVolume for home/cache state; reject
+			// a raw named runtime volume mount fail-closed rather than
+			// lowering a `-v name:dst` form without read-only support.
+			return lm, fmt.Errorf("runtime named volume mount %s -> %s is not supported by Apple container", m.Src, m.Dst)
 		default:
 			if err := checkSource(in, m.Src); err != nil {
 				return lm, err
@@ -253,7 +260,7 @@ func lowerMounts(in Input) (loweredMounts, error) {
 					lm.binds.RwFrom = append(lm.binds.RwFrom, bind)
 					continue
 				}
-				dir := filepath.Join(in.DataDir, "staged", in.Container, strconv.Itoa(staged))
+				dir := filepath.Join(engine.StagedDir(in.DataDir, in.Container), strconv.Itoa(staged))
 				base := filepath.Base(m.Src)
 				target := "/run/asb-files/" + strconv.Itoa(staged)
 				if err := checkMountPath(dir, target); err != nil {
@@ -261,9 +268,6 @@ func lowerMounts(in Input) (loweredMounts, error) {
 				}
 				if err := checkMountPath(base, m.Dst); err != nil {
 					return lm, err
-				}
-				if strings.ContainsAny(target, ":") || strings.ContainsAny(base, ":") || strings.ContainsAny(m.Dst, ":") {
-					return lm, fmt.Errorf("a guest file bind cannot express %s:%s", target+"/"+base, m.Dst)
 				}
 				// _init runs inside the guest, where the staged directory is
 				// at target, not at its host path. It is a read-only runtime
@@ -273,7 +277,7 @@ func lowerMounts(in Input) (loweredMounts, error) {
 				lm.binds.RoRuntime = append(lm.binds.RoRuntime, target)
 				path := filepath.Join(dir, base)
 				lm.staged = append(lm.staged, Staged{Src: m.Src, Path: path})
-				lm.binds.RoFrom = append(lm.binds.RoFrom, target+"/"+base+":"+m.Dst)
+				lm.binds.RoFrom = append(lm.binds.RoFrom, initd.Bind{Src: target + "/" + base, Dst: m.Dst})
 				staged++
 				continue
 			}
@@ -309,7 +313,9 @@ func runArgs(in Input, l map[string]string, image string, mountArgs, command []s
 		"--network", in.Container,
 	)
 	args = append(args, mountArgs...)
-	args = append(args, image)
+	if image != "" {
+		args = append(args, image)
+	}
 	return append(args, command...)
 }
 
@@ -322,7 +328,7 @@ func runArgs(in Input, l map[string]string, image string, mountArgs, command []s
 func policyHash(args []string, staged []Staged) string {
 	h := sha256.New()
 	for _, a := range args {
-		if a == "" || strings.HasPrefix(a, "--host-addr=") {
+		if strings.HasPrefix(a, "--host-addr=") {
 			continue
 		}
 		h.Write([]byte(a))
@@ -376,13 +382,16 @@ func checkHostVolumeSource(in Input, src string) error {
 	return nil
 }
 
-// checkMountPath refuses what Apple's --mount parser would split or
-// misinterpret (',' or '='), instead of mounting something else than intended.
-// Config validation already refuses '=' in mount paths on macOS; lowering
-// keeps this fail-closed check for callers that bypass validation.
+// checkMountPath refuses characters that would split or misinterpret an
+// Apple mount path, instead of mounting something else than intended:
+// ',' and '=' for --mount, and ':' for _init's guest SRC:DST file-bind
+// encoding. It deliberately mirrors the config mount-path check
+// (config.checkMountPathChars) and project.CheckRoot and applies to every
+// Apple --mount path, internal ones included, as fail-closed
+// defense-in-depth for callers that bypass validation.
 func checkMountPath(src, dst string) error {
-	if strings.ContainsAny(src, ",=") || strings.ContainsAny(dst, ",=") {
-		return fmt.Errorf("mount %s -> %s contains ',' or '=', which Apple container's --mount syntax cannot express", src, dst)
+	if fspath.MountPathBadChars(src, "darwin") != "" || fspath.MountPathBadChars(dst, "darwin") != "" {
+		return fmt.Errorf("mount %s -> %s contains ',', '=' or ':', which Apple container's --mount or _init's SRC:DST syntax cannot express", src, dst)
 	}
 	return nil
 }
@@ -415,15 +424,12 @@ func ExecArgs(in sandbox.ExecInput) []string {
 		"--gid", strconv.Itoa(in.GID),
 		"--workdir", in.Workdir,
 	)
-	envArgs := sandbox.SessionEnvArgs(in.Env)
-	args = append(args, envArgs...)
-	emitted := map[string]bool{}
-	for i := 0; i+1 < len(envArgs); i += 2 {
-		if envArgs[i] != "--env" {
-			continue
-		}
-		if key, _, _ := strings.Cut(envArgs[i+1], "="); key != "" {
-			emitted[key] = true
+	entries := sandbox.SessionEnvEntries(in.Env)
+	emitted := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		args = append(args, "--env", e.Arg())
+		if e.Key != "" {
+			emitted[e.Key] = true
 		}
 	}
 	for _, name := range in.SecretNames {
@@ -475,55 +481,6 @@ func CopyVolumeArgs(volume, dir, image string, l ...map[string]string) ([]string
 	return append(args, image, "sh", "-c", cmd), nil
 }
 
-// VolumeInitArgs returns the one-shot `container run` that initializes a
-// fresh volume: writes the marker last and gives the volume to the session
-// user. An already-initialized volume (marker present) exits immediately, so
-// existing volumes from earlier versions keep working and an interrupted
-// init is retried on the next start. existing mounts an existing volume
-// without copying the seed or recursively chowning existing files, restoring
-// only the marker (replacing a symlink/directory marker without following
-// it). Optional label maps become --label flags so leftovers from an
-// interrupted run are findable and prunable.
-//
-// It runs as container root (the default), not as the session uid: Apple's
-// volume images are ext4 and a fresh volume is root-owned, so the session
-// uid cannot create the marker (verified: "Permission denied"). CAP_CHOWN
-// makes the volume the session user's; CAP_DAC_OVERRIDE lets root create the
-// marker after the chown, when the directory belongs to the session user.
-// With a seedDir on a new volume, its contents are copied in before the chown.
-func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, existing bool, l ...map[string]string) ([]string, error) {
-	if err := checkMountPath(seedDir, "/seed"); err != nil {
-		return nil, err
-	}
-	args := []string{"run", "--rm"}
-	for _, m := range l {
-		args = append(args, labels.Args(m)...)
-	}
-	args = append(args,
-		"--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
-		"--network", "none",
-		"-v", volume+":/v",
-	)
-	owner := strconv.Itoa(uid) + ":" + strconv.Itoa(gid)
-	cmd := "set -e\nif [ -f /v/" + engine.VolumeMarker + " ] && [ ! -L /v/" + engine.VolumeMarker + " ]; then exit 0; fi\n"
-	if !existing && seedDir != "" {
-		args = append(args, "--mount", "type=bind,source="+seedDir+",target=/seed,readonly")
-		cmd += "cp -R --preserve=mode,timestamps /seed/. /v/\n"
-	}
-	if existing {
-		// Repair only the marker; existing files keep their ownership.
-		cmd += "rm -rf /v/" + engine.VolumeMarker + "\n" +
-			"touch /v/" + engine.VolumeMarker + "\n" +
-			"chown " + owner + " /v/" + engine.VolumeMarker + "\n"
-	} else {
-		cmd += "chown -R " + owner + " /v\n" +
-			"rm -rf /v/" + engine.VolumeMarker + "\n" +
-			"touch /v/" + engine.VolumeMarker + "\n" +
-			"chown " + owner + " /v/" + engine.VolumeMarker + "\n"
-	}
-	return append(args, image, "sh", "-c", cmd), nil
-}
-
 // InitCommand is the Apple container's PID 1: the staged binary's _init plus
 // the guest-side read-only binds (spec 12.3, 12.4), the hostname, which
 // Apple's CLI cannot set (podman's --hostname does it on Linux), and the
@@ -537,11 +494,11 @@ func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname,
 	for _, p := range binds.Ro {
 		cmd = append(cmd, "--ro-bind="+p)
 	}
-	for _, p := range binds.RoFrom {
-		cmd = append(cmd, "--ro-bind-from="+p)
+	for _, b := range binds.RoFrom {
+		cmd = append(cmd, "--ro-bind-from="+b.String())
 	}
-	for _, p := range binds.RwFrom {
-		cmd = append(cmd, "--bind-from="+p)
+	for _, b := range binds.RwFrom {
+		cmd = append(cmd, "--bind-from="+b.String())
 	}
 	for _, p := range binds.Detach {
 		cmd = append(cmd, "--detach="+p)
@@ -556,6 +513,9 @@ func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname,
 // container's staging directory first, so stale files from an earlier
 // container with the same name can never be mounted into this one.
 func PrepareStaged(dataDir, container string, staged []Staged) error {
+	if err := engine.CheckStagedName(container); err != nil {
+		return err
+	}
 	root := engine.StagedDir(dataDir, container)
 	if err := os.RemoveAll(root); err != nil {
 		return err
@@ -620,9 +580,9 @@ func PrepareStaged(dataDir, container string, staged []Staged) error {
 // before any session starts: sessions see the file, not its siblings. The VM
 // keeps the share, so config validation only accepts a folder that would pass
 // as a read-write directory mount and contains nothing protected.
-func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, binds *GuestBinds) (string, []string, error) {
+func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, binds *GuestBinds) (initd.Bind, []string, error) {
 	if in.CheckShare == nil {
-		return "", nil, fmt.Errorf("Lower needs a CheckShare callback for read-write file mount %s", m.Src)
+		return initd.Bind{}, nil, fmt.Errorf("lowering needs a CheckShare callback for read-write file mount %s", m.Src)
 	}
 	// m.Src was already validated and resolved during config loading, and
 	// Lower verified Resolve(m.Src) == m.Src above; never resolve again here
@@ -633,24 +593,21 @@ func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, binds *Gues
 	// SRC:DST); refuse what neither it nor --mount can express, as the
 	// staged-file branch does.
 	if err := checkMountPath(base, m.Dst); err != nil {
-		return "", nil, err
+		return initd.Bind{}, nil, err
 	}
-	if strings.Contains(base, ":") || strings.Contains(m.Dst, ":") {
-		return "", nil, fmt.Errorf("a guest file bind cannot express %s:%s", base, m.Dst)
+	if err := in.CheckShare(dir); err != nil {
+		return initd.Bind{}, nil, fmt.Errorf("sharing %s: %w", dir, err)
 	}
 	target, ok := shares[dir]
 	var shareArgs []string
 	if !ok {
-		if err := in.CheckShare(dir); err != nil {
-			return "", nil, fmt.Errorf("sharing %s: %w", dir, err)
-		}
 		target = "/run/asb-shares/" + strconv.Itoa(len(shares))
 		if err := checkMountPath(dir, target); err != nil {
-			return "", nil, err
+			return initd.Bind{}, nil, err
 		}
 		shares[dir] = target
 		shareArgs = []string{"--mount", "type=bind,source=" + dir + ",target=" + target}
 		binds.Detach = append(binds.Detach, target)
 	}
-	return target + "/" + base + ":" + m.Dst, shareArgs, nil
+	return initd.Bind{Src: target + "/" + base, Dst: m.Dst}, shareArgs, nil
 }

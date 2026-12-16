@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1020,5 +1021,28 @@ func TestPruneStaleHostVolumeState(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(unknown, "keep")); err != nil {
 		t.Errorf("prune removed an unknown directory: %v", err)
+	}
+}
+
+// One mount point spelled twice yields one worktree root.
+func TestWorktreeRootsDeduplicates(t *testing.T) {
+	got := worktreeRoots([]string{"/mnt/a", "/mnt/a", "/mnt/b"})
+	want := []string{
+		filepath.Join("/mnt/a", worktree.VolumeDirName),
+		filepath.Join("/mnt/b", worktree.VolumeDirName),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("worktreeRoots = %q, want %q", got, want)
+	}
+}
+
+// On macOS "/" and "/System/Volumes/Data" are one tree through the
+// firmlink, so they must not list a project's worktrees twice.
+func TestWorktreeRootsDeduplicatesFirmlink(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("firmlink aliases are macOS-only")
+	}
+	if got := worktreeRoots([]string{"/", "/System/Volumes/Data"}); len(got) != 1 {
+		t.Errorf("worktreeRoots = %q, want one root", got)
 	}
 }

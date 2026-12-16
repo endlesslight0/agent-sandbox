@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -52,15 +53,26 @@ func main() {
 }
 
 // runWithSignals wires SIGINT/SIGTERM to context cancellation for the main
-// run command, so an interrupted startup ends its ready wait, removes a
-// container it started, and returns context.Canceled instead of dying
-// abruptly and leaving the container and staged copies behind (spec 2.4,
-// 4.2, 12.3). Interactive prompts select on that context. A second signal
-// restores the default disposition and terminates a command that ignores the
-// context. Other user commands (trust, prune, build, ...) and hidden internal
-// commands keep the default signal disposition: _init has its own
-// signal.Notify loop, _proxy must die on SIGTERM so _init notices via
-// SIGCHLD, _session execs and _sessions is a short probe.
+// run command during startup, so an interrupted startup ends its ready wait,
+// removes a container it started, and returns context.Canceled instead of
+// dying abruptly and leaving the container and staged copies behind (spec
+// 2.4, 4.2, 12.3). Interactive prompts select on that context. A second
+// signal during startup restores the default disposition and terminates a
+// command that ignores the context.
+//
+// Once the session starts, app.Run calls RunOptions.OnSession and signals are
+// no longer fatal: they still reach this handler, so they never kill the
+// wrapper, and the wrapper always survives to run the post-session scan
+// (spec 7), which is bounded. The first one still cancels the run context,
+// which only a startup that follows the session (the idle-race retry)
+// observes; that retry calls RunOptions.OnRetry and re-arms the startup
+// handling above. The session handles its signals itself (engine.CLI.Stream
+// forwards SIGTERM/SIGHUP; Ctrl-C reaches it through the terminal).
+//
+// Other user commands (trust, prune, build, ...) and hidden internal commands
+// keep the default signal disposition: _init has its own signal.Notify loop,
+// _proxy must die on SIGTERM so _init notices via SIGCHLD, _session execs,
+// and _sessions and _ready are short probes.
 func runWithSignals(args []string, stderr io.Writer, cmds commands) int {
 	if !usesSignalContext(args) {
 		return runContext(context.Background(), args, stderr, cmds)
@@ -72,25 +84,58 @@ func runWithSignals(args []string, stderr io.Writer, cmds commands) int {
 	defer signal.Stop(sigs)
 	done := make(chan struct{})
 	defer close(done)
+	var inSession atomic.Bool
+	retryArmed := make(chan struct{}, 1)
 	go func() {
-		select {
-		case <-done:
-			return
-		case <-sigs:
-		}
-		cancel()
-		select {
-		case <-done:
-			return
-		case sig := <-sigs:
-			signal.Stop(sigs)
-			signal.Reset(os.Interrupt, syscall.SIGTERM)
-			if s, ok := sig.(syscall.Signal); ok {
-				_ = syscall.Kill(os.Getpid(), s)
+		cancelled := false
+		for {
+			var sig os.Signal
+			select {
+			case <-done:
+				return
+			case <-retryArmed:
+				// The idle-race retry is startup again: first signal
+				// cancels, second terminates.
+				cancelled = false
+				continue
+			case sig = <-sigs:
 			}
-			os.Exit(1)
+			switch {
+			case inSession.Load():
+				// The session owns signals: keep the wrapper alive so the
+				// post-session scan always runs. The first one still cancels
+				// the run context, which only a startup that follows the
+				// session (the idle-race retry) observes.
+				if !cancelled {
+					cancelled = true
+					cancel()
+				}
+			case !cancelled:
+				cancelled = true
+				cancel()
+			default:
+				signal.Stop(sigs)
+				signal.Reset(os.Interrupt, syscall.SIGTERM)
+				if s, ok := sig.(syscall.Signal); ok {
+					_ = syscall.Kill(os.Getpid(), s)
+				}
+				os.Exit(1)
+			}
 		}
 	}()
+	if run := cmds.run; run != nil {
+		cmds.run = func(ctx context.Context, o app.RunOptions) (int, error) {
+			o.OnSession = func() { inSession.Store(true) }
+			o.OnRetry = func() {
+				inSession.Store(false)
+				select {
+				case retryArmed <- struct{}{}:
+				default:
+				}
+			}
+			return run(ctx, o)
+		}
+	}
 	return runContext(ctx, args, stderr, cmds)
 }
 
@@ -101,7 +146,7 @@ func usesSignalContext(args []string) bool {
 	subcommands := map[string]bool{
 		"init": true, "trust": true, "build": true, "status": true,
 		"stop": true, "worktree": true, "prune": true,
-		"_init": true, "_proxy": true, "_session": true, "_sessions": true,
+		"_init": true, "_proxy": true, "_session": true, "_sessions": true, "_ready": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -183,7 +228,7 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	root.AddCommand(
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
-		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newSessionCmd(code, cmds),
+		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newReadyCmd(code), newSessionCmd(code, cmds),
 	)
 	return root
 }
@@ -246,7 +291,7 @@ func newWorktreeCmd(cmds commands) *cobra.Command {
 	}
 	list := &cobra.Command{
 		Use:   "list",
-		Short: "List worktrees: name, branch, commits ahead of HEAD, dirty, running",
+		Short: "List worktrees: name, branch, commits ahead of HEAD, dirty, running, path",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return cmds.worktreeList(cmd.Context(), cmd.OutOrStdout())
@@ -326,33 +371,18 @@ removed, nor anything without agent-sandbox's labels, nor worktrees.`,
 }
 
 // newPID1Cmd is the container's PID 1 (spec 4.2). Hidden: users never run it.
+// Its flags are parsed by initd.MainArgs, not cobra, so every argument error
+// is _init output with the exit marker the Apple wrapper reads (spec 12.4).
 func newPID1Cmd(code *int) *cobra.Command {
-	var o initd.Options
-	cmd := &cobra.Command{
-		Use:    "_init",
-		Hidden: true,
-		Args:   cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			*code = initd.Main(o, cmd.ErrOrStderr())
+	return &cobra.Command{
+		Use:                "_init [flags]",
+		Hidden:             true,
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			*code = initd.MainArgs(args, cmd.ErrOrStderr())
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&o.Network, "network", "", "network mode")
-	cmd.Flags().StringVar(&o.Profile, "net-profile", "", "DNS profile: pasta (Linux) or vmnet (Apple container)")
-	cmd.Flags().DurationVar(&o.Idle, "idle", 0, "exit after this long without a session")
-	cmd.Flags().IntVar(&o.UID, "uid", 0, "host uid the sessions run as")
-	cmd.Flags().StringArrayVar(&o.AllowCIDRs, "allow-cidr", nil, "extra reachable CIDR")
-	cmd.Flags().StringArrayVar(&o.AllowDomains, "allow-domain", nil, "allowlist mode: allowed host")
-	cmd.Flags().StringArrayVar(&o.HostAddrs, "host-addr", nil, "host interface address (addr/bits) to block in restricted rules")
-	cmd.Flags().StringArrayVar(&o.RoBinds, "ro-bind", nil, "guest path remounted read-only before the privilege drop")
-	cmd.Flags().StringArrayVar(&o.RoBindFrom, "ro-bind-from", nil, "SRC:DST, bind a staged read-only file over DST before the privilege drop")
-	cmd.Flags().StringArrayVar(&o.BindFrom, "bind-from", nil, "SRC:DST, bind a read-write file from a shared directory over DST before the privilege drop")
-	cmd.Flags().StringArrayVar(&o.Detach, "detach", nil, "shared directory to unmount once the --bind-from files are bound")
-	cmd.Flags().StringArrayVar(&o.LockAncestors, "lock-ancestor", nil, "guest directory to make a mountpoint so a protected overlay's parent cannot be renamed")
-	cmd.Flags().StringArrayVar(&o.RoRuntime, "ro-runtime", nil, "runtime read-only directory mount target to verify before the privilege drop")
-	cmd.Flags().StringVar(&o.Hostname, "hostname", "", "guest hostname, set before the privilege drop (Apple container)")
-	cmd.Flags().StringVar(&o.VmnetGateway, "vmnet-gateway", "", "gateway of the sandbox's Apple container network, its only DNS forwarder")
-	return cmd
 }
 
 // newSessionCmd is the engine's session shim (spec 4.3, 12.4). It sets
@@ -394,6 +424,21 @@ func newSessionsCmd() *cobra.Command {
 			if code := initd.SessionsMain("/proc", cmd.OutOrStdout()); code != 0 {
 				return errors.New("counting sessions")
 			}
+			return nil
+		},
+	}
+}
+
+// newReadyCmd is the wrapper's readiness probe (spec 4.2): exit 0 once
+// _init's ready file is non-empty. Hidden: the engines run it in the guest as
+// nobody by the staged binary's absolute path.
+func newReadyCmd(code *int) *cobra.Command {
+	return &cobra.Command{
+		Use:    "_ready",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			*code = initd.ReadyMain(initd.ReadyFile, cmd.ErrOrStderr())
 			return nil
 		},
 	}

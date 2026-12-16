@@ -133,3 +133,19 @@ func TestOutputTailIsBounded(t *testing.T) {
 		t.Error("OutputTail ignored the context")
 	}
 }
+
+// Stream honours ctx: a cancelled context stops the child instead of
+// running it to completion (the log reads are bounded this way, and the
+// session passes a context without cancellation).
+func TestStreamStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	c := CLI{Bin: "sleep"}
+	start := time.Now()
+	if _, err := c.Stream(ctx, Stdio{}, "5"); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Stream ran %v, want it stopped at the context", d)
+	}
+}

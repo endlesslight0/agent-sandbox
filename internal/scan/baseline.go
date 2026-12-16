@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"time"
 
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
@@ -67,6 +69,33 @@ func MergePresent(baseline, current map[string]FileState) (map[string]FileState,
 // updates across concurrent sessions of one project.
 func LockState(statePath string) (func(), error) {
 	return flock.Lock(statePath + ".lock")
+}
+
+// LockStateContext takes the state lock like LockState, giving up when ctx
+// ends: startup cancellation must end the wait, not only a second signal.
+func LockStateContext(ctx context.Context, statePath string) (func(), error) {
+	return flock.LockContext(ctx, statePath+".lock")
+}
+
+// LockStateWithin takes the state lock like LockState, giving up after
+// timeout. The post-session scan uses it because the wrapper ignores signals
+// while it runs: a lock held by a suspended or hung session must not hang it
+// forever. On timeout it returns an error and no unlock function.
+func LockStateWithin(statePath string, timeout time.Duration) (func(), error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		unlock, ok, err := flock.TryLock(statePath + ".lock")
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return unlock, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out after %v waiting for the state lock", timeout)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // LoadBaseline reads a persisted baseline; a missing file has none. The

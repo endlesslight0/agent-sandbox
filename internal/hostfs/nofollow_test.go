@@ -155,7 +155,13 @@ func TestOpenRegularNoFollow(t *testing.T) {
 // opening it fails with ENXIO, so OpenRegular must skip it rather than fail
 // a protected-file snapshot.
 func TestOpenRegularSkipsUnixSocket(t *testing.T) {
-	base := hostfsTestDir(t)
+	// sun_path is 104 bytes on macOS and t.TempDir() is longer there, so
+	// bind the socket under a short directory instead of skipping.
+	base, err := os.MkdirTemp("/tmp", "hs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 	real := filepath.Join(base, "real")
 	if err := os.Mkdir(real, 0o755); err != nil {
 		t.Fatal(err)
@@ -163,7 +169,7 @@ func TestOpenRegularSkipsUnixSocket(t *testing.T) {
 	sock := filepath.Join(real, "sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
-		t.Skipf("Unix sockets are not supported here: %v", err)
+		t.Skipf("Unix sockets are not supported here (path %d bytes): %v", len(sock), err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	d, err := OpenDirTrusted(real)

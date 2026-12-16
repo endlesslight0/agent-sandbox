@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -87,8 +86,8 @@ func (c Client) hostVersion() (string, error) {
 // Check implements engine.Engine: macOS >= 26, Apple silicon, container CLI
 // >= 1.7.0 and a running service. It never starts the service implicitly.
 func (c Client) Check(ctx context.Context) error {
-	if os, arch := c.hostOS(), c.hostArch(); os != "darwin" || arch != "arm64" {
-		return fmt.Errorf("this build runs on %s/%s; Apple container requires macOS on Apple silicon", os, arch)
+	if hostOS, arch := c.hostOS(), c.hostArch(); hostOS != "darwin" || arch != "arm64" {
+		return fmt.Errorf("this build runs on %s/%s; Apple container requires macOS on Apple silicon", hostOS, arch)
 	}
 	hv, err := c.hostVersion()
 	if err != nil {
@@ -268,8 +267,15 @@ func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]e
 			continue
 		}
 		ec := cj.engineContainer()
+		// The exit code comes from the logs, and only agent-sandbox
+		// containers have _init's exit marker: never read (or keep in
+		// memory) a foreign stopped container's log on every start.
 		if ec.State == "stopped" && cj.Status.ExitCode == nil {
-			ec.ExitCode = c.exitFromLogs(ctx, cj.ID)
+			if cj.Configuration.Labels[labels.Managed] == labels.ManagedValue {
+				ec.ExitCode = c.exitFromLogs(ctx, cj.ID)
+			} else {
+				ec.ExitCode = engine.ExitUnknown
+			}
 		}
 		out = append(out, ec)
 	}
@@ -288,7 +294,10 @@ const exitLogTail = 64 << 10
 // exitLogTail bytes of the log are kept. Without the line (_init was killed)
 // or the logs, the code is engine.ExitUnknown.
 func (c Client) exitFromLogs(ctx context.Context, id string) int {
-	logs, err := c.R.OutputTail(ctx, exitLogTail, "logs", id)
+	// The marker is the last line: ask for a few lines only, so a sandbox
+	// that flooded its log does not stream megabytes on every listing. The
+	// tail bound still caps a long line.
+	logs, err := c.R.OutputTail(ctx, exitLogTail, "logs", "-n", "5", id)
 	if err != nil {
 		return engine.ExitUnknown
 	}
@@ -362,11 +371,6 @@ func (c Client) ImageTags(ctx context.Context, id string) ([]string, error) {
 	return tags, nil
 }
 
-// ListImages implements engine.Engine. The CLI lists one entry per tag, so
-// an image with several tags appears several times; Containers counts the
-// containers using the image, any state: by the container's parsed
-// configuration.image.descriptor.digest matched to image IDs (sha256
-// normalized), falling back to the image ID label and reference/tag matching.
 // normalizeImageID strips the sha256: prefix so container image descriptors
 // and image list IDs compare equal.
 func normalizeImageID(id string) string {
@@ -379,6 +383,11 @@ func validImageTagName(name string) bool {
 	return name != "" && !strings.EqualFold(name, "<none>") && !strings.HasSuffix(strings.ToLower(name), ":<none>")
 }
 
+// ListImages implements engine.Engine. The CLI lists one entry per tag, so
+// an image with several tags appears several times; Containers counts the
+// containers using the image, any state: by the container's parsed
+// configuration.image.descriptor.digest matched to image IDs (sha256
+// normalized), falling back to the image ID label and reference/tag matching.
 func (c Client) ListImages(ctx context.Context) ([]engine.Image, error) {
 	var ims []imageJSON
 	if err := c.listJSON(ctx, []string{"image", "list", "--format", "json"}, &ims); err != nil {
@@ -451,9 +460,7 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 		file = spec.ContextDir + "/Containerfile"
 	}
 	args = append(args, "--file", file)
-	for _, k := range slices.Sorted(maps.Keys(spec.Labels)) {
-		args = append(args, "--label", k+"="+spec.Labels[k])
-	}
+	args = append(args, labels.Args(spec.Labels)...)
 	for _, b := range spec.BuildArgs {
 		args = append(args, "--build-arg", b)
 	}
@@ -480,15 +487,14 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 	return nil
 }
 
-// InitVolume implements engine.Engine. The one-shot script checks the marker
-// itself, so an already-initialized volume is left untouched and an
-// interrupted initialization is retried on the next start.
-func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string, existing bool) error {
-	args, err := VolumeInitArgs(volume, uid, gid, image, seedDir, existing, l)
-	if err != nil {
-		return err
-	}
-	return c.Run(ctx, engine.RunSpec{Args: args})
+// InitVolume implements engine.Engine. Runtime named volumes are never used
+// on Apple container: home and cache state are host directories (spec 3.5,
+// 12.3), so a plan has no volume without a Dir and this is unreachable in
+// production. It refuses instead of silently doing nothing, and the
+// host-directory path (ensureHostVolume) and old-volume migration
+// (CopyVolumeToDir) stay the only volume helpers.
+func (c Client) InitVolume(context.Context, string, int, int, string, string, map[string]string, bool) error {
+	return errors.New("apple container: runtime named volumes are not used; home and cache state are host directories")
 }
 
 // CopyVolumeToDir implements engine.Engine with the labelled one-shot helper
@@ -516,10 +522,7 @@ func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {
 
 // VolumeCreate implements engine.Engine.
 func (c Client) VolumeCreate(ctx context.Context, name string, l map[string]string) error {
-	args := []string{"volume", "create"}
-	for _, k := range slices.Sorted(maps.Keys(l)) {
-		args = append(args, "--label", k+"="+l[k])
-	}
+	args := append([]string{"volume", "create"}, labels.Args(l)...)
 	_, err := c.R.Output(ctx, append(args, name)...)
 	return err
 }
@@ -568,6 +571,23 @@ func (c Client) Exec(ctx context.Context, stdio engine.Stdio, spec engine.ExecSp
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
+// ReadyArgs is the readiness probe's argv (spec 4.2, 12.4): the staged
+// binary's _ready subcommand, by absolute path, as nobody, in /. Without
+// --uid, `container exec` runs as the guest's root with the sandbox's added
+// capabilities and no seccomp filter or no_new_privs, and `test` would be
+// resolved through root's PATH, where a configured mount could plant one.
+func ReadyArgs(container string) []string {
+	return execAsNobody(container, BinaryPath, "_ready")
+}
+
+// execAsNobody builds `container exec` as the unprivileged nobody user in /:
+// wrapper probes and short commands never run as the guest's capability-
+// holding root (spec 4.2, 12.4).
+func execAsNobody(container string, argv ...string) []string {
+	nobody := strconv.Itoa(initd.NobodyID)
+	return append([]string{"exec", "--uid", nobody, "--gid", nobody, "--workdir", "/", container}, argv...)
+}
+
 // ProbeReady implements engine.Engine. It runs through Output, which stops
 // with ctx, unlike the interactive Stream. `container exec` on a container
 // that is not running exits 1, the probe's own "no file yet" code (verified
@@ -575,7 +595,7 @@ func (c Client) Exec(ctx context.Context, stdio engine.Stdio, spec engine.ExecSp
 // failure): waitReady then checks the container instead of polling a dead
 // one until the timeout.
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
-	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
+	_, err := c.R.Output(ctx, ReadyArgs(container)...)
 	code, cerr := engine.ExitCode(ctx, err)
 	if cerr == nil && code == 1 && (isNotFound(err, "container") || isContainerNotRunning(err)) {
 		return 125, nil
@@ -724,7 +744,10 @@ func (c Client) MountDestinations(ctx context.Context, nameOrID string) ([]strin
 // SessionCount implements engine.Engine by running the sandbox binary's
 // _sessions subcommand, which counts /proc entries inside the guest.
 func (c Client) SessionCount(ctx context.Context, nameOrID string) (int, error) {
-	out, err := c.R.Output(ctx, "exec", nameOrID, BinaryPath, "_sessions")
+	// As nobody, like the ready probe: _sessions only reads world-readable
+	// /proc entries, and running it as guest root would give it the
+	// sandbox's capabilities without seccomp or no_new_privs.
+	out, err := c.R.Output(ctx, execAsNobody(nameOrID, BinaryPath, "_sessions")...)
 	if err != nil {
 		return 0, err
 	}
@@ -899,7 +922,13 @@ func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]
 		}
 		inPool := 0
 		for _, n := range all {
-			if p, err := netip.ParsePrefix(n.Status.IPv4Subnet); err == nil && vmnetPool.Overlaps(p) {
+			p, perr := netip.ParsePrefix(n.Status.IPv4Subnet)
+			if perr != nil || vmnetPool.Overlaps(p) {
+				// Spec 12.5: an overlapping subnet and a missing or
+				// unparseable one both count toward the pool cap. The guard
+				// fails closed when the listing is not understood; a
+				// malformed or foreign listing may refuse before 64 valid
+				// pool entries exist.
 				inPool++
 			}
 		}
@@ -907,10 +936,7 @@ func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]
 			return "", false, fmt.Errorf("the Apple container network pool is full (%d networks in %s); "+
 				"remove unused sandboxes with `agent-sandbox prune` or `agent-sandbox stop`", inPool, vmnetPool)
 		}
-		args := []string{"create"}
-		for _, k := range slices.Sorted(maps.Keys(want)) {
-			args = append(args, "--label", k+"="+want[k])
-		}
+		args := append([]string{"create"}, labels.Args(want)...)
 		_, createErr := c.networkOutput(ctx, append(args, name)...)
 		pending, parallel := parallelCreateError(createErr)
 		switch {

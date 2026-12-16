@@ -66,10 +66,10 @@ func Prompt(ctx context.Context, c *Check, root string, in io.Reader, out io.Wri
 	return PromptContext(ctx, c, root, "", in, out)
 }
 
-// PromptContext is Prompt with extra context appended to the security
+// PromptContext is Prompt with an extra summary appended to the security
 // summary: global settings that cannot appear in the project config, such as
 // allow_case_insensitive_fs (spec 3.4). Reading the answer stops with ctx.
-func PromptContext(ctx context.Context, c *Check, root, context string, in io.Reader, out io.Writer) (bool, error) {
+func PromptContext(ctx context.Context, c *Check, root, extra string, in io.Reader, out io.Writer) (bool, error) {
 	diff, err := c.Diff()
 	if err != nil {
 		return false, err
@@ -79,7 +79,7 @@ func PromptContext(ctx context.Context, c *Check, root, context string, in io.Re
 		what = "has not been approved yet"
 	}
 	fmt.Fprintf(out, "agent-sandbox: %s %s:\n\n%s\nSecurity-relevant settings:\n%s%s\n",
-		filepath.Join(root, DirName), what, diff, c.Summary(), context)
+		filepath.Join(root, DirName), what, diff, c.Summary(), extra)
 	fmt.Fprint(out, "Trust this sandbox config? [y/N] ")
 	line, err := readLine(ctx, in)
 	if err != nil && !errors.Is(err, io.EOF) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -173,7 +174,7 @@ func (w *world) handle(args []string) podmantest.Result {
 		return podmantest.Result{Out: out}
 	case args[0] == "logs":
 		return podmantest.Result{Out: "nftables: operation not supported\n"}
-	case args[0] == "exec" && len(args) > 2 && args[2] == "test":
+	case slices.Equal(args, podman.ReadyArgs("asb-x-default")):
 		if w.probeErr != nil {
 			return podmantest.Result{Err: w.probeErr}
 		}
@@ -354,12 +355,22 @@ func TestFailedRunRemovesStagedFiles(t *testing.T) {
 
 func TestStageFailureStopsTheStart(t *testing.T) {
 	s, f, _ := newSandbox(t, &world{})
-	s.Stage = func() error { return errors.New("other volume") }
+	s.DataDir = t.TempDir()
+	s.Stage = func() error {
+		dir := filepath.Join(engine.StagedDir(s.DataDir, s.Container), "0")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		return errors.New("other volume")
+	}
 	if _, err := s.Exec(context.Background(), execArgv); err == nil || !strings.Contains(err.Error(), "other volume") {
 		t.Errorf("Exec = %v", err)
 	}
 	if n := len(f.CallsWith("run", "-d")); n != 0 {
 		t.Error("started a container after staging failed")
+	}
+	if _, err := os.Stat(engine.StagedDir(s.DataDir, s.Container)); !os.IsNotExist(err) {
+		t.Errorf("staged copy survived a failed Stage: %v", err)
 	}
 }
 
@@ -583,6 +594,27 @@ func TestInitializedVolumeIsLeftAlone(t *testing.T) {
 	}
 	if n := len(f.CallsWith("run", "--rm")); n != 0 {
 		t.Errorf("volume inits on initialized volumes = %d, want 0", n)
+	}
+}
+
+// An initialized volume is left alone before any helper listing: no
+// `podman ps` for leftover one-shot containers on every start.
+func TestInitializedVolumeSkipsHelperListing(t *testing.T) {
+	w := &world{volumes: map[string]bool{"asb-x-home": true, "asb-x-go-mod": true}}
+	w.volRoot = t.TempDir()
+	for _, name := range []string{"asb-x-home", "asb-x-go-mod"} {
+		w.markInitDone(name)
+	}
+	s, f, _ := newSandbox(t, w)
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range f.Calls() {
+		for _, name := range []string{"asb-x-home", "asb-x-go-mod"} {
+			if slices.Contains(call, "label="+labels.VolumeName+"="+name) {
+				t.Errorf("listed helpers for initialized volume %s: %q", name, call)
+			}
+		}
 	}
 }
 
@@ -843,7 +875,7 @@ func TestReadyWaitPolls(t *testing.T) {
 	if _, err := s.Exec(context.Background(), execArgv); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready")); n != 4 {
+	if n := len(f.CallsWith(podman.ReadyArgs("asb-x-default")...)); n != 4 {
 		t.Errorf("ready probes = %d, want 4", n)
 	}
 }
@@ -857,7 +889,7 @@ func TestReadyWaitSurvivesEngineFailureWhileRunning(t *testing.T) {
 	if _, err := s.Exec(context.Background(), execArgv); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready")); n != 3 {
+	if n := len(f.CallsWith(podman.ReadyArgs("asb-x-default")...)); n != 3 {
 		t.Errorf("ready probes = %d, want 3", n)
 	}
 }
@@ -870,7 +902,7 @@ type hangingProbe struct {
 }
 
 func (h hangingProbe) Output(ctx context.Context, args ...string) ([]byte, error) {
-	if len(args) > 2 && args[0] == "exec" && args[2] == "test" {
+	if slices.Equal(args, podman.ReadyArgs("asb-x-default")) {
 		h.started <- struct{}{}
 		<-ctx.Done()
 		return nil, &engine.ExitError{Command: "podman", Args: args, Code: -1}
@@ -921,7 +953,7 @@ func TestRunningContainerWaitsUntilReady(t *testing.T) {
 	if _, err := s.Exec(context.Background(), execArgv); err != nil {
 		t.Fatal(err)
 	}
-	probes := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready"))
+	probes := len(f.CallsWith(podman.ReadyArgs("asb-x-default")...))
 	if probes != 4 {
 		t.Errorf("ready probes = %d, want 4", probes)
 	}
@@ -944,7 +976,7 @@ func TestStaleRunningContainerStillWaitsUntilReady(t *testing.T) {
 	if !strings.Contains(log.String(), "older image") {
 		t.Errorf("stale warning missing: %q", log.String())
 	}
-	if probes := len(f.CallsWith("exec", "asb-x-default", "test", "-s", "/run/asb/ready")); probes != 3 {
+	if probes := len(f.CallsWith(podman.ReadyArgs("asb-x-default")...)); probes != 3 {
 		t.Errorf("ready probes = %d, want 3", probes)
 	}
 	if n := len(f.CallsWith("run", "-d")); n != 0 {
@@ -1361,5 +1393,151 @@ func TestCancelledVolumeInitCleanupUsesLiveContext(t *testing.T) {
 	}
 	if e.cancelledOps != 0 {
 		t.Errorf("%d cleanup operations ran with the cancelled context", e.cancelledOps)
+	}
+}
+
+// _ready's exit 2 (the ready file cannot be checked) is not transient like a
+// missing file: a fresh start fails at once and is removed, while a reused
+// running sandbox is kept.
+func TestReadyProbeCannotCheckIsFinal(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) {
+		w := &world{readyAfter: 1 << 30, readyCode: 2}
+		s, f, _ := newSandbox(t, w)
+		_, err := s.Exec(context.Background(), execArgv)
+		if err == nil || !strings.Contains(err.Error(), "could not check") {
+			t.Fatalf("err = %v, want the probe failure", err)
+		}
+		if len(f.CallsWith("rm")) != 1 {
+			t.Errorf("failed fresh container not removed: %q", f.CallsWith("rm"))
+		}
+	})
+	t.Run("reused", func(t *testing.T) {
+		w := &world{state: "running", readyAfter: 1 << 30, readyCode: 2}
+		s, f, _ := newSandbox(t, w)
+		_, err := s.Exec(context.Background(), execArgv)
+		if err == nil || !strings.Contains(err.Error(), "could not check") {
+			t.Fatalf("err = %v, want the probe failure", err)
+		}
+		if len(f.CallsWith("rm")) != 0 {
+			t.Errorf("removed a reused container: %q", f.CallsWith("rm"))
+		}
+	})
+}
+
+// The CLI hooks bracket the session exec: OnSession fires just before each
+// real exec, and OnRetry before the idle-race restart's startup work, so
+// startup stays cancellable (spec 4.2, 7).
+func TestExecCallsSessionHooksAroundRetry(t *testing.T) {
+	w := &world{execCodes: []int{125}, vanish: true}
+	s, f, _ := newSandbox(t, w)
+	s.ensured = true
+	var events []string
+	s.OnSession = func() { events = append(events, "exec@"+strconv.Itoa(len(f.Calls()))) }
+	s.OnRetry = func() { events = append(events, "startup@"+strconv.Itoa(len(f.Calls()))) }
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || !strings.HasPrefix(events[0], "exec@") || !strings.HasPrefix(events[1], "startup@") || !strings.HasPrefix(events[2], "exec@") {
+		t.Fatalf("hook events = %q, want exec, startup, exec", events)
+	}
+	at := func(ev string) int {
+		n, _ := strconv.Atoi(strings.TrimPrefix(ev, ev[:strings.Index(ev, "@")+1]))
+		return n
+	}
+	e0, st, e1 := at(events[0]), at(events[1]), at(events[2])
+	if e0 >= st || st >= e1 {
+		t.Errorf("hook positions %d, %d, %d; want the startup hook between the two execs", e0, st, e1)
+	}
+	restart := -1
+	for i, c := range f.Calls() {
+		if len(c) > 1 && c[0] == "run" && c[1] == "-d" {
+			restart = i
+			break
+		}
+	}
+	if restart < 0 || st > restart || restart >= e1 {
+		t.Errorf("restart call at %d, startup hook at %d, second exec at %d; want startup before the restart", restart, st, e1)
+	}
+}
+
+// recordingExecEngine records the context the session's exec receives.
+type recordingExecEngine struct {
+	engine.Engine
+	cancellable bool
+}
+
+func (e *recordingExecEngine) Exec(ctx context.Context, _ engine.Stdio, _ engine.ExecSpec) (int, error) {
+	e.cancellable = ctx.Done() != nil
+	return 0, nil
+}
+
+// The session's own exec gets a context without cancellation, so a signal
+// cannot stop it; the caller's context is still cancellable.
+func TestExecPassesUncancellableContextToSession(t *testing.T) {
+	e := &recordingExecEngine{}
+	s := &Sandbox{Engine: e, Log: io.Discard, ensured: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if code, err := s.Exec(ctx, nil); err != nil || code != 0 {
+		t.Fatalf("Exec = %d, %v", code, err)
+	}
+	if e.cancellable {
+		t.Error("the session's exec got a cancellable context")
+	}
+}
+
+// A failed idle-race restart re-disarms signal handling: the post-session
+// scan must not be killable because the retry re-armed startup mode.
+func TestExecRearmsSessionWhenRetryFails(t *testing.T) {
+	w := &world{execCodes: []int{125}, vanish: true, runFails: true}
+	s, _, _ := newSandbox(t, w)
+	s.ensured = true
+	var events []string
+	s.OnSession = func() { events = append(events, "session") }
+	s.OnRetry = func() { events = append(events, "retry") }
+	if _, err := s.Exec(context.Background(), execArgv); err == nil || !errors.Is(err, ErrSessionNotStarted) {
+		t.Fatalf("Exec = %v, want the failed restart marked as no session", err)
+	}
+	if want := []string{"session", "retry", "session"}; !slices.Equal(events, want) {
+		t.Errorf("hook events = %q, want %q", events, want)
+	}
+}
+
+// A signal between the caller's startup check and the exec is not lost: the
+// exec re-checks the context after the session hook and never starts.
+func TestExecStopsWhenContextCancelledInSessionHook(t *testing.T) {
+	s, f, _ := newSandbox(t, &world{})
+	s.ensured = true
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.OnSession = func() { cancel() }
+	code, err := s.Exec(ctx, execArgv)
+	if code != 1 || !errors.Is(err, context.Canceled) || !errors.Is(err, ErrSessionNotStarted) {
+		t.Errorf("Exec = %d, %v; want the cancellation marked as no session", code, err)
+	}
+	if n := len(sessionExecs(f)); n != 0 {
+		t.Errorf("executed %d times on a cancelled context", n)
+	}
+}
+
+// blockingLogsEngine blocks in Logs until its context ends.
+type blockingLogsEngine struct{ engine.Engine }
+
+func (blockingLogsEngine) Logs(ctx context.Context, _ string, _ io.Writer) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (blockingLogsEngine) Remove(context.Context, string) error { return nil }
+
+// A wedged engine log read does not keep the wrapper inside failStart.
+func TestFailStartBoundsLogRead(t *testing.T) {
+	old := cleanupTimeout
+	cleanupTimeout = 50 * time.Millisecond
+	defer func() { cleanupTimeout = old }()
+	s := &Sandbox{Engine: blockingLogsEngine{}, Log: io.Discard, DataDir: t.TempDir()}
+	start := time.Now()
+	_ = s.failStart(context.Background(), "boom", nil)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("failStart took %v, want the log read bounded", d)
 	}
 }

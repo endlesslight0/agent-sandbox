@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=5d51984567866e9a39af0f92d761747538ea8e1d1a2d52dea58d5e1f2c733cec
+agent-sandbox.config=bc67c55defaa4a0535a8599151d2fe27fd89a9ecb49dd2e1272a01da8a704268
 --label
 agent-sandbox.git-mode=worktree
 --label
@@ -73,6 +73,11 @@ _init
 --net-profile=vmnet
 --hostname=asb-proj
 --vmnet-gateway=192.168.65.1
+--lock-ancestor=/Users/u/.local
+--lock-ancestor=/Users/u/.local/share
+--lock-ancestor=/Users/u/.local/share/agent-sandbox
+--lock-ancestor=/Users/u/.local/share/agent-sandbox/worktrees
+--lock-ancestor=/Users/u/.local/share/agent-sandbox/worktrees/proj-1a2b3c4d
 --lock-ancestor=/Users/u/src
 --lock-ancestor=/Users/u/src/proj
 --ro-bind=/Users/u/.local/share/agent-sandbox/worktrees/proj-1a2b3c4d/wt/.git

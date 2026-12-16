@@ -9,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-
-	"k8c.io/agent-sandbox/internal/fspath"
 )
 
 // builtinDeny are overlaid read-only inside the mounted tree when they exist
@@ -60,9 +58,9 @@ func DenyList(extra ...[]string) []string {
 // entries reached through a symlink: a bind mount follows symlinks, so
 // overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside
 // the sandbox, and the symlink itself could not be protected. Each component
-// is checked with Lstat relative to the canonical root.
+// is checked with Lstat; callers pass the canonical real project tree.
 func ResolveDeny(root string, deny []string) ([]string, error) {
-	root = fspath.Canonical(filepath.Clean(root))
+	root = filepath.Clean(root)
 	var present []string
 	for _, rel := range deny {
 		clean := filepath.Clean(rel)

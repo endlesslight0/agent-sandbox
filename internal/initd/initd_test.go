@@ -87,7 +87,7 @@ func TestValidate(t *testing.T) {
 		{Network: "restricted", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/home/u/.claude"}},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/src/proj/.claude/hooks"}},
 		{Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
-		{Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []string{"/run/asb-shares/0/cfg:/home/u/.cfg"}, Detach: []string{"/run/asb-shares/0"}},
+		{Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "/run/asb-shares/0/cfg", Dst: "/home/u/.cfg"}}, Detach: []string{"/run/asb-shares/0"}},
 	} {
 		if err := ok.Validate(); err != nil {
 			t.Errorf("valid options %+v: %v", ok, err)
@@ -108,8 +108,8 @@ func TestValidate(t *testing.T) {
 		"vmnet no gateway":    {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000},
 		"vmnet bad gateway":   {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.0/24"},
 		"vmnet v6 gateway":    {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "fd00::1"},
-		"bind-from relative":  {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []string{"cfg:/home/u/.cfg"}},
-		"bind-from no dst":    {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []string{"/run/asb-files/0/cfg"}},
+		"bind-from relative":  {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "cfg", Dst: "/home/u/.cfg"}}},
+		"bind-from no dst":    {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "/run/asb-files/0/cfg"}}},
 		"detach elsewhere":    {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/home/u"}},
 		"detach escapes":      {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/run/asb-shares/../../home"}},
 		"detach the root":     {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/run/asb-shares"}},
@@ -133,8 +133,14 @@ func TestSessionsMain(t *testing.T) {
 		"23": "23 (bash) S 0 23 23",
 		"67": "67 (defunct) Z 23 67 23",
 		"89": "89 (agent-sandbox) S 1 89 89",
+		"90": "90 (nobody) S 1 90 90",
 	})
 	if err := os.WriteFile(filepath.Join(proc, "89", "status"), []byte("Uid:\t65533\t65533\t65533\t65533\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A process that arrived at nobody is not a session, like podman's
+	// SessionCount.
+	if err := os.WriteFile(filepath.Join(proc, "90", "status"), []byte("Uid:\t65534\t65534\t65534\t65534\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var out strings.Builder

@@ -338,3 +338,27 @@ func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
 		t.Fatalf("mount-namespace helper failed: %v\n%s", err, out)
 	}
 }
+
+// The runtime read-only directory targets are verified at the end of bind
+// application, not only inside CheckReadOnlyMounts: a missing or writable
+// runtime target fails the whole check (spec 12.3, 12.4).
+func TestVerifyBindsChecksRuntimeTargets(t *testing.T) {
+	if err := verifyBinds([]byte(mountinfoFixture), nil, nil, []string{"/Users/u/src/proj/.claude/hooks"}); err != nil {
+		t.Errorf("read-only runtime target rejected: %v", err)
+	}
+	for name, target := range map[string]string{
+		"missing":  "/Users/u/src/proj/.claude/other",
+		"writable": "/Users/u/src/proj/.claude/hooks-rw",
+	} {
+		if err := verifyBinds([]byte(mountinfoFixture), nil, nil, []string{target}); err == nil {
+			t.Errorf("%s runtime target %s accepted", name, target)
+		}
+	}
+	// Bind targets and lock ancestors go through the same fail-closed check.
+	if err := verifyBinds([]byte(mountinfoFixture), nil, []string{"/Users/u/src/proj/.claude/hooks-rw"}, nil); err == nil {
+		t.Error("writable bind target accepted")
+	}
+	if err := verifyBinds([]byte(mountinfoFixture), []string{"/Users/u/src/proj/.claude/other"}, nil, nil); err == nil {
+		t.Error("non-mountpoint lock ancestor accepted")
+	}
+}

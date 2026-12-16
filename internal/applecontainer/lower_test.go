@@ -15,10 +15,12 @@ import (
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -52,13 +54,15 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 	t.Helper()
 	p := project.Project{Root: "/Users/u/src/proj", HasGit: true, ID: "proj-1a2b3c4d"}
 	plan, err := mounts.Build(mounts.Input{
-		Root:       p.Root,
-		Deny:       deny,
-		ID:         p.ID,
-		Home:       home,
-		Binary:     dataDir + "/bin/0123456789abcdef/agent-sandbox",
-		Config:     cfg,
-		VolumesDir: dataDir + "/volumes",
+		Root:   p.Root,
+		Deny:   deny,
+		ID:     p.ID,
+		Home:   home,
+		Binary: dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config: cfg,
+		HostVolumeDir: func(projectID, suffix string) (string, error) {
+			return volstore.VolumeDir(dataDir+"/volumes", projectID, suffix)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +144,10 @@ func TestConfigHashIgnoresStagedBinaryPath(t *testing.T) {
 	otherCmd := withExtraCommand(in, "--host-addr=192.0.2.1/24")
 	if got, err := applecontainer.ConfigHash(otherCmd); err != nil || got != h {
 		t.Errorf("host address changed the config hash: %q, %v", got, err)
+	}
+	emptyToken := withExtraCommand(in, "")
+	if got, err := applecontainer.ConfigHash(emptyToken); err != nil || got == h {
+		t.Errorf("empty argv token did not change the config hash: %q, %v; want different from %q", got, err, h)
 	}
 
 	differ := map[string]func(*applecontainer.Input){
@@ -320,7 +328,7 @@ func TestLowerFileOverlays(t *testing.T) {
 	if !containsSeq(args.Args, wantArgs) {
 		t.Errorf("run argv lacks %q:\n%q", wantArgs, args.Args)
 	}
-	if diff := cmp.Diff([]string{"/run/asb-files/0/kind.yaml:/Users/u/.kube/config"}, binds.RoFrom); diff != "" {
+	if diff := cmp.Diff([]initd.Bind{{Src: "/run/asb-files/0/kind.yaml", Dst: "/Users/u/.kube/config"}}, binds.RoFrom); diff != "" {
 		t.Errorf("RoFrom (-want +got):\n%s", diff)
 	}
 	// The staged directory is a read-only runtime directory mount: _init
@@ -361,8 +369,14 @@ func TestLowerRWFileMount(t *testing.T) {
 		t.Errorf("parent shared %d times in run mounts", n)
 	}
 	want := applecontainer.GuestBinds{
-		RwFrom:    []string{"/run/asb-shares/0/kind.yaml:/Users/u/.kube/config", "/run/asb-shares/0/other.yaml:/Users/u/.kube/other"},
-		Detach:    []string{"/run/asb-shares/0"},
+		RwFrom: []initd.Bind{
+			{Src: "/run/asb-shares/0/kind.yaml", Dst: "/Users/u/.kube/config"},
+			{Src: "/run/asb-shares/0/other.yaml", Dst: "/Users/u/.kube/other"},
+		},
+		Detach: []string{"/run/asb-shares/0"},
+		// The home volume at /Users/u is the outer governor of the segment
+		// holding the project mount, so /Users/u/src is locked as well.
+		Lock:      []string{"/Users/u/src"},
 		RoRuntime: []string{"/Users/u/src/proj/.git", "/opt/agent-sandbox/bin"},
 	}
 	if diff := cmp.Diff(want, binds); diff != "" {
@@ -495,7 +509,7 @@ func TestLowerRWFileUsesValidatedSourceAndRechecksShare(t *testing.T) {
 	if !containsSeq(args.Args, []string{"--mount", "type=bind,source=/Users/u/notes,target=/run/asb-shares/0"}) {
 		t.Errorf("run argv: %q", args.Args)
 	}
-	if diff := cmp.Diff([]string{"/run/asb-shares/0/settings.json:/Users/u/.tool/settings.json"}, binds.RwFrom); diff != "" {
+	if diff := cmp.Diff([]initd.Bind{{Src: "/run/asb-shares/0/settings.json", Dst: "/Users/u/.tool/settings.json"}}, binds.RwFrom); diff != "" {
 		t.Errorf("RwFrom (-want +got):\n%s", diff)
 	}
 	// A CheckShare refusal fails closed, and a missing callback is refused.
@@ -508,6 +522,43 @@ func TestLowerRWFileUsesValidatedSourceAndRechecksShare(t *testing.T) {
 	in2.CheckShare = nil
 	if _, _, err := applecontainer.Lower(in2); err == nil || !strings.Contains(err.Error(), "CheckShare") {
 		t.Errorf("missing CheckShare = %v, want refusal", err)
+	}
+}
+
+// Every read-write file mount re-runs CheckShare on its shared directory,
+// even when an earlier mount in the same directory already shared it.
+func TestLowerRWFileRechecksCheckSharePerFile(t *testing.T) {
+	root := "/Users/u/src/proj"
+	a, b := "/Users/u/notes/a.json", "/Users/u/notes/b.json"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: a, Dst: "/Users/u/.tool/a.json"},
+		{Src: b, Dst: "/Users/u/.tool/b.json"},
+	}}
+	in.Stat = func(p string) (bool, error) {
+		switch p {
+		case root:
+			return true, nil
+		case a, b:
+			return false, nil
+		}
+		t.Fatalf("unexpected Stat(%q)", p)
+		return false, nil
+	}
+	checks := 0
+	in.CheckShare = func(dir string) error {
+		checks++
+		if checks == 2 {
+			return fmt.Errorf("second check refused %s", dir)
+		}
+		return nil
+	}
+	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "second check refused") {
+		t.Errorf("second file CheckShare = %v, want refusal", err)
+	}
+	if checks != 2 {
+		t.Errorf("CheckShare called %d times, want 2", checks)
 	}
 }
 
@@ -650,6 +701,52 @@ func TestLowerRefusesUnrepresentableRWFile(t *testing.T) {
 	}
 }
 
+// Directory mount sources and destinations are --mount paths: ',' and '='
+// break --mount, and ':' is refused there too because lowering deliberately
+// mirrors config/project path validation for every Apple mount path
+// (defense-in-depth; only the guest SRC:DST encoding needs ':' itself).
+func TestLowerRefusesUnrepresentableDirectoryMountPaths(t *testing.T) {
+	root := "/Users/u/src/proj"
+	for _, tc := range []struct{ name, src, dst string }{
+		{"colon source", "/Users/u/data:x", "/Users/u/data"},
+		{"colon destination", "/Users/u/data", "/Users/u/data:x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, in := lowerFixture(t, nil, config.Defaults())
+			in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+				{Src: root, Dst: root},
+				{Src: tc.src, Dst: tc.dst},
+			}}
+			in.Stat = func(p string) (bool, error) {
+				if p == root || p == tc.src {
+					return true, nil
+				}
+				t.Fatalf("unexpected Stat(%q)", p)
+				return false, nil
+			}
+			if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "cannot express") {
+				t.Fatalf("Lower(%s -> %s) = %v, want early refusal", tc.src, tc.dst, err)
+			}
+		})
+	}
+}
+
+// The shared parent directory of a read-write file is a --mount source: a ':'
+// in it is refused before the share is planned.
+func TestLowerRefusesUnrepresentableShareParent(t *testing.T) {
+	root := "/Users/u/src/proj"
+	src := "/Users/u/notes:x/settings.json"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: src, Dst: "/Users/u/.tool/settings.json"},
+	}}
+	in.Stat = func(p string) (bool, error) { return p == root, nil }
+	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "cannot express") {
+		t.Fatalf("Lower(shared parent with colon) = %v, want early refusal", err)
+	}
+}
+
 // Host volume directories may not exist until Stage creates them, so Lower
 // validates the expected volume-store path lexically (clean absolute path
 // inside <data>/volumes) without following or resolving runtime symlinks.
@@ -780,48 +877,6 @@ func TestLowerHostVolumeDirs(t *testing.T) {
 	}
 }
 
-func TestAppleVolumeInitArgs(t *testing.T) {
-	args, err := applecontainer.VolumeInitArgs("vol", 502, 20, "img", "/tmp/seed", false, labels.VolumeInit("vol", map[string]string{
-		labels.Managed: labels.ManagedValue,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantLabels := []string{"run", "--rm",
-		"--label", labels.Managed + "=" + labels.ManagedValue,
-		"--label", labels.VolumeName + "=vol",
-	}
-	if !containsSeq(args, wantLabels) {
-		t.Errorf("init argv lacks labels: %q", args)
-	}
-	for _, want := range []string{"CHOWN", "DAC_OVERRIDE"} {
-		if !slices.Contains(args, want) {
-			t.Errorf("init argv lacks capability %s: %q", want, args)
-		}
-	}
-	cmd := args[len(args)-1]
-	// The marker check makes initialization idempotent, so volumes from
-	// earlier versions and interrupted retries are safe.
-	if !strings.Contains(cmd, "if [ -f /v/.agent-sandbox-volume ] && [ ! -L /v/.agent-sandbox-volume ]; then exit 0; fi") {
-		t.Errorf("init script lacks regular-file marker check: %q", cmd)
-	}
-	if !strings.Contains(cmd, "rm -rf /v/.agent-sandbox-volume") {
-		t.Errorf("init script does not replace a non-regular marker: %q", cmd)
-	}
-	// The marker is the last step, after seed copy and chown.
-	if strings.Index(cmd, "chown -R 502:20 /v") > strings.Index(cmd, "touch /v/.agent-sandbox-volume") {
-		t.Errorf("marker written before chown: %q", cmd)
-	}
-	if !strings.Contains(cmd, "cp -R --preserve=mode,timestamps /seed/. /v/") {
-		t.Errorf("seed not copied: %q", cmd)
-	}
-	for _, bad := range []string{"/tmp/seed,evil", "/tmp/seed=evil"} {
-		if _, err := applecontainer.VolumeInitArgs("vol", 502, 20, "img", bad, false); err == nil {
-			t.Errorf("seed path %q accepted in --mount syntax", bad)
-		}
-	}
-}
-
 // The migration helper copies an initialized old named volume into a host
 // directory staging bind; it is labelled like the R6 init helper and checks
 // the marker first so an uninitialized old volume is never copied.
@@ -890,14 +945,16 @@ func TestLowerWorktree(t *testing.T) {
 	admin := gitDir + "/worktrees/wt"
 	p := project.Project{Root: root, HasGit: true, ID: "proj-1a2b3c4d"}
 	plan, err := mounts.Build(mounts.Input{
-		Root:       wt,
-		Deny:       []string{".git", ".agent-sandbox"},
-		Worktree:   &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: true},
-		ID:         p.ID,
-		Home:       home,
-		Binary:     dataDir + "/bin/0123456789abcdef/agent-sandbox",
-		Config:     cfg,
-		VolumesDir: dataDir + "/volumes",
+		Root:     wt,
+		Deny:     []string{".git", ".agent-sandbox"},
+		Worktree: &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: true},
+		ID:       p.ID,
+		Home:     home,
+		Binary:   dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config:   cfg,
+		HostVolumeDir: func(projectID, suffix string) (string, error) {
+			return volstore.VolumeDir(dataDir+"/volumes", projectID, suffix)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -958,7 +1015,9 @@ func TestLowerWorktree(t *testing.T) {
 		Root: wt, Deny: []string{".git", ".agent-sandbox"},
 		Worktree: &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: false},
 		ID:       p.ID, Home: home, Binary: dataDir + "/bin/0123456789abcdef/agent-sandbox",
-		Config: cfg, VolumesDir: dataDir + "/volumes",
+		Config: cfg, HostVolumeDir: func(projectID, suffix string) (string, error) {
+			return volstore.VolumeDir(dataDir+"/volumes", projectID, suffix)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1135,8 +1194,8 @@ func TestInitCommandGoldenBinds(t *testing.T) {
 	binds := applecontainer.GuestBinds{
 		Lock:      []string{"/Users/u/src/proj/.claude"},
 		Ro:        []string{"/Users/u/src/proj/.envrc"},
-		RoFrom:    []string{"/run/asb-files/0/kind.yaml:/Users/u/.kube/config"},
-		RwFrom:    []string{"/run/asb-shares/0/settings.json:/Users/u/.config/x/settings.json"},
+		RoFrom:    []initd.Bind{{Src: "/run/asb-files/0/kind.yaml", Dst: "/Users/u/.kube/config"}},
+		RwFrom:    []initd.Bind{{Src: "/run/asb-shares/0/settings.json", Dst: "/Users/u/.config/x/settings.json"}},
 		Detach:    []string{"/run/asb-shares/0"},
 		RoRuntime: []string{"/Users/u/src/proj/.claude/hooks", "/run/asb-files/0"},
 	}
@@ -1202,9 +1261,9 @@ func TestLowerROFileInPlaceOnlyFromItsOwnBind(t *testing.T) {
 			wantStaged: []string{"/Users/u/x.conf"},
 		},
 		{
-			name: "volume between the bind and the file",
+			name: "host volume between the bind and the file",
 			plan: []mounts.Mount{proj,
-				{Src: "asb-vol", Dst: root + "/sub", Volume: true},
+				{Src: dataDir + "/volumes/proj-1a2b3c4d/home", Dst: root + "/sub", HostVolume: true},
 				file(root+"/sub/f", root+"/sub/f")},
 			wantStaged: []string{root + "/sub/f"},
 		},
@@ -1285,21 +1344,82 @@ func TestPrepareStagedRefusesSymlinkAndFIFO(t *testing.T) {
 	}
 }
 
-// `-v name:dst` splits at ':' (and takes options after a second one), so a
-// volume destination with one would mount something else than intended.
-func TestLowerRefusesColonInVolumeMount(t *testing.T) {
-	_, in := lowerFixture(t, []string{".git"}, config.Defaults())
-	ms := slices.Clone(in.Plan.Mounts)
-	for i := range ms {
-		if ms[i].HostVolume {
-			ms[i].HostVolume = false
-			ms[i].Volume = true
-			ms[i].Dst = "/Users/a:ro"
-			break
+// Apple plans use HostVolume for home/cache state; a raw runtime named
+// volume mount is rejected fail-closed.
+func TestLowerRefusesNamedVolumeMount(t *testing.T) {
+	root := "/Users/u/src/proj"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: "asb-vol", Dst: "/cache", Volume: true},
+	}}
+	in.Stat = func(p string) (bool, error) {
+		if p == root {
+			return true, nil
+		}
+		t.Fatalf("unexpected Stat(%q)", p)
+		return false, nil
+	}
+	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "not supported by Apple container") {
+		t.Errorf("named volume mount = %v, want refusal", err)
+	}
+}
+
+// A read-only runtime volume mount must not silently become writable; both
+// host-backed and named volume mounts are refused with their exact message.
+func TestLowerRefusesReadOnlyVolumeMount(t *testing.T) {
+	root := "/Users/u/src/proj"
+	for _, tc := range []struct {
+		name  string
+		mount mounts.Mount
+		want  string
+	}{
+		{
+			name:  "named volume",
+			mount: mounts.Mount{Src: "asb-vol", Dst: "/cache", Volume: true, RO: true},
+			want:  "volume mount asb-vol -> /cache cannot be read-only",
+		},
+		{
+			name:  "host volume",
+			mount: mounts.Mount{Src: dataDir + "/volumes/proj-1a2b3c4d/home", Dst: "/Users/u", HostVolume: true, RO: true},
+			want:  "host volume mount " + dataDir + "/volumes/proj-1a2b3c4d/home -> /Users/u cannot be read-only",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, in := lowerFixture(t, nil, config.Defaults())
+			in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+				{Src: root, Dst: root},
+				tc.mount,
+			}}
+			in.Stat = func(p string) (bool, error) {
+				if p == root {
+					return true, nil
+				}
+				t.Fatalf("unexpected Stat(%q)", p)
+				return false, nil
+			}
+			if _, _, err := applecontainer.Lower(in); err == nil || err.Error() != tc.want {
+				t.Errorf("read-only volume mount = %v, want exact %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// A container name that is not a single path component is refused the same
+// way engine.RemoveStaged refuses it, so staging never clears an arbitrary
+// tree (the directory deliberately holds copies of sensitive files).
+func TestPrepareStagedRefusesInvalidContainer(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep")
+	if err := os.MkdirAll(keep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", ".", "..", "/", "../keep", "a/b"} {
+		if err := applecontainer.PrepareStaged(dir, name, nil); err == nil {
+			t.Errorf("PrepareStaged(%q) accepted an invalid container name", name)
 		}
 	}
-	in.Plan.Mounts = ms
-	if _, _, err := applecontainer.Lower(in); err == nil {
-		t.Error("a volume destination with ':' was lowered")
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("an invalid name removed %s: %v", keep, err)
 	}
 }

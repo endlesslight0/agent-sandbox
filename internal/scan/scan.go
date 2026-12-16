@@ -100,15 +100,7 @@ func Scan(in Input) []Finding {
 	}
 	for _, rel := range in.Deny {
 		orig := filepath.Join(in.Root, rel)
-		candidates := []string{orig}
-		if in.CaseInsensitive {
-			// Use the actual on-disk names from pinned directory handles:
-			// on a case-insensitive filesystem the exact spelling resolves to
-			// the same inode and would report the protected file twice. A
-			// symlinked parent reports the exact configured spelling as well
-			// as every folded candidate discovered through its name (below).
-			candidates = foldPaths(in.Root, rel)
-		}
+		candidates := denyCandidates(in.Root, rel, in.CaseInsensitive)
 		seen := map[string]bool{}
 		var seenIDs []hostfs.FileID
 		for _, p := range candidates {
@@ -195,10 +187,27 @@ func Scan(in Input) []Finding {
 	return out
 }
 
+// denyCandidates returns the case-folded on-disk spellings of rel (when
+// caseInsensitive), followed by the exact configured spelling. The exact
+// spelling is always included, even when folding fails or finds nothing: a
+// failed fold must not silently disable the deny-list check. It comes last so
+// that on a case-insensitive filesystem the actual dentry name is reported
+// first; the caller dedupes by path and file identity.
+func denyCandidates(root, rel string, caseInsensitive bool) []string {
+	var out []string
+	if caseInsensitive {
+		out = foldPaths(root, rel)
+	}
+	return append(out, filepath.Join(root, rel))
+}
+
 // foldPaths returns every existing path under root whose components match
 // rel case-insensitively. On a case-sensitive filesystem distinct-case
 // siblings (.envrc and .ENVRC) can coexist, and both must be checked. Every
 // step enumerates and descends through pinned no-follow directory descriptors.
+// It is best-effort discovery: it returns nothing on a failed enumeration and
+// stops the walk on an unreadable directory, but denyCandidates keeps the
+// exact configured spelling in the check either way.
 func foldPaths(root, rel string) []string {
 	comps, err := hostfs.RelComponents(rel)
 	if err != nil {

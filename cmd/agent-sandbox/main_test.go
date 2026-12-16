@@ -21,6 +21,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/app"
 	"k8c.io/agent-sandbox/internal/image"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/trust"
 )
 
@@ -321,6 +322,7 @@ func TestSignalContextRouting(t *testing.T) {
 		{"_proxy", "--listen=127.0.0.1:0"},
 		{"_session", "--", "true"},
 		{"_sessions"},
+		{"_ready"},
 		{"build"},
 		{"trust"},
 		{"status"},
@@ -344,6 +346,47 @@ func TestSignalContextRouting(t *testing.T) {
 	for _, args := range mainRun {
 		if !usesSignalContext(args) {
 			t.Errorf("main run command %q would keep default signal handling", args)
+		}
+	}
+}
+
+// Every _init argument error is _init output: the Apple wrapper reads the
+// exit status from the last log line, so an error before initd.Main still
+// logs the error and, on the vmnet profile, ends with the marker, whatever the
+// flag and wherever --net-profile appears (spec 12.4).
+func TestPID1ArgumentErrorsKeepExitMarker(t *testing.T) {
+	for _, args := range [][]string{
+		{"_init", "--net-profile=vmnet", "--ro-bind-from=/a:/x:/b"},
+		{"_init", "--net-profile=vmnet", "--bind-from=/a:/x:/b"},
+		{"_init", "--net-profile=vmnet", "--ro-bind-from=relative:/x"},
+		{"_init", "--net-profile=vmnet", "--idle=bogus"},
+		{"_init", "--idle=bogus", "--net-profile=vmnet"},
+		{"_init", "--net-profile", "vmnet", "--uid", "x"},
+		{"_init", "--bogus", "--net-profile=vmnet"},
+		{"_init", "--net-profile=vmnet", "positional"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(args, &stderr, (&recorder{}).cmds()); code != 1 {
+			t.Errorf("%q: exit %d, want 1; stderr %q", args, code, stderr.String())
+		}
+		if !strings.HasSuffix(stderr.String(), "\n"+initd.FormatExit(1)+"\n") {
+			t.Errorf("%q: stderr %q does not end with the exit marker", args, stderr.String())
+		}
+		if !strings.HasPrefix(stderr.String(), "agent-sandbox _init: ") || strings.Contains(stderr.String(), "agent-sandbox: ") {
+			t.Errorf("%q: stderr %q is not only _init's own error line", args, stderr.String())
+		}
+	}
+	// Podman reports the exit code itself: no marker off the vmnet profile.
+	for _, args := range [][]string{
+		{"_init", "--idle=bogus"},
+		{"_init", "--net-profile=pasta", "--bind-from=/a:/x:/b"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(args, &stderr, (&recorder{}).cmds()); code != 1 {
+			t.Errorf("%q: exit %d, want 1; stderr %q", args, code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), initd.ExitMarker) || !strings.HasPrefix(stderr.String(), "agent-sandbox _init: ") {
+			t.Errorf("%q: stderr %q, want only the error line", args, stderr.String())
 		}
 	}
 }
@@ -553,6 +596,65 @@ func TestSecondSignalTerminatesCommandIgnoringContext(t *testing.T) {
 	}
 }
 
+// Once the session starts (RunOptions.OnSession), SIGINT/SIGTERM no longer
+// cancel or kill the wrapper: the session handles them, and the wrapper
+// always survives to run the post-session scan (spec 4.2, 7).
+func TestSignalsDuringSessionReachPostScan(t *testing.T) {
+	for name, sig := range map[string]os.Signal{"SIGINT": os.Interrupt, "SIGTERM": syscall.SIGTERM} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestSessionSignalsHelper")
+			cmd.Env = append(os.Environ(), "ASB_SESSION_HELPER=1")
+			stdinR, stdinW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = stdinR.Close(); _ = stdinW.Close() }()
+			cmd.Stdin = stdinR
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			_ = stdinR.Close()
+			out := bufio.NewReader(stdout)
+			line, err := out.ReadString('\n')
+			if err != nil || line != "session\n" {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				t.Fatalf("helper did not start its session: %q, %v, stderr %q", line, err, stderr.String())
+			}
+			for range 2 {
+				if err := cmd.Process.Signal(sig); err != nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+					t.Fatal(err)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			_ = stdinW.Close() // the session ends
+			rest, _ := io.ReadAll(out)
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("exit = %v, want 0; stdout %q, stderr %q", err, rest, stderr.String())
+				}
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatal("wrapper did not finish after the session")
+			}
+			if string(rest) != "runctx=context canceled\n" {
+				t.Errorf("stdout after the session = %q, want the session-time cancellation", rest)
+			}
+		})
+	}
+}
+
 func helperPromptCheck(t *testing.T) (*trust.Check, string) {
 	t.Helper()
 	root, err := os.MkdirTemp("", "asb-prompt-")
@@ -624,4 +726,110 @@ func TestSignalHelperProcess(t *testing.T) {
 		},
 	}
 	os.Exit(runWithSignals([]string{"--", "wait"}, os.Stderr, cmds))
+}
+
+// After a session, the idle-race retry re-arms startup handling: a signal
+// that arrived during the session must not make the next one terminate, so
+// one more signal cancels and only a second terminates.
+func TestRetryRearmsSignals(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=TestRetrySignalsHelper")
+	cmd.Env = append(os.Environ(), "ASB_RETRY_HELPER=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	out := bufio.NewReader(stdout)
+	for _, want := range []string{"session\n", "retry\n"} {
+		if want == "retry\n" {
+			// The session-time signal is sent before the retry is armed.
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+		}
+		line, err := out.ReadString('\n')
+		if err != nil || line != want {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("helper line = %q, %v; want %q, stderr %q", line, err, want, stderr.String())
+		}
+		if want == "session\n" {
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	// One signal after the retry re-arm cancels, it does not terminate.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		_ = cmd.Process.Kill()
+		t.Fatalf("one signal after the retry terminated the wrapper: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	// The second one terminates a command that ignores the context.
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("second signal exit = %v, want termination", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("second signal after the retry did not terminate a command ignoring ctx")
+	}
+}
+
+func TestRetrySignalsHelper(t *testing.T) {
+	if os.Getenv("ASB_RETRY_HELPER") != "1" {
+		return
+	}
+	cmds := commands{run: func(_ context.Context, o app.RunOptions) (int, error) {
+		if o.OnSession == nil || o.OnRetry == nil {
+			return 1, errors.New("missing session hooks")
+		}
+		o.OnSession()
+		fmt.Fprintln(os.Stdout, "session")
+		time.Sleep(300 * time.Millisecond) // let the outer test send a session-time signal
+		o.OnRetry()
+		fmt.Fprintln(os.Stdout, "retry")
+		time.Sleep(3 * time.Second) // ignores ctx, like the engine Stream
+		fmt.Fprintln(os.Stdout, "done")
+		return 0, nil
+	}}
+	os.Exit(runWithSignals(nil, os.Stderr, cmds))
+}
+
+// TestSessionSignalsHelper is the subprocess of
+// TestSignalsDuringSessionReachPostScan: its "session" lasts until stdin
+// closes, then it reports the post-scan and its context state.
+func TestSessionSignalsHelper(t *testing.T) {
+	if os.Getenv("ASB_SESSION_HELPER") != "1" {
+		return
+	}
+	cmds := commands{run: func(ctx context.Context, o app.RunOptions) (int, error) {
+		if o.OnSession == nil {
+			return 1, errors.New("no OnSession callback")
+		}
+		o.OnSession()
+		fmt.Fprintln(os.Stdout, "session")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		// The first session signal cancels the run context; only a retry's
+		// startup observes it. The scan's own context is uncancellable,
+		// covered by the runSession tests.
+		fmt.Fprintf(os.Stdout, "runctx=%v\n", ctx.Err())
+		return 0, nil
+	}}
+	os.Exit(runWithSignals(nil, os.Stderr, cmds))
 }
