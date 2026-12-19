@@ -395,6 +395,11 @@ func TestPID1ArgumentErrorsKeepExitMarker(t *testing.T) {
 // it through the CLI's NotifyContext handler; _init relies on the proxy's
 // death to stop the sandbox.
 func TestProxyTerminatesOnSIGTERM(t *testing.T) {
+	if os.Getuid() == 0 {
+		// _proxy refuses to run as root by design (it runs as the sandbox
+		// user), and CI containers often run tests as root.
+		t.Skip("_proxy refuses to run as root")
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

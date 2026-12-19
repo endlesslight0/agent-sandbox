@@ -122,11 +122,14 @@ func TestOutputTailIsBounded(t *testing.T) {
 	if !errors.As(err, &ee) || ee.Code != 3 || !strings.Contains(ee.Stderr, "boom") {
 		t.Errorf("failing OutputTail = %v, want ExitError code 3 with stderr", err)
 	}
-	// The context still ends the command.
+	// The context still ends the command. The shell keeps a child around
+	// (`sleep 10 & wait`), like an engine CLI that runs its work in a
+	// child: killing only the shell must not leave Wait blocked on the
+	// child's copy of stdout.
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := (CLI{Bin: "/bin/sh"}).OutputTail(ctx, 4096, "-c", "sleep 10"); err == nil {
+	if _, err := (CLI{Bin: "/bin/sh"}).OutputTail(ctx, 4096, "-c", "sleep 10 & wait"); err == nil {
 		t.Error("cancelled OutputTail succeeded")
 	}
 	if time.Since(start) > 5*time.Second {

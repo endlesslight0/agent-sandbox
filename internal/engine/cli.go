@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // CLI runs an engine binary (podman or container) as a child process.
@@ -50,6 +51,16 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 // command prints.
 func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	// The engine CLI can run the real work in a child of its own (a shell
+	// wrapper). exec kills only the direct child, and a grandchild holding
+	// stdout open would keep Wait blocked past the context: run the CLI in
+	// its own process group, kill the group, and bound the wait for I/O so
+	// an escaped process cannot block it forever either.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = time.Second
 	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
