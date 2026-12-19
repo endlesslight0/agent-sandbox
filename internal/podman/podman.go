@@ -454,6 +454,9 @@ func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (in
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
+// StoppedExitCode implements engine.Engine: podman's listing reports it.
+func (c Client) StoppedExitCode(_ context.Context, ct engine.Container) int { return ct.ExitCode }
+
 // ReadyArgs is the readiness probe's argv (spec 4.2): the staged binary's
 // _ready subcommand, by absolute path, as nobody, in /. Running a
 // PATH-resolved `test` as the container's root would let a mount on root's
@@ -467,7 +470,7 @@ func ReadyArgs(container string) []string {
 // with ctx, unlike the interactive Stream.
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 	_, err := c.R.Output(ctx, ReadyArgs(container)...)
-	return engine.ExitCode(ctx, err)
+	return engine.ReadyExitCode(ctx, err)
 }
 
 // EnsureNetwork implements engine.Engine. pasta gives every container its

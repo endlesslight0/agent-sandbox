@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +22,7 @@ func TestInspectSecretsKeepsModeForTheDoctorRow(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := inspectSecrets(path, "file", "agent-sandbox-test-unit", false)
+	s := inspectSecrets(context.Background(), path, "file", "agent-sandbox-test-unit", false)
 	if !s.Present || s.Mode.Perm() != 0o644 || s.Err == nil {
 		t.Fatalf("inspectSecrets = %+v", s)
 	}
@@ -37,12 +38,23 @@ func TestInspectSecretsKeepsModeForTheDoctorRow(t *testing.T) {
 	}
 }
 
+// Keychain reads (which can show an access prompt) run under doctor's
+// context: a cancelled doctor does not keep reading the store.
+func TestInspectSecretsUsesTheCommandContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := inspectSecrets(ctx, filepath.Join(t.TempDir(), "secrets.env"), "keychain", "agent-sandbox-test-unit", false)
+	if !errors.Is(s.Err, context.Canceled) {
+		t.Errorf("inspectSecrets with a cancelled context: Err = %v, want context.Canceled", s.Err)
+	}
+}
+
 func TestInspectSecretsReadsNamesOnly(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secrets.env")
 	if err := os.WriteFile(path, []byte("CLAUDE_CODE_OAUTH_TOKEN=secret-value\nOPENCODE_API_KEY=other\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := inspectSecrets(path, "file", "agent-sandbox-test-unit", false)
+	s := inspectSecrets(context.Background(), path, "file", "agent-sandbox-test-unit", false)
 	if !s.Present || s.Mode.Perm() != 0o600 || s.Err != nil {
 		t.Fatalf("inspectSecrets = %+v", s)
 	}
@@ -103,5 +115,31 @@ func TestDoctorProjectUsesTheRunSpelling(t *testing.T) {
 	want := resolveProject(canonicalHostPath(variant))
 	if got.Root != want.Root || got.ID != want.ID || want.Root != root {
 		t.Errorf("doctorProject(%q) = root %q id %q; want the run's root %q id %q (%q)", variant, got.Root, got.ID, want.Root, want.ID, root)
+	}
+}
+
+// The CLI installs the kernel as default.kernel-<arch>, a symlink to the
+// versioned vmlinux file (container CLI 1.8.0); a dangling link or a missing
+// file is not installed.
+func TestKernelInstalledFollowsTheDefaultLink(t *testing.T) {
+	root := t.TempDir()
+	kernels := filepath.Join(root, "kernels")
+	if err := os.MkdirAll(kernels, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if kernelInstalled(root, "arm64") {
+		t.Error("missing kernel reported installed")
+	}
+	if err := os.Symlink(filepath.Join(kernels, "vmlinux-6.18.5-177"), filepath.Join(kernels, "default.kernel-arm64")); err != nil {
+		t.Fatal(err)
+	}
+	if kernelInstalled(root, "arm64") {
+		t.Error("dangling default link reported installed")
+	}
+	if err := os.WriteFile(filepath.Join(kernels, "vmlinux-6.18.5-177"), []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !kernelInstalled(root, "arm64") {
+		t.Error("linked kernel reported missing")
 	}
 }

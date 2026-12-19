@@ -832,3 +832,54 @@ func TestLockStateWithinTimesOut(t *testing.T) {
 	}
 	unlock()
 }
+
+// A protected path whose no-follow lookup fails is reported, never silently
+// dropped: a session sharing the parent directory read-write can make it
+// unsearchable so the post-session scan cannot see a change (spec 7, 12.6).
+func TestScanReportsProtectedPathsItCannotCheck(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	// An external protected file whose parent cannot be searched.
+	root := realTemp(t)
+	base := realTemp(t)
+	ext := filepath.Join(base, "d", "x.conf")
+	mk(t, base, map[string]string{"d/x.conf": "x"})
+	if err := os.Chmod(filepath.Join(base, "d"), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(base, "d"), 0o755) })
+	got := Scan(Input{Root: root, External: []ExternalFile{{Path: ext, Guest: "/data/x.conf"}}})
+	if len(got) != 1 || got[0].Path != ext || !strings.Contains(got[0].Reason, "could not be scanned") {
+		t.Errorf("unsearchable external file: findings = %+v, want a could-not-be-scanned finding for %s", got, ext)
+	}
+
+	// A deny-list file below a directory that can be listed (so the walk
+	// does not complain) but not searched.
+	root = realTemp(t)
+	mk(t, root, map[string]string{".claude/settings.json": "{}"})
+	if err := os.Chmod(filepath.Join(root, ".claude"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(root, ".claude"), 0o755) })
+	deny := filepath.Join(root, ".claude", "settings.json")
+	got = Scan(Input{Root: root, Deny: []string{".claude/settings.json"}})
+	var have bool
+	for _, f := range got {
+		have = have || (f.Path == deny && strings.Contains(f.Reason, "could not be scanned"))
+	}
+	if !have {
+		t.Errorf("unsearchable deny-list parent: findings = %+v, want a could-not-be-scanned finding for %s", got, deny)
+	}
+
+	// A tree root that cannot be pinned.
+	gone := filepath.Join(realTemp(t), "gone")
+	got = Scan(Input{Root: gone, Deny: []string{".envrc"}})
+	have = false
+	for _, f := range got {
+		have = have || (f.Path == gone && strings.Contains(f.Reason, "could not be scanned"))
+	}
+	if !have {
+		t.Errorf("unpinnable root: findings = %+v, want a could-not-be-scanned finding for %s", got, gone)
+	}
+}

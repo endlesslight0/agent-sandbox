@@ -35,13 +35,14 @@ type world struct {
 	vanish          bool  // the first exec finds the container gone
 	initFails       bool
 	inspectFails    bool
-	removeFails     bool // container rm fails
-	expireOnProbe   bool // the next ready probe finds the container exited
-	sessions        int  // processes podman top reports besides PID 1/proxy
-	runFails        bool // container run fails (e.g. invalid resources)
-	readyAfter      int  // ready probes that fail before the ready file appears
-	readyCode       int  // their exit code (default 1: no file yet)
-	dieOnStart      bool // _init fails: the container exits before ready
+	removeFails     bool   // container rm fails
+	expireOnProbe   bool   // the next ready probe finds the container exited
+	sessions        int    // processes podman top reports besides PID 1/proxy
+	runFails        bool   // container run fails (e.g. invalid resources)
+	readyAfter      int    // ready probes that fail before the ready file appears
+	readyCode       int    // their exit code (default 1: no file yet)
+	readyOut        string // their stderr
+	dieOnStart      bool   // _init fails: the container exits before ready
 	labels          map[string]string
 	leftovers       []leftoverInit // leftover one-shot volume init containers
 	volRoot         string         // host mountpoints of the fake volumes
@@ -190,9 +191,9 @@ func (w *world) handle(args []string) podmantest.Result {
 		if w.readyAfter > 0 {
 			w.readyAfter--
 			if w.readyCode != 0 {
-				return podmantest.Result{Code: w.readyCode}
+				return podmantest.Result{Code: w.readyCode, Out: w.readyOut}
 			}
-			return podmantest.Result{Code: 1}
+			return podmantest.Result{Code: 1, Out: w.readyOut}
 		}
 		return podmantest.Result{}
 	case args[0] == "exec":
@@ -981,6 +982,56 @@ func TestStaleRunningContainerStillWaitsUntilReady(t *testing.T) {
 	}
 	if n := len(f.CallsWith("run", "-d")); n != 0 {
 		t.Errorf("replaced a stale sandbox without --replace: %d", n)
+	}
+}
+
+// A sandbox started by a binary from before the `_ready` probe rejects the
+// subcommand with the old root command's positional-argument error and exit
+// 1, the probe's own "no file yet". Reuse must refuse at once, naming the
+// fix, and never remove the old sandbox or poll it until the timeout.
+func TestStaleRunningContainerWithoutReadyProbeIsRefusedNotRemoved(t *testing.T) {
+	for _, sessions := range []int{0, 1} {
+		w := &world{
+			state: "running", readyAfter: 1 << 30, sessions: sessions,
+			readyOut: `agent-sandbox: unexpected argument "_ready"; put the command after --` + "\n",
+			labels:   map[string]string{labels.Binary: "old", labels.Name: "default"},
+		}
+		s, f, _ := newSandbox(t, w)
+		s.BinaryHash = "new"
+		s.ReadyTimeout, s.ReadyPoll = 300*time.Millisecond, time.Millisecond
+		_, err := s.Exec(context.Background(), execArgv)
+		if err == nil || !strings.Contains(err.Error(), "older agent-sandbox binary") ||
+			!strings.Contains(err.Error(), "agent-sandbox stop -n default") || !strings.Contains(err.Error(), "--replace") {
+			t.Fatalf("sessions %d: err = %v, want the older-binary refusal", sessions, err)
+		}
+		if probes := len(f.CallsWith(podman.ReadyArgs("asb-x-default")...)); probes != 1 {
+			t.Errorf("sessions %d: ready probes = %d, want 1 (no polling)", sessions, probes)
+		}
+		if n := len(f.CallsWith("rm")) + len(f.CallsWith("stop")); n != 0 {
+			t.Errorf("sessions %d: removed or stopped the old sandbox: %q", sessions, f.Calls())
+		}
+		if len(sessionExecs(f)) != 0 || len(f.CallsWith("run", "-d")) != 0 {
+			t.Errorf("sessions %d: calls = %q", sessions, f.Calls())
+		}
+	}
+}
+
+// Only a stale sandbox can carry a binary without `_ready`: the same text from
+// a current one is not special and is polled like any "no file yet".
+func TestCurrentContainerOldProbeTextIsNotSpecial(t *testing.T) {
+	w := &world{
+		state: "running", readyAfter: 2,
+		readyOut: `agent-sandbox: unexpected argument "_ready"; put the command after --` + "\n",
+		labels:   map[string]string{labels.Binary: "bin"},
+	}
+	s, f, _ := newSandbox(t, w)
+	s.BinaryHash = "bin"
+	s.ReadyPoll = time.Millisecond
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if probes := len(f.CallsWith(podman.ReadyArgs("asb-x-default")...)); probes != 3 {
+		t.Errorf("ready probes = %d, want 3", probes)
 	}
 }
 

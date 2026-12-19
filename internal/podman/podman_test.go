@@ -603,6 +603,21 @@ func TestVolumeInitializedRequiresRegularNonSymlinkMarker(t *testing.T) {
 	}
 }
 
+// A sandbox started by a binary from before `_ready` refuses the subcommand
+// with its root command's positional-argument error and exit 1; that is not
+// the probe's "no file yet" (spec 2.4).
+func TestProbeReadyReportsABinaryWithoutTheProbe(t *testing.T) {
+	for out, want := range map[string]int{
+		"": 1,
+		`agent-sandbox: unexpected argument "_ready"; put the command after --` + "\n": engine.ReadyUnsupported,
+	} {
+		f := &podmantest.Fake{Handler: func([]string) podmantest.Result { return podmantest.Result{Code: 1, Out: out} }}
+		if code, err := (podman.Client{R: f}).ProbeReady(context.Background(), "c"); err != nil || code != want {
+			t.Errorf("stderr %q: ProbeReady = %d, %v; want %d", out, code, err, want)
+		}
+	}
+}
+
 // The readiness probe runs the staged binary by absolute path as nobody, in
 // /: never a PATH-resolved `test` as the container's root (spec 4.2).
 func TestProbeReadyIsUnprivilegedAbsolute(t *testing.T) {

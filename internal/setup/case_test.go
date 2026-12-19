@@ -137,6 +137,13 @@ func TestCaseSensitivityCreateVolume(t *testing.T) {
 	if !strings.Contains(s.Render(), "delete it with `diskutil apfs deleteVolume /Volumes/Code`") {
 		t.Errorf("summary = %s", s.Render())
 	}
+	// Spec 13.2: a new volume is separate for Spotlight and Time Machine
+	// (which includes it by default), and the user moves projects.
+	for _, want := range []string{"Spotlight", "Time Machine", "includes it by default", "move"} {
+		if !strings.Contains(pr.out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, pr.out.String())
+		}
+	}
 }
 
 func TestCaseSensitivityCreateDeclinedRunsNothing(t *testing.T) {

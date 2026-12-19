@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 
@@ -322,17 +321,26 @@ func TestServiceForCanonicalSpellings(t *testing.T) {
 	}
 }
 
-// Reserved names never enter the exec environment, so the store does not
-// surface them as keys.
-func TestKeychainKeysSkipsReserved(t *testing.T) {
+// Reserved and invalid names are refused as in secrets.env (spec 3.2): never
+// silently dropped, so the user learns why a key is missing. The error names
+// the item and how to delete it, never a value.
+func TestKeychainKeysRefusesReservedAndInvalidNames(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("testdata", "dump-keychain.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	b = bytes.ReplaceAll(b, []byte("OPENCODE_API_KEY"), []byte("HOME"))
-	keys, err := NewKeychainStore(&fakeKeychain{dump: b}, defaultKeychainService).Keys(context.Background())
-	if err != nil || !slices.Equal(keys, []string{"CLAUDE_CODE_OAUTH_TOKEN"}) {
-		t.Errorf("keys = %q, %v", keys, err)
+	for bad, want := range map[string]string{"HOME": "reserved", "BAD:NAME": "BAD:NAME"} {
+		dump := bytes.ReplaceAll(b, []byte("OPENCODE_API_KEY"), []byte(bad))
+		keys, err := NewKeychainStore(&fakeKeychain{dump: dump}, defaultKeychainService).Keys(context.Background())
+		if err == nil || keys != nil {
+			t.Errorf("%s: keys = %q, %v; want a refusal", bad, keys, err)
+			continue
+		}
+		for _, w := range []string{bad, want, "security delete-generic-password -s " + defaultKeychainService} {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: error %q lacks %q", bad, err, w)
+			}
+		}
 	}
 }
 

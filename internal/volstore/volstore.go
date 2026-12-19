@@ -114,6 +114,10 @@ func readMetadata(projectDir, projectID string) (string, bool) {
 	return readMetadataAt(d, projectID)
 }
 
+// ensureLockName is the per-project EnsureProject lock file in the volumes
+// root; removing the project's directory removes it too.
+func ensureLockName(projectID string) string { return "." + projectID + ".ensure.lock" }
+
 // EnsureProject creates the project's volume directory and writes safe
 // project-root metadata atomically. It verifies the metadata and refuses
 // symlinks or a root that does not hash to the project ID. A pre-existing
@@ -136,7 +140,7 @@ func EnsureProject(volumesRoot, projectID, projectRoot string) (string, error) {
 	if err := os.MkdirAll(volumesRoot, 0o700); err != nil {
 		return "", err
 	}
-	unlock, err := flock.Lock(filepath.Join(volumesRoot, "."+projectID+".ensure.lock"))
+	unlock, err := flock.Lock(filepath.Join(volumesRoot, ensureLockName(projectID)))
 	if err != nil {
 		return "", err
 	}

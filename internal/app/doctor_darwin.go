@@ -49,13 +49,16 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 	e := newEngine()
 	pr := runtimeProbes(ctx, p, e)
 	pr.GlobalConfigErr = cfgErr
-	pr.Secrets = inspectSecrets(p.SecretsFile(), cfg.SecretsStore, secrets.ServiceFor(p), cfg.KeychainPrompt)
+	pr.Secrets = inspectSecrets(ctx, p.SecretsFile(), cfg.SecretsStore, secrets.ServiceFor(p), cfg.KeychainPrompt)
 	pr.HostClaude = lookPath("claude")
 	pr.HostOpenCode = lookPath("opencode")
 	pr.Project = doctor.Project{
 		IsProject:            proj.HasGit,
 		AllowCaseInsensitive: cfg.AllowCaseInsensitiveFS,
 		ProjectsDir:          cfg.ProjectsDir,
+	}
+	if cfg.ProjectsDir != "" {
+		pr.Project.ProjectsDirCaseSensitive, pr.Project.ProjectsDirErr = hostfs.CaseSensitive(cfg.ProjectsDir)
 	}
 	pr.Seed = inspectSeed(p.HomeSeedDir())
 	pr.CaseSensitiveVolumes, pr.CaseVolumesErr = caseProbes{home: p.Home, out: setup.ExecOutput{}}.CaseSensitiveVolumes()
@@ -131,9 +134,7 @@ func runtimeProbes(ctx context.Context, p paths.Paths, e engine.Engine) doctor.P
 	if appRoot == "" {
 		appRoot = filepath.Join(p.Home, "Library", "Application Support", "com.apple.container")
 	}
-	if fi, err := os.Stat(filepath.Join(appRoot, "kernels", "default.kernel-"+info.Arch)); err == nil && fi.Mode().IsRegular() {
-		pr.KernelInstalled = true
-	}
+	pr.KernelInstalled = kernelInstalled(appRoot, info.Arch)
 	if _, err := selfbin.LinuxBinary(); err == nil {
 		pr.GuestBinary = true
 	} else {
@@ -144,6 +145,15 @@ func runtimeProbes(ctx context.Context, p paths.Paths, e engine.Engine) doctor.P
 
 // baseImageTag returns the current base image tag, or "" when it is not
 // built. It computes the same tag image.EnsureBase uses.
+// kernelInstalled reports whether Apple container's default kernel is
+// installed: <appRoot>/kernels/default.kernel-<arch>, which the CLI makes a
+// symlink to the versioned vmlinux file (seen with container CLI 1.8.0), so
+// the link is followed to a regular file.
+func kernelInstalled(appRoot, arch string) bool {
+	fi, err := os.Stat(filepath.Join(appRoot, "kernels", "default.kernel-"+arch))
+	return err == nil && fi.Mode().IsRegular()
+}
+
 func baseImageTag(ctx context.Context, e engine.Engine, p paths.Paths, base string) string {
 	dir, cleanup, err := image.BaseContext(base, p.BaseOverrideDir(), p.RuntimeDir)
 	if err != nil {
@@ -181,11 +191,12 @@ func lookPath(name string) string {
 	return p
 }
 
-func inspectSecrets(path, storeKind, keychainService string, keychainPrompt bool) doctor.Secrets {
+// inspectSecrets reads the stores under ctx, doctor's command context: a
+// Keychain read can wait on an access prompt and must stop with it.
+func inspectSecrets(ctx context.Context, path, storeKind, keychainService string, keychainPrompt bool) doctor.Secrets {
 	if storeKind == "" {
 		storeKind = "file"
 	}
-	ctx := context.Background()
 	file := secrets.FileStore{Path: path}
 	fileKeys, fileKeysErr := file.Keys(ctx)
 	keychain := secrets.NewKeychainStore(secrets.ExecRunner{}, keychainService, keychainPrompt)

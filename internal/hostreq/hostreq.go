@@ -13,11 +13,9 @@ import (
 const MinMacOSMajor = 26
 
 // MinContainer is the oldest Apple container CLI this code was verified
-// against; the spec records 1.7.1.
+// against; the spec records 1.7.1. It is the only place the version is
+// written: ContainerOK parses it, so the check and every message agree.
 const MinContainer = "1.7.0"
-
-// minContainerMajor and minContainerMinor are MinContainer, parsed.
-const minContainerMajor, minContainerMinor = 1, 7
 
 // Parse reads major.minor from v, which may be bare ("26.7.3", "1.8.0") or
 // embedded in text ("Version 26.7.3 (Build 25G342)"): the first
@@ -56,4 +54,7 @@ func AtLeast(v string, wantMajor, wantMinor int) bool {
 func MacOSOK(v string) bool { return AtLeast(v, MinMacOSMajor, 0) }
 
 // ContainerOK reports whether v is a supported Apple container CLI version.
-func ContainerOK(v string) bool { return AtLeast(v, minContainerMajor, minContainerMinor) }
+func ContainerOK(v string) bool {
+	maj, min, ok := Parse(MinContainer)
+	return ok && AtLeast(v, maj, min)
+}

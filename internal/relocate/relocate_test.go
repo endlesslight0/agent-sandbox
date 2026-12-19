@@ -108,10 +108,76 @@ func TestPrepareAndClone(t *testing.T) {
 		t.Error("an untracked file was copied")
 	}
 
-	// A second run finds the clone and reuses it.
+	// A second run finds the clone and reuses it. What a new clone would
+	// leave behind is shown only before cloning, so an existing clone skips
+	// that walk (git status --ignored can be slow on a large tree).
 	again, err := Prepare(ctx, src, dir)
 	if err != nil || !again.Existing || again.Dst != p.Dst {
 		t.Errorf("second Prepare = %+v, %v", again, err)
+	}
+	if again.LeftBehind != nil {
+		t.Errorf("existing clone: LeftBehind = %q, want it not computed", again.LeftBehind)
+	}
+}
+
+// .agent-sandbox without tracked files is copied whole by Clone, ignored or
+// not, so none of it is listed as left behind; a tracked one is not copied,
+// so its untracked and ignored files are listed.
+func TestLeftBehindMatchesWhatCloneCopies(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		tracked, ignore bool
+		want, notWant   []string
+	}{
+		"untracked":       {notWant: []string{".agent-sandbox"}},
+		"ignored":         {ignore: true, notWant: []string{".agent-sandbox"}},
+		"tracked":         {tracked: true, want: []string{"untracked: .agent-sandbox/local.toml"}},
+		"tracked+ignored": {tracked: true, ignore: true, want: []string{"ignored: .agent-sandbox/local.toml"}},
+	} {
+		src := newRepo(t, "proj")
+		if tc.tracked {
+			write(t, filepath.Join(src, ".agent-sandbox", "config.toml"), "network = \"restricted\"\n")
+			git(t, src, "add", ".agent-sandbox/config.toml")
+			git(t, src, "commit", "-q", "-m", "config")
+		}
+		if tc.ignore {
+			ignore := ".agent-sandbox/\n"
+			if tc.tracked {
+				ignore = ".agent-sandbox/local.toml\n"
+			}
+			write(t, filepath.Join(src, ".gitignore"), ignore)
+			git(t, src, "add", ".gitignore")
+			git(t, src, "commit", "-q", "-m", "ignore")
+		}
+		write(t, filepath.Join(src, ".agent-sandbox", "local.toml"), "x = 1\n")
+		write(t, filepath.Join(src, ".agent-sandbox", "sub", "f"), "y\n")
+		if tc.tracked {
+			_ = os.RemoveAll(filepath.Join(src, ".agent-sandbox", "sub"))
+		}
+		// A user config that lists every untracked file must not change it.
+		git(t, src, "config", "status.showUntrackedFiles", "all")
+		p, err := Prepare(ctx, src, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		left := strings.Join(p.LeftBehind, "\n")
+		for _, w := range tc.want {
+			if !strings.Contains(left, w) {
+				t.Errorf("%s: left behind lacks %q:\n%s", name, w, left)
+			}
+		}
+		for _, w := range tc.notWant {
+			if strings.Contains(left, w) {
+				t.Errorf("%s: %q is copied, not left behind:\n%s", name, w, left)
+			}
+		}
+		if err := p.Clone(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, err = os.Stat(filepath.Join(p.Dst, ".agent-sandbox", "local.toml"))
+		if copied := err == nil; copied == tc.tracked {
+			t.Errorf("%s: local.toml copied = %v, but listed as left behind = %v", name, copied, tc.tracked)
+		}
 	}
 }
 
@@ -229,5 +295,50 @@ func TestCloneKeepsAgentSandboxModes(t *testing.T) {
 			}
 		}
 		t.Errorf("copied %s tree hash differs from the source's", trust.DirName)
+	}
+}
+
+// .agent-sandbox is copied from descriptors opened without following
+// symlinks: a file or directory swapped for a symlink after its kind was
+// checked (another host-side writer) is refused, and the target's content
+// never reaches the clone.
+func TestCopyTreeRefusesASymlinkSwappedInAfterTheCheck(t *testing.T) {
+	for _, swap := range []string{"secret.toml", "sub"} {
+		base := t.TempDir()
+		src := filepath.Join(base, "src", ".agent-sandbox")
+		write(t, filepath.Join(src, "secret.toml"), "mine\n")
+		write(t, filepath.Join(src, "sub", "f"), "mine\n")
+		outside := filepath.Join(base, "outside")
+		write(t, filepath.Join(outside, "f"), "SECRET\n")
+		write(t, filepath.Join(base, "id_ed25519"), "SECRET\n")
+		target := filepath.Join(base, "id_ed25519")
+		if swap == "sub" {
+			target = outside
+		}
+		copyTreeHook = func(path string) {
+			if path != filepath.Join(src, swap) {
+				return
+			}
+			if err := os.RemoveAll(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dst := filepath.Join(base, "dst", ".agent-sandbox")
+		err := copyTree(src, dst)
+		copyTreeHook = nil
+		if err == nil {
+			t.Errorf("swap %s: copyTree succeeded", swap)
+		}
+		_ = filepath.WalkDir(filepath.Join(base, "dst"), func(p string, d os.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				if b, _ := os.ReadFile(p); strings.Contains(string(b), "SECRET") {
+					t.Errorf("swap %s: the symlink target was copied to %s", swap, p)
+				}
+			}
+			return nil
+		})
 	}
 }

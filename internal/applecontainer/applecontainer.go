@@ -312,7 +312,9 @@ func matches(got, want map[string]string) bool {
 }
 
 // ListContainers implements engine.Engine. The CLI has no --filter, so the
-// labels are matched client-side.
+// labels are matched client-side. A stopped container's exit code is not in
+// the listing; it is left engine.ExitNotRead for StoppedExitCode, so a
+// listing (every run, status, stop and prune) never reads logs.
 func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]engine.Container, error) {
 	var raw []containerJSON
 	if err := c.listJSON(ctx, []string{"list", "--all", "--format", "json"}, &raw); err != nil {
@@ -324,19 +326,25 @@ func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]e
 			continue
 		}
 		ec := cj.engineContainer()
-		// The exit code comes from the logs, and only agent-sandbox
-		// containers have _init's exit marker: never read (or keep in
-		// memory) a foreign stopped container's log on every start.
 		if ec.State == "stopped" && cj.Status.ExitCode == nil {
-			if cj.Configuration.Labels[labels.Managed] == labels.ManagedValue {
-				ec.ExitCode = c.exitFromLogs(ctx, cj.ID)
-			} else {
-				ec.ExitCode = engine.ExitUnknown
-			}
+			ec.ExitCode = engine.ExitNotRead
 		}
 		out = append(out, ec)
 	}
 	return out, nil
+}
+
+// StoppedExitCode implements engine.Engine. The code comes from the logs,
+// and only agent-sandbox containers have _init's exit marker: a foreign
+// stopped container's log is never read.
+func (c Client) StoppedExitCode(ctx context.Context, ct engine.Container) int {
+	if ct.ExitCode != engine.ExitNotRead {
+		return ct.ExitCode
+	}
+	if ct.Labels[labels.Managed] != labels.ManagedValue {
+		return engine.ExitUnknown
+	}
+	return c.exitFromLogs(ctx, ct.ID)
 }
 
 // exitLogTail bounds how much of a stopped container's log exitFromLogs
@@ -650,7 +658,7 @@ func execAsNobody(container string, argv ...string) []string {
 // one until the timeout.
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 	_, err := c.R.Output(ctx, ReadyArgs(container)...)
-	code, cerr := engine.ExitCode(ctx, err)
+	code, cerr := engine.ReadyExitCode(ctx, err)
 	if cerr == nil && code == 1 && (isNotFound(err, "container") || isContainerNotRunning(err)) {
 		return 125, nil
 	}

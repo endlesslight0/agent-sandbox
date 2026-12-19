@@ -156,7 +156,11 @@ agent-sandbox setup
    - running with the same image ID and binary hash: prove it is ready (below) and use it;
    - running with a different image ID or binary hash: warn
      `sandbox runs an older image or agent-sandbox binary; 'agent-sandbox stop -n NAME' or --replace to pick up the new one` and use it anyway
-     after the ready check; with `--replace`, stop and remove it and continue as if absent;
+     after the ready check; with `--replace`, stop and remove it and continue as if absent. A binary from before the
+     `_ready` probe refuses it as an unexpected positional argument (exit 1, which would read as "no file yet"); the
+     engines report that diagnostic as `engine.ReadyUnsupported`, and a reused sandbox whose binary label differs is
+     then refused at once with `agent-sandbox stop -n NAME` / `--replace` as the fix, without polling to the timeout
+     and without stopping or removing it (its sessions keep running);
    - a running container is reusable only after the ready probe (section 4.2) succeeds: a previous invocation may
      have been interrupted while `_init` was still applying setup, so a running container is not assumed ready.
      Wait up to the ready timeout. If a reused container stops before the probe succeeds, clean it up as an exited
@@ -498,7 +502,9 @@ is shared between projects: a shared home would let an agent in project A plant 
     state only under the data dir, stores the project root in `.project` metadata (validated to hash to the project
     ID), and writes a `.<suffix>.ready` completion marker outside the sandbox-writable directory (so a session
     cannot delete readiness). Per-volume `flock`s serialize concurrent starts of the same project, and metadata
-    writes are atomic. Project-directory creation is serialized by a lock in the volumes root; an existing directory
+    writes are atomic. Project-directory creation is serialized by a per-project lock file in the volumes root
+    (`.<project-id>.ensure.lock`), which removing the project's last volume deletes with the project directory (removal
+    runs under the exclusive prune lock, which excludes every start that could hold it); an existing directory
     without metadata is adopted only when empty or containing solely our own regular `.project-*` temp files (which
     are cleaned); any foreign/unknown content is refused untouched (nothing deleted). `List` and `RemoveVolume` accept
     only `config.VolumeSuffixes()` (home plus cache presets); unknown suffix directories are never listed or removed.
@@ -797,7 +803,15 @@ read-only and only the `go-mod` volume, no home volume and no secrets, on full n
 own network). It runs `go mod download`, for a module with `-modfile` copies of `go.mod`/`go.sum` in `/tmp`, so the
 tree is never written. The go command alone runs, and the settings that choose hosts are pinned, overriding the
 image: `GOPROXY=https://proxy.golang.org` (no `direct`), `GOVCS=*:off`, `GOSUMDB=sum.golang.org`, `GOENV=off`,
-`GOFLAGS`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` and `GOINSECURE` empty, `GOTOOLCHAIN=auto`. `go.mod` is the agent's
+`GOFLAGS`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` and `GOINSECURE` empty, `GOTOOLCHAIN=local`. The cache is
+session-writable, and Go runs an extracted toolchain from its module cache without re-hashing it (it checks only the
+`.ziphash` file, whose h1 sum is public), so this full-network container never runs a go binary from the shared
+cache: the image's go selects the toolchain (`GOTOOLCHAIN=auto go env GOROOT`) against a fresh private `GOMODCACHE`
+in the container's `/tmp`, where a toolchain that `go.mod`/`go.work` asks for is downloaded and checked against
+`sum.golang.org`; `go mod download` then runs that binary with `GOTOOLCHAIN=local`, and the verified toolchain zip is
+copied into the shared cache (best effort) so the sessions' own go can switch to it offline. A `go.work` copy gets
+every relative `use` path and directory replacement made absolute by an awk program that reads the tree path from
+the environment (never interpolated into the program). `go.mod` is the agent's
 and can name any module path; with these settings that reaches only `proxy.golang.org` (allowed in the sandbox anyway)
 and the zips it redirects to. The sha256 of `go.mod`, `go.sum`, `go.work` and `go.work.sum` is recorded in
 `state/<project-id>/go-modules` after a successful download, and a start with the same hash and an existing volume
@@ -1009,7 +1023,12 @@ protected.
     not cover a distinct folded sibling on a case-sensitive filesystem. Protected host files outside
     the tree that are guest read-only file binds (worktree admin files, read-only files inside external read-write
     directory mounts) are checked as well;
-  - every directory the walk cannot read, since it could hide a nested `.git`.
+  - every directory the walk cannot read, since it could hide a nested `.git`;
+  - every protected path the scan cannot look up (`could not be scanned: <error>`): a deny-list candidate whose
+    no-follow lookup fails below a directory the walk did not already report (for example a listable but
+    unsearchable parent), every deny-list path when the tree root cannot be pinned, and a protected external file
+    whose lookup fails (a session sharing its parent read-write can make that parent unsearchable). A path the scan
+    cannot check is never treated as clean.
 - The walk uses `lstat` and never follows symlinks. Deny-list existence checks, case-folded sibling discovery and
   protected-file snapshots walk component-by-component with fd-relative no-follow opens from the pinned tree root
   (and from `/` for extra absolute host paths), enumerating and descending through pinned directory descriptors,
@@ -1179,7 +1198,11 @@ The README states these plainly:
   `_init` installing the lock. `_init` verifies every expected runtime read-only directory target
   (`--ro-runtime`, passed by lowering) is still present and `ro` in `/proc/self/mountinfo` after the locks and guest
   binds and fails closed before `/run/asb/ready` if it is missing or writable, which catches a moved-away/writable
-  target at verification time but does not eliminate the concurrent-session startup rename window itself.
+  target at verification time but does not eliminate the concurrent-session startup rename window itself. The leaf of
+  a guest `--ro-bind` is not compared with an identity the host recorded: in every running sandbox of the project a
+  protected leaf is itself a mountpoint, so renaming, unlinking or replacing it fails (`EBUSY`) and hard-linking it
+  fails (`EXDEV`); only a sandbox in which that path was not protected (it did not exist when that sandbox started,
+  section 5.2) can swap it, and such a sandbox can already write the path itself.
 
 ## 12. Apple container engine (macOS)
 
@@ -1218,7 +1241,7 @@ and `container system status` == running. agent-sandbox never starts the service
 | CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; the name is the default hostname. | `_init --hostname`; `nproc`; `_sessions`; client-side label filtering. |
 | Run identity | `container run --uid N --gid M` (like `exec --uid/--gid`) runs the container's process as N:M with only M as a group: `id -u`, `id -g`, `id -G` print N, M, M (verified 2026-12-19 on macOS 26.7.4, container CLI 1.8.0, with `--cap-drop ALL`). | The Go module download container (4.5, `applecontainer.GoDownloadArgs`) runs as the host uid:gid with `--uid/--gid`; `TestGoDownloadArgsApple` pins the argv. |
 | Builder | `container build` runs BuildKit in a separate builder VM (default 2 CPU / 2 GB). | The Fedora 45 base (node + agents) builds in ~150 s; no `-m` needed. |
-| Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listing reads it for stopped containers keeping only a bounded tail of the log (the marker is last, and a sandbox can flood its log), and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
+| Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listings never read logs (the code is left `engine.ExitNotRead`), and `Engine.StoppedExitCode` reads it on demand only for the stopped managed container the start cleans up, keeping only a bounded tail of the log (the marker is last, and a sandbox can flood its log), and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
 
 ### 12.3 Run lowering
 
@@ -1505,7 +1528,7 @@ hash the same descriptor, and skip symlinks/non-regular files (including a symli
 Unix-domain sockets, whose open otherwise returns ENXIO). `scan.Compare` reports changes/deletions against it, and
 `scan` matches deny-list components and nested `.GIT` entries with `EqualFold`, checking the exact configured
 spelling and every case-folded sibling path (a distinct `.ENVRC` beside `.envrc` on a case-sensitive volume is
-reported; a fold that cannot enumerate never drops the exact configured spelling from the candidates, each candidate is looked up no-follow, and one whose intermediate directory cannot be opened is skipped, which the walk reports separately as an unscanned directory), reporting symlinked intermediate components as findings for the exact spelling and every discovered
+reported; a fold that cannot enumerate never drops the exact configured spelling from the candidates, each candidate is looked up no-follow, and one whose intermediate directory cannot be opened is reported as `could not be scanned` unless the walk already reports that directory as unscanned), reporting symlinked intermediate components as findings for the exact spelling and every discovered
 folded candidate rather than silence, and treating a top-level `.GIT` as expected only when it and `.git` are the
 same no-follow directory entry (a real case-insensitive alias; a sole `.GIT` on a case-sensitive volume is
 reported even with the opt-in). The ro/worktree case gate resolves `hostgit.GitDirs` once per run and reuses that
@@ -1575,9 +1598,12 @@ a git work tree with commits; root discovery is pure Go and every `git` call goe
 is `projects_dir/<base name>`:
 
 - a new clone needs a terminal and a yes (default yes); it lists what is not carried over (uncommitted, untracked and
-  ignored files, stash entries, linked worktrees), clones, points `origin` at the source's `origin`, and copies an
+  ignored files, stash entries, linked worktrees; nothing under a `.agent-sandbox/` that `HEAD` does not track, since
+  that is copied whole, ignored or not), clones, points `origin` at the source's `origin`, and copies such an
   untracked `.agent-sandbox/` (regular files and directories only, with their exact modes, so its tree hash is
-  unchanged);
+  unchanged; the walk is fd-relative and opens every directory and file without following symlinks, copying each
+  file from its one descriptor, so an entry swapped for a symlink during the copy is refused). That list is computed
+  only for a new clone: a run that finds an existing clone does not walk the source's ignored files;
 - an existing target must share a root commit with the source and be the top of its own work tree; if its HEAD
   differs from the source's, the run refuses without a terminal and otherwise asks `Continue in <clone> anyway?`
   (default No), refusing on no, since it would run other code than the project's;
@@ -1727,7 +1753,10 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
 - host `claude` / `opencode` on PATH (informational);
 - the base image is built;
 - the current directory is a git project, and whether it is on a case-sensitive volume (if not, the fix names the
-  clone a run offers: to `projects_dir`, the only case-sensitive volume, or one the run asks for; with none, setup);
+  clone a run offers: to `projects_dir`, the only case-sensitive volume, or one the run asks for; with none, setup).
+  A set `projects_dir` is probed too: a run refuses to clone into one that is not case-sensitive and never falls
+  back to a volume, so such a `projects_dir`, or one that cannot be checked (not mounted), is named as the problem
+  instead of a clone;
 - case-sensitive APFS volumes mounted under `/Volumes`; none is OK when the home volume is case-sensitive or
   `allow_case_insensitive_fs` is set, and a warning otherwise (a volume-scan error is also a warning);
 - the home seed has the Claude onboarding keys and, unless permission defaults were declined, the agents' permissive
@@ -1768,7 +1797,9 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    seed gets. It never adds flags or aliases; the seed does the work.
 4. **Secrets backend.** `Store agent keys in the macOS Keychain (recommended) or in ~/.config/agent-sandbox/secrets.env?`
    writes `secrets_store` with the editor in 13.5; `keychain_prompt = true` (global only) makes each Keychain read ask
-   for Allow. Choosing the Keychain migrates every key already in `secrets.env`
+   for Allow. An item gets its ACL when it is written, so with `keychain_prompt = true` choosing the Keychain also
+   offers (default yes) to re-add, through Set, every item this step did not just write: items added before the
+   setting otherwise keep reading silently. Choosing the Keychain migrates every key already in `secrets.env`
    (Set and sha256 read-back, then remove the line; delete the file when no keys remain); choosing the file migrates
    Keychain items back. When the config already selects the file, setup still lists any Keychain items left in the
    service (the stranded keys doctor warns about) and offers to move them (default yes: copy into `secrets.env`,
@@ -1807,7 +1838,9 @@ ACL `keychain_prompt` selects (`-U` keeps an existing item's ACL), then runs
 reads it back and compares sha256. A failed add or a mismatch deletes the item, puts the previous value back the
 same way when there was one, and fails, so a failed replace never loses a working key. (Given the value once,
 `security` stores an empty item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline. Keys
-parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values. Remove runs
+parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values; an item
+whose name is invalid or reserved is refused like a `secrets.env` line (section 3.2), naming the item and the
+`security delete-generic-password` command, never silently skipped. Remove runs
 `delete-generic-password`; a not-found item is not an error. Values never appear in argv.
 
 At session start the selected store supplies the values in the exec process environment (section 12.3); with

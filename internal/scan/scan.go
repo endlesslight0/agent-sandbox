@@ -64,7 +64,7 @@ func Scan(in Input) []Finding {
 	_ = filepath.WalkDir(in.Root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// An unreadable directory could hide a nested .git.
-			found[p] = "could not be scanned: " + err.Error()
+			found[p] = reasonUnscannedPrefix + err.Error()
 			if d != nil && d.IsDir() && p != in.Root {
 				return filepath.SkipDir
 			}
@@ -97,6 +97,10 @@ func Scan(in Input) []Finding {
 	rootDir, rootErr := hostfs.OpenDirTrusted(in.Root)
 	if rootErr == nil {
 		defer func() { _ = rootDir.Close() }()
+	} else if len(in.Deny) > 0 {
+		// Without the pinned root no deny-list path can be checked: say so
+		// rather than report a clean tree.
+		unscanned(found, in.Root, rootErr)
 	}
 	for _, rel := range in.Deny {
 		orig := filepath.Join(in.Root, rel)
@@ -117,6 +121,11 @@ func Scan(in Input) []Finding {
 			}
 			info, err := rootDir.StatRel(relPath)
 			if err != nil {
+				// The walk already reports an unreadable ancestor; a
+				// listable but unsearchable parent it does not see.
+				if !underUnscanned(found, in.Root, p) {
+					unscanned(found, p, err)
+				}
 				continue
 			}
 			if info.ParentSymlink != "" {
@@ -157,6 +166,8 @@ func Scan(in Input) []Finding {
 		p := filepath.Clean(ex.Path)
 		info, err := hostfs.StatAbsNoFollow(p)
 		if err != nil {
+			// Outside the walked tree: nothing else would report it.
+			unscanned(found, p, err)
 			continue
 		}
 		if info.ParentSymlink != "" {
@@ -185,6 +196,30 @@ func Scan(in Input) []Finding {
 	}
 	slices.SortFunc(out, func(a, b Finding) int { return strings.Compare(a.Path, b.Path) })
 	return out
+}
+
+const reasonUnscannedPrefix = "could not be scanned: "
+
+// unscanned records that p could not be checked, unless p already has a
+// finding: a protected path the scan cannot look at is never treated as
+// clean (spec 7).
+func unscanned(found map[string]string, p string, err error) {
+	if _, ok := found[p]; !ok {
+		found[p] = reasonUnscannedPrefix + err.Error()
+	}
+}
+
+// underUnscanned reports whether an ancestor of p below root (or root itself)
+// was already reported as unscanned by the walk.
+func underUnscanned(found map[string]string, root, p string) bool {
+	for d := filepath.Dir(p); ; d = filepath.Dir(d) {
+		if r, ok := found[d]; ok && strings.HasPrefix(r, reasonUnscannedPrefix) {
+			return true
+		}
+		if d == root || !fspath.Within(d, root) || d == filepath.Dir(d) {
+			return false
+		}
+	}
 }
 
 // denyCandidates returns the case-folded on-disk spellings of rel (when

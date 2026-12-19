@@ -220,5 +220,22 @@ func removeProjectDirAt(root *hostfs.Dir, name string, project *hostfs.Dir, disp
 	if err := unix.Unlinkat(int(root.Fd()), name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) {
 		return &os.PathError{Op: "unlinkat", Path: display, Err: err}
 	}
-	return nil
+	return removeEnsureLockAt(root, name)
+}
+
+// removeEnsureLockAt unlinks a removed project's EnsureProject lock file, so
+// the store does not keep one per project ever seen. Removal runs under the
+// exclusive prune lock, and every EnsureProject caller (a start) holds the
+// shared prune lock, so no one holds or waits on this lock file now. Only a
+// regular file or a symlink (never followed) is unlinked.
+func removeEnsureLockAt(root *hostfs.Dir, projectID string) error {
+	name := ensureLockName(projectID)
+	info, exists, err := lstatAt(root, name)
+	if err != nil || !exists {
+		return err
+	}
+	if !info.IsRegular() && !info.IsSymlink() {
+		return nil
+	}
+	return unlinkName(root, name, filepath.Join(root.Path(), name))
 }

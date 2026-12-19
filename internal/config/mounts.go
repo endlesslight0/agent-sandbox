@@ -160,9 +160,7 @@ func checkSrc(real string, rw bool, env Env) error {
 		if real == "/Volumes" {
 			return errors.New("/Volumes is protected; mount a volume's directory instead")
 		}
-		if real == fspath.Canonical(fspath.Real(os.TempDir())) {
-			return errors.New("$TMPDIR is protected")
-		}
+		// $TMPDIR (and everything in or above it) is in deniedPaths.
 	}
 	for _, d := range deniedPaths(env) {
 		if !filepath.IsAbs(d) {

@@ -220,6 +220,23 @@ func mergeEnv(base, over []string) []string {
 	return out
 }
 
+// ReadyUnsupported is ProbeReady's result when the sandbox's staged binary
+// refused `_ready` as an unexpected positional argument: it was built before
+// the probe existed, so only a stale sandbox can run it (spec 2.4).
+const ReadyUnsupported = -2
+
+// ReadyExitCode is ExitCode for the ready probe: an older binary's exit-1
+// refusal of the `_ready` subcommand is ReadyUnsupported, not the probe's own
+// "no file yet".
+func ReadyExitCode(ctx context.Context, err error) (int, error) {
+	code, cerr := ExitCode(ctx, err)
+	var ee *ExitError
+	if cerr == nil && code == 1 && errors.As(err, &ee) && strings.Contains(ee.Stderr, `unexpected argument "_ready"`) {
+		return ReadyUnsupported, nil
+	}
+	return code, cerr
+}
+
 // ExitCode turns the result of Runner.Output into a probe's exit code: 0 on
 // success, the command's own code if it ran and failed. A cancelled context
 // is returned as its error (the killed child's code would otherwise look

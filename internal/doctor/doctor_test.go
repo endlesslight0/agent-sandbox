@@ -74,8 +74,23 @@ func TestRunProblems(t *testing.T) {
 		"no host claude":    {func(p *Probes) { p.HostClaude = "" }, "host agents", OK, "", "claude"},
 		"no base image":     {func(p *Probes) { p.BaseImage = false }, "base image", Warn, "agent-sandbox build", "not built"},
 		"case-insensitive":  {func(p *Probes) { p.Project.CaseSensitive = false; p.CaseSensitiveVolumes = nil }, "project filesystem", Warn, "agent-sandbox setup", "case-insensitive"},
-		"case-insensitive, projects_dir": {func(p *Probes) { p.Project.CaseSensitive = false; p.Project.ProjectsDir = "/Volumes/Code" }, "project filesystem", Warn,
-			"run agent-sandbox here: it offers to clone the project to /Volumes/Code", "case-insensitive"},
+		"case-insensitive, projects_dir": {func(p *Probes) {
+			p.Project.CaseSensitive = false
+			p.Project.ProjectsDir = "/Volumes/Code"
+			p.Project.ProjectsDirCaseSensitive = true
+		}, "project filesystem", Warn, "run agent-sandbox here: it offers to clone the project to /Volumes/Code", "case-insensitive"},
+		// A run refuses a projects_dir that is not case-sensitive, so doctor
+		// must not promise a clone there (nor fall back to another volume:
+		// projects_dir wins).
+		"case-insensitive, case-insensitive projects_dir": {func(p *Probes) {
+			p.Project.CaseSensitive = false
+			p.Project.ProjectsDir = "/Users/u/Projects"
+		}, "project filesystem", Warn, "projects_dir /Users/u/Projects is not case-sensitive", "case-insensitive"},
+		"case-insensitive, unreadable projects_dir": {func(p *Probes) {
+			p.Project.CaseSensitive = false
+			p.Project.ProjectsDir = "/Volumes/Gone"
+			p.Project.ProjectsDirErr = errors.New("no such file or directory")
+		}, "project filesystem", Warn, "projects_dir /Volumes/Gone could not be checked: no such file or directory", "case-insensitive"},
 		"case-insensitive, one volume": {func(p *Probes) { p.Project.CaseSensitive = false }, "project filesystem", Warn,
 			"run agent-sandbox here: it offers to clone the project to /Volumes/Code", "case-insensitive"},
 		"no case volumes":     {func(p *Probes) { p.CaseSensitiveVolumes = nil }, "case-sensitive volumes", Warn, "agent-sandbox setup", "none"},

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -103,17 +104,33 @@ func (s *KeychainStore) Keys(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	all := parseKeychainDump(out, s.Service)
-	keys := all[:0]
-	for _, name := range all {
-		// Reserved names would override the wrapper's own environment in the
-		// exec process, so they are skipped like argv secrets skip them.
-		if config.CheckEnvName(name) == nil && !config.ReservedEnv(name) {
-			keys = append(keys, name)
+	keys := parseKeychainDump(out, s.Service)
+	// Refused like a secrets.env line (spec 3.2): a reserved name would
+	// override the wrapper's own environment, and silently dropping it would
+	// leave the user without the key and without a reason. Names only.
+	for _, name := range keys {
+		var err error
+		if err = config.CheckEnvName(name); err == nil && config.ReservedEnv(name) {
+			err = fmt.Errorf("%q is reserved; agent-sandbox sets it", name)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("keychain item %q (service %s): %w; delete it: security delete-generic-password -s %s -a %s",
+				name, s.Service, err, shellQuote(s.Service), shellQuote(name))
 		}
 	}
 	return keys, nil
 }
+
+// shellQuote quotes s for a copy-pasted shell command: bare when it is made
+// only of safe characters, otherwise single-quoted.
+func shellQuote(s string) string {
+	if bareShellArg.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+var bareShellArg = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 func (s *KeychainStore) Get(ctx context.Context, name string) (string, error) {
 	if err := checkKey(name); err != nil {

@@ -1,12 +1,14 @@
 // Package relocate clones a project that sits on a case-insensitive volume
 // into the case-sensitive projects directory, so agent-sandbox can run it
-// with full protection. The original is never changed.
+// with full protection (spec 12.6, "Clone offer"). The original is never
+// changed.
 package relocate
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,6 +16,9 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -28,9 +33,10 @@ type Plan struct {
 	Src, Dst string
 	// Existing means Dst is already a clone of Src's repository.
 	Existing bool
-	// LeftBehind lists what a clone does not carry over: uncommitted and
-	// untracked files (except .agent-sandbox/), stash entries and linked
-	// worktrees.
+	// LeftBehind lists what a new clone does not carry over: uncommitted,
+	// untracked and ignored files (except an untracked .agent-sandbox/,
+	// which Clone copies), stash entries and linked worktrees. It is not
+	// computed for an Existing plan.
 	LeftBehind []string
 	// Stale is set for an existing clone whose HEAD differs from the source's:
 	// continuing there would run older code than the project.
@@ -82,8 +88,12 @@ func Prepare(ctx context.Context, src, dir string) (Plan, error) {
 		return Plan{}, err
 	}
 
-	if p.LeftBehind, err = leftBehind(ctx, src); err != nil {
-		return Plan{}, err
+	if !p.Existing {
+		// Shown only before a new clone; git status --ignored walks the
+		// whole tree, which an existing clone's run should not pay for.
+		if p.LeftBehind, err = leftBehind(ctx, src); err != nil {
+			return Plan{}, err
+		}
 	}
 	return p, nil
 }
@@ -120,18 +130,21 @@ func leftBehind(ctx context.Context, src string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Clone copies .agent-sandbox whole (untracked and ignored files alike)
+	// exactly when HEAD tracks nothing in it; a tracked one comes from the
+	// clone, and none of its other files are carried over.
+	tracked, err := gitOut(ctx, src, "ls-tree", "-r", "--name-only", "HEAD", "--", agentSandboxDir)
+	if err != nil {
+		return nil, err
+	}
 	ignored := 0
 	for line := range strings.SplitSeq(status, "\n") {
 		if len(line) < 4 {
 			continue
 		}
 		path := strings.TrimSuffix(line[3:], "/")
-		if path == agentSandboxDir || strings.HasPrefix(path, agentSandboxDir+"/") {
-			// An untracked .agent-sandbox is copied by Clone; edits to a
-			// tracked one are not, so they are reported.
-			if strings.HasPrefix(line, "??") {
-				continue
-			}
+		if tracked == "" && (path == agentSandboxDir || strings.HasPrefix(path, agentSandboxDir+"/")) {
+			continue
 		}
 		kind := "uncommitted"
 		switch {
@@ -185,47 +198,72 @@ func rootCommits(ctx context.Context, dir string) ([]string, error) {
 // the copy's tree hash (path, mode and content; spec 3.4) matches the
 // source's and the clone keeps the approval. Directories get their mode last,
 // deepest first, so a read-only directory is still writable while it fills.
+//
+// .agent-sandbox is on the deny list and another host-side writer may change
+// it while it is copied, so the walk is fd-relative and never follows a
+// symlink (AGENTS.md): every directory is opened no-follow from its pinned
+// parent, every file is opened no-follow and copied from that descriptor with
+// the mode fstat reports for it, and an entry swapped for a symlink or
+// special file after its kind was checked is refused.
 func copyTree(src, dst string) error {
+	root, err := hostfs.OpenDirTrusted(src)
+	if err != nil {
+		return fmt.Errorf("%s: %w; %s may contain only files and directories", src, err, agentSandboxDir)
+	}
+	defer func() { _ = root.Close() }()
 	type dirMode struct {
 		path string
 		mode fs.FileMode
 	}
 	var dirs []dirMode
-	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	var walk func(d *hostfs.Dir, target string) error
+	walk = func(d *hostfs.Dir, target string) error {
+		var st unix.Stat_t
+		if err := unix.Fstat(int(d.Fd()), &st); err != nil {
+			return &os.PathError{Op: "fstat", Path: d.Path(), Err: err}
+		}
+		if err := os.MkdirAll(target, 0o700); err != nil {
+			return err
+		}
+		if err := os.Chmod(target, 0o700); err != nil {
+			return err
+		}
+		dirs = append(dirs, dirMode{target, copyMode(uint32(st.Mode))})
+		names, err := d.Names()
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		mode := info.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
-		switch {
-		case d.IsDir():
-			if err := os.MkdirAll(target, 0o700); err != nil {
-				return err
-			}
-			dirs = append(dirs, dirMode{target, mode})
-			return os.Chmod(target, 0o700)
-		case info.Mode().IsRegular():
-			b, err := os.ReadFile(path)
+		for _, name := range names {
+			path := filepath.Join(d.Path(), name)
+			kind, err := d.Stat(name)
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(target, b, 0o600); err != nil {
-				return err
+			if copyTreeHook != nil {
+				copyTreeHook(path)
 			}
-			return os.Chmod(target, mode)
-		default:
-			return fmt.Errorf("%s is a symlink or special file; %s may contain only files and directories", path, agentSandboxDir)
+			switch kind {
+			case hostfs.KindDir:
+				child, err := d.OpenDir(name)
+				if err != nil {
+					return fmt.Errorf("%s changed while copying: %w", path, err)
+				}
+				err = walk(child, filepath.Join(target, name))
+				_ = child.Close()
+				if err != nil {
+					return err
+				}
+			case hostfs.KindFile:
+				if err := copyFile(d, name, path, filepath.Join(target, name)); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("%s is a symlink or special file; %s may contain only files and directories", path, agentSandboxDir)
+			}
 		}
-	})
-	if err != nil {
+		return nil
+	}
+	if err := walk(root, dst); err != nil {
 		return err
 	}
 	for i := len(dirs) - 1; i >= 0; i-- {
@@ -234,6 +272,48 @@ func copyTree(src, dst string) error {
 		}
 	}
 	return nil
+}
+
+// copyTreeHook, when set by a test, runs after an entry's kind was checked
+// and before it is opened: the window a concurrent swap would use.
+var copyTreeHook func(path string)
+
+// copyFile copies the regular file name in d to target from one descriptor
+// opened without following symlinks.
+func copyFile(d *hostfs.Dir, name, path, target string) error {
+	f, fi, err := d.OpenRegular(name)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return fmt.Errorf("%s changed while copying (a symlink or special file now); %s may contain only files and directories", path, agentSandboxDir)
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(target, b, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(target, fi.Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))
+}
+
+// copyMode keeps the permission, setuid, setgid and sticky bits of a raw
+// directory stat mode, which the tree hash covers (files use their fstat
+// FileInfo).
+func copyMode(m uint32) fs.FileMode {
+	mode := fs.FileMode(m & 0o777)
+	if m&unix.S_ISUID != 0 {
+		mode |= fs.ModeSetuid
+	}
+	if m&unix.S_ISGID != 0 {
+		mode |= fs.ModeSetgid
+	}
+	if m&unix.S_ISVTX != 0 {
+		mode |= fs.ModeSticky
+	}
+	return mode
 }
 
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {

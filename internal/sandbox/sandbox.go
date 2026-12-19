@@ -22,6 +22,10 @@ import (
 // before its ready probe completed; ensure falls through to starting fresh.
 var errReusedGone = errors.New("reused container stopped before ready")
 
+// errReusedNoProbe reports that a reused stale container's binary predates
+// the `_ready` probe, so its readiness cannot be proved.
+var errReusedNoProbe = errors.New("reused container's binary has no ready probe")
+
 // ErrSessionNotStarted reports that the session command never ran: the
 // context was cancelled before its exec, the engine could not start it, or
 // the idle-race restart failed. The caller can skip the post-session scan
@@ -243,7 +247,13 @@ reuse:
 			// The container may still be starting: a previous invocation can
 			// have been interrupted before _init finished its setup. Never
 			// reuse it until the ready check proves setup completed.
-			retry, err := s.waitReused(ctx)
+			oldBinary := s.BinaryHash != "" && c.Labels[labels.Binary] != s.BinaryHash
+			retry, err := s.waitReused(ctx, oldBinary)
+			if errors.Is(err, errReusedNoProbe) {
+				// Never removed: it may have sessions, and the older
+				// binary that started it proved it ready back then.
+				return fmt.Errorf("the running sandbox was started by an older agent-sandbox binary that cannot report whether it is ready; run 'agent-sandbox stop -n %s' first (its sessions end), or use --replace", c.Labels[labels.Name])
+			}
 			if err != nil {
 				return err
 			}
@@ -269,12 +279,13 @@ reuse:
 		break
 	}
 	for _, c := range cs {
-		if c.ExitCode == engine.ExitUnknown {
+		code := s.Engine.StoppedExitCode(ctx, c)
+		if code == engine.ExitUnknown {
 			fmt.Fprintf(s.Log, "agent-sandbox: the previous sandbox stopped without reporting an exit code; its logs:\n")
-		} else if c.ExitCode != 0 {
-			fmt.Fprintf(s.Log, "agent-sandbox: the previous sandbox exited with code %d; its logs:\n", c.ExitCode)
+		} else if code != 0 {
+			fmt.Fprintf(s.Log, "agent-sandbox: the previous sandbox exited with code %d; its logs:\n", code)
 		}
-		if c.ExitCode != 0 {
+		if code != 0 {
 			if err := s.Engine.Logs(ctx, c.ID, s.Log); err != nil {
 				fmt.Fprintf(s.Log, "agent-sandbox: reading logs: %v\n", err)
 			}
@@ -305,14 +316,14 @@ reuse:
 		}
 		return fmt.Errorf("starting the sandbox: %w", err)
 	}
-	return s.waitReady(ctx, true)
+	return s.waitReady(ctx, true, false)
 }
 
 // waitReused waits for a running container to be ready. It returns
 // retry=true when the container stopped before ready, so ensure lists
 // containers again and starts fresh; otherwise it returns the wait result.
-func (s *Sandbox) waitReused(ctx context.Context) (retry bool, err error) {
-	err = s.waitReady(ctx, false)
+func (s *Sandbox) waitReused(ctx context.Context, oldBinary bool) (retry bool, err error) {
+	err = s.waitReady(ctx, false, oldBinary)
 	if !errors.Is(err, errReusedGone) {
 		return false, err
 	}
@@ -325,7 +336,10 @@ func (s *Sandbox) waitReused(ctx context.Context) (retry bool, err error) {
 // sandbox whose setup failed is never used. For a reused running container,
 // a stop before ready returns errReusedGone so ensure can start fresh, and a
 // timeout keeps a sandbox with live sessions instead of killing them.
-func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
+// oldBinary says a reused container runs another agent-sandbox binary: if
+// that binary predates `_ready`, the wait returns errReusedNoProbe at once
+// instead of polling an answer that never comes (spec 2.4).
+func (s *Sandbox) waitReady(ctx context.Context, fresh, oldBinary bool) error {
 	timeout, poll := s.ReadyTimeout, s.ReadyPoll
 	if timeout == 0 {
 		timeout = 10 * time.Second
@@ -361,6 +375,13 @@ func (s *Sandbox) waitReady(ctx context.Context, fresh bool) error {
 		}
 		if code == initd.ReadyOK {
 			return nil
+		}
+		if code == engine.ReadyUnsupported {
+			if !fresh && oldBinary {
+				return errReusedNoProbe
+			}
+			// The current binary has `_ready`: this is not its answer.
+			code = initd.ReadyNotYet
 		}
 		if code == initd.ReadyUncheckable {
 			// The probe could not check the ready file (permission or a

@@ -237,6 +237,10 @@ func quotedVolumePath(name string) string {
 
 func caseVolumeSuccess(o Options, name string) (bool, error) {
 	o.Prompter.Printf("  ✓ /Volumes/%s is case-sensitive", name)
+	// Spec 13.2: what a new volume means for the rest of the Mac.
+	o.Prompter.Printf("  It is a separate volume: Spotlight indexes it on its own, and Time Machine backs it up")
+	o.Prompter.Printf("  (it includes it by default; exclude it in System Settings if you do not want that).")
+	o.Prompter.Printf("  Existing projects stay where they are: move them there, or let agent-sandbox clone them.")
 	err := useCaseVolume(o, "/Volumes/"+name, "Case sensitivity: /Volumes/"+name,
 		"delete it with `diskutil apfs deleteVolume "+quotedVolumePath(name)+"` once it is empty (this erases it)")
 	return err == nil, err

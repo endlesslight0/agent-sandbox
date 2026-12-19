@@ -69,12 +69,17 @@ type Network struct {
 // _init never writes. Podman always reports the code.
 const ExitUnknown = -1
 
+// ExitNotRead is a stopped container's ExitCode in a listing when the engine
+// reads it only on demand (Apple container: from _init's last log line);
+// Engine.StoppedExitCode resolves it. Listings never read logs.
+const ExitNotRead = -3
+
 // Container is one sandbox container as the wrapper sees it.
 type Container struct {
 	ID        string            `json:"Id"`
 	Names     []string          `json:"Names"`
 	State     string            `json:"State"`
-	ExitCode  int               `json:"ExitCode"` // ExitUnknown when the engine cannot tell
+	ExitCode  int               `json:"ExitCode"` // ExitUnknown when the engine cannot tell; ExitNotRead until StoppedExitCode
 	Labels    map[string]string `json:"Labels"`
 	StartedAt int64             `json:"StartedAt"` // unix seconds
 }
@@ -189,14 +194,18 @@ type Engine interface {
 	ListNetworks(ctx context.Context, labels map[string]string) ([]Network, error)
 
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
+	// StoppedExitCode returns a listed stopped container's exit code,
+	// reading it now if the listing left it ExitNotRead (ExitUnknown when it
+	// cannot be told).
+	StoppedExitCode(ctx context.Context, c Container) int
 	Run(ctx context.Context, spec RunSpec) error
 	Exec(ctx context.Context, stdio Stdio, spec ExecSpec) (int, error)
 	// ProbeReady runs the staged binary's `_ready` (by absolute path, as
 	// nobody: never a PATH-resolved program as the guest's root) on the ready
 	// file in the container and returns its exit code (0: ready, 1: not yet;
-	// 2: the file cannot be checked; the engine's own failure
-	// codes mean the container may be gone). It must stop with ctx, which
-	// is returned as the error.
+	// 2: the file cannot be checked; ReadyUnsupported: the staged binary
+	// predates `_ready`; the engine's own failure codes mean the container
+	// may be gone). It must stop with ctx, which is returned as the error.
 	ProbeReady(ctx context.Context, container string) (int, error)
 	Stop(ctx context.Context, nameOrID string, timeout int) error
 	Remove(ctx context.Context, nameOrID string) error

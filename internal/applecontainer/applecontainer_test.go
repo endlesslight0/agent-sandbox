@@ -116,6 +116,32 @@ func TestHostVersionHonoursContext(t *testing.T) {
 	}
 }
 
+// Host reads the real CLI's `container system status --format json` shape
+// (testdata/system-status.json, captured from container CLI 1.8.0 on macOS
+// 26.7.4 with the home directory renamed): doctor and setup find the kernel
+// under paths.appRoot, and an empty field would report it missing.
+func TestHostParsesRealSystemStatus(t *testing.T) {
+	status, err := os.ReadFile(filepath.Join("testdata", "system-status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case slices.Equal(args, []string{"system", "status", "--format", "json"}):
+			return applecontainertest.Result{Out: string(status)}
+		case args[0] == "system" && args[1] == "version":
+			return applecontainertest.Result{Out: `[{"appName":"container","version":"1.8.0"}]`}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	c := client(f)
+	c.HostArch = ""
+	info := c.Host(context.Background())
+	if !info.ServiceRunning || info.AppRoot != "/Users/u/Library/Application Support/com.apple.container/" || info.Arch != "arm64" {
+		t.Errorf("Host = %+v", info)
+	}
+}
+
 func fixture(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "containers.json"))
@@ -158,11 +184,15 @@ func TestListContainersFiltersLabels(t *testing.T) {
 }
 
 // Apple's list has no exit code for a stopped container. _init reports it as
-// its last log line; without that line the code is unknown, never 0.
-func TestListContainersReadsExitFromInitLogs(t *testing.T) {
+// its last log line; without that line the code is unknown, never 0. Listing
+// never reads logs (every run, status, stop and prune lists, and one wedged
+// log read must not delay them): the code is read on demand, only for the
+// stopped container the caller cleans up.
+func TestStoppedExitCodeReadsInitLogsOnlyOnDemand(t *testing.T) {
 	list := `[{"id":"done","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
 		{"id":"killed","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
 		{"id":"foreign","configuration":{"labels":{}},"status":{"state":"stopped"}},
+		{"id":"reported","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped","exitCode":4}},
 		{"id":"live","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"running"}}]`
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
@@ -175,28 +205,32 @@ func TestListContainersReadsExitFromInitLogs(t *testing.T) {
 		}
 		return applecontainertest.Result{Code: 1}
 	}}
-	cs, err := client(f).ListContainers(context.Background(), nil)
+	ctx := context.Background()
+	cs, err := client(f).ListContainers(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if n := len(f.CallsWith("logs")); n != 0 {
+		t.Fatalf("listing read %d logs, want none", n)
+	}
 	got := map[string]int{}
 	for _, c := range cs {
-		got[c.ID] = c.ExitCode
+		got[c.ID] = client(f).StoppedExitCode(ctx, c)
 	}
-	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "foreign": engine.ExitUnknown, "live": 0}
+	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "foreign": engine.ExitUnknown, "reported": 4, "live": 0}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("exit codes (-want +got):\n%s", diff)
 	}
-	if n := len(f.CallsWith("logs", "live")); n != 0 {
-		t.Errorf("logs read for a running container")
+	if n := len(f.CallsWith("logs", "live")) + len(f.CallsWith("logs", "reported")); n != 0 {
+		t.Errorf("logs read for a running container or one whose code the list reported")
 	}
 	// A foreign stopped container has no _init marker: never read its log.
 	if n := len(f.CallsWith("logs", "foreign")); n != 0 {
 		t.Errorf("logs read for a foreign container")
 	}
 	// Only the last lines are requested: the marker is last, and a flooded
-	// log must not be streamed on every listing (the Apple CLI supports -n,
-	// checked on a real Mac).
+	// log must not be streamed (the Apple CLI supports -n, checked on a real
+	// Mac).
 	wantLogs := [][]string{{"logs", "-n", "5", "done"}, {"logs", "-n", "5", "killed"}}
 	if diff := cmp.Diff(wantLogs, f.CallsWith("logs")); diff != "" {
 		t.Errorf("logs calls (-want +got):\n%s", diff)
@@ -206,7 +240,7 @@ func TestListContainersReadsExitFromInitLogs(t *testing.T) {
 // A sandbox controls how much its PID 1 log grows (proxy denial lines in
 // allowlist mode). Reading the exit code keeps only a bounded tail of the
 // log in host memory, which still holds _init's last line.
-func TestListContainersReadsBoundedLogTail(t *testing.T) {
+func TestStoppedExitCodeReadsBoundedLogTail(t *testing.T) {
 	list := `[{"id":"flooded","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}}]`
 	flood := strings.Repeat("agent-sandbox _proxy: denied attacker-chosen.example\n", 200000) // ~10 MB
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
@@ -222,7 +256,7 @@ func TestListContainersReadsBoundedLogTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cs) != 1 || cs[0].ExitCode != 5 {
+	if len(cs) != 1 || client(f).StoppedExitCode(context.Background(), cs[0]) != 5 {
 		t.Errorf("containers = %+v, want exit code 5 from the log tail", cs)
 	}
 	limits := f.TailLimits()
@@ -1474,6 +1508,8 @@ func TestProbeReadyTellsAGoneContainerFromAMissingFile(t *testing.T) {
 		"Error: container helper is not running":                1,
 		"Error: config file not found":                          1,
 		"Error: container config file not found":                1,
+		// A binary from before `_ready` refuses it as a positional argument.
+		`agent-sandbox: unexpected argument "_ready"; put the command after --`: engine.ReadyUnsupported,
 	} {
 		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 			if out == "" {

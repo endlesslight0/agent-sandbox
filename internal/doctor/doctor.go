@@ -74,6 +74,10 @@ type Project struct {
 	CaseErr              error
 	AllowCaseInsensitive bool
 	ProjectsDir          string // global projects_dir, where a run clones the project
+	// ProjectsDirCaseSensitive is projects_dir's case probe (a run refuses
+	// to clone into a case-insensitive one), or ProjectsDirErr why it failed.
+	ProjectsDirCaseSensitive bool
+	ProjectsDirErr           error
 	// Allowlist is set when the project runs in allowlist mode; then
 	// UnallowedHosts are the dedicated hosts it declares that the allowlist
 	// does not reach (spec 4.5), or HostsErr why the scan failed.
@@ -331,11 +335,26 @@ func checkProjectFS(p Probes) []Check {
 	case p.Project.AllowCaseInsensitive:
 		return row(name, OK, "case-insensitive, accepted by allow_case_insensitive_fs", "")
 	}
-	dir := p.Project.ProjectsDir
-	if dir == "" && len(p.CaseSensitiveVolumes) == 1 {
+	fix := "run `agent-sandbox setup` to create a case-sensitive volume, or set allow_case_insensitive_fs = true"
+	// A run uses projects_dir when it is set and refuses to clone there if
+	// it is not case-sensitive (spec 12.6); only without it does it look at
+	// the volumes.
+	if pd := p.Project.ProjectsDir; pd != "" {
+		switch {
+		case p.Project.ProjectsDirErr != nil:
+			fix = "projects_dir " + pd + " could not be checked: " + p.Project.ProjectsDirErr.Error() +
+				"; mount it, or " + fix
+		case !p.Project.ProjectsDirCaseSensitive:
+			fix = "projects_dir " + pd + " is not case-sensitive, so a run refuses to clone there; " + fix
+		default:
+			fix = "run agent-sandbox here: it offers to clone the project to " + pd + " and continue there"
+		}
+		return row(name, Warn, "case-insensitive volume", fix)
+	}
+	dir := ""
+	if len(p.CaseSensitiveVolumes) == 1 {
 		dir = p.CaseSensitiveVolumes[0]
 	}
-	fix := "run `agent-sandbox setup` to create a case-sensitive volume, or set allow_case_insensitive_fs = true"
 	switch {
 	case dir != "":
 		fix = "run agent-sandbox here: it offers to clone the project to " + dir + " and continue there"

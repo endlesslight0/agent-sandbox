@@ -212,3 +212,46 @@ func TestStoreStepFileMigratesStrandedKeychainKeys(t *testing.T) {
 		}
 	}
 }
+
+// keychain_prompt gives an item its asking ACL only when the item is written.
+// With it set, setup offers to re-add the Keychain items it did not just
+// write (items made before the setting never ask otherwise); without it,
+// nothing is asked or rewritten.
+func TestStoreStepKeychainReappliesPromptToExistingItems(t *testing.T) {
+	for _, prompt := range []bool{false, true} {
+		p := testPaths(t)
+		kc := &fakeStore{name: "keychain", keys: []string{"CLAUDE_CODE_OAUTH_TOKEN"},
+			values: map[string]string{"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-old"}}
+		pr := &fakePrompter{choices: []int{0}}
+		if prompt {
+			pr.confirms = []bool{true}
+		}
+		store, kind, err := StoreStep(context.Background(), Options{
+			Paths: p, Prompter: pr, Summary: &Summary{}, StoreKind: "keychain", Store: kc,
+			KeychainPrompt: prompt,
+			Keychain:       func(bool) (secrets.Store, error) { return kc, nil },
+		})
+		if err != nil {
+			t.Fatalf("prompt=%v: %v", prompt, err)
+		}
+		if kind != "keychain" || store != kc {
+			t.Errorf("prompt=%v: store = %v %q", prompt, store, kind)
+		}
+		wantSets := 0
+		if prompt {
+			wantSets = 1
+			if len(pr.confirmQuestions) != 1 || !strings.Contains(pr.confirmQuestions[0], "CLAUDE_CODE_OAUTH_TOKEN") ||
+				!strings.Contains(pr.confirmQuestions[0], "keychain_prompt") || !pr.confirmDefaults[0] {
+				t.Errorf("questions = %q defaults %v", pr.confirmQuestions, pr.confirmDefaults)
+			}
+			if strings.Contains(pr.out.String(), "sk-ant") {
+				t.Error("a value was printed")
+			}
+		} else if len(pr.confirmQuestions) != 0 {
+			t.Errorf("prompt=false asked %q", pr.confirmQuestions)
+		}
+		if kc.sets != wantSets || kc.values["CLAUDE_CODE_OAUTH_TOKEN"] != "sk-ant-oat01-old" {
+			t.Errorf("prompt=%v: sets = %d, values %v; want %d re-add(s) of the same value", prompt, kc.sets, kc.values, wantSets)
+		}
+	}
+}

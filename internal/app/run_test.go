@@ -1489,3 +1489,89 @@ func TestWithSandboxLockHonoursContext(t *testing.T) {
 		t.Fatal("withSandboxLock did not return after cancellation")
 	}
 }
+
+// The gate probes every path once: a second probe could cost another
+// pathconf/name probe and, if it failed or answered differently, turn a pass
+// into an error or disagree with the gate's own decision.
+func TestCheckCaseGateProbesEachPathOnce(t *testing.T) {
+	calls := map[string]int{}
+	detect := func(p string) (bool, error) {
+		calls[p]++
+		return p != "/ci", nil
+	}
+	cfg := config.Config{AllowCaseInsensitiveFS: true, Mounts: []config.Mount{{Src: "/rw"}, {Src: "/ro", RO: true}}}
+	detected, fold, err := checkCaseGate(cfg, []string{"/cs", "/ci"}, detect)
+	if err != nil || !detected || !fold {
+		t.Fatalf("detected=%v fold=%v err=%v; want true,true,nil", detected, fold, err)
+	}
+	if diff := cmp.Diff(map[string]int{"/cs": 1, "/ci": 1, "/rw": 1}, calls); diff != "" {
+		t.Errorf("probes per path (-want +got):\n%s", diff)
+	}
+}
+
+// Run asks the clone offer right after resolving, before anything is keyed by
+// the project (prune lock, trust, config), and when it returns a directory
+// continues there: it re-resolves, so trust, volumes and state are keyed by
+// the clone, and keeps the subdirectory the user ran in (spec 12.6).
+func TestResolveRunContinuesInTheOfferedClone(t *testing.T) {
+	// On macOS $TMPDIR is protected and refused as a project location; use
+	// the host's real $HOME when possible, as TestSymlinkedHomeKeepsRawGuestDestination does.
+	var base string
+	if home := os.Getenv("HOME"); filepath.IsAbs(home) {
+		if dir, err := os.MkdirTemp(home, ".asb-resolverun-"); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			if base, err = filepath.EvalSymlinks(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if base == "" {
+		var err error
+		if base, err = filepath.EvalSymlinks(t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := filepath.Join(base, "home")
+	orig := filepath.Join(home, "src", "proj")
+	clone := filepath.Join(home, "code", "proj")
+	xdg := filepath.Join(base, "run")
+	for _, d := range []string{filepath.Join(orig, ".git"), filepath.Join(orig, "sub"),
+		filepath.Join(clone, ".git"), filepath.Join(clone, "sub"), xdg} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	t.Setenv("AGENT_SANDBOX_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("AGENT_SANDBOX_DATA_DIR", filepath.Join(base, "data"))
+	t.Chdir(filepath.Join(orig, "sub"))
+
+	var offered []string
+	e, err := resolveRun(context.Background(), func(_ context.Context, e *env) (string, error) {
+		offered = append(offered, e.proj.Root)
+		return filepath.Join(clone, "sub"), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(offered, []string{orig}) {
+		t.Errorf("offer asked for %q, want once for %s", offered, orig)
+	}
+	if e.proj.Root != clone || e.cwd != filepath.Join(clone, "sub") || e.proj.ID != project.ComputeID(clone) {
+		t.Errorf("continued in root %q cwd %q id %q; want the clone %s", e.proj.Root, e.cwd, e.proj.ID, clone)
+	}
+
+	// No offer: the run stays where it is.
+	t.Chdir(filepath.Join(orig, "sub"))
+	e, err = resolveRun(context.Background(), func(context.Context, *env) (string, error) { return "", nil })
+	if err != nil || e.proj.Root != orig {
+		t.Errorf("without a clone: root %q, %v; want %s", e.proj.Root, err, orig)
+	}
+	// An offer error stops the run before anything else.
+	if _, err := resolveRun(context.Background(), func(context.Context, *env) (string, error) {
+		return "", errors.New("declined")
+	}); err == nil || err.Error() != "declined" {
+		t.Errorf("offer error = %v", err)
+	}
+}

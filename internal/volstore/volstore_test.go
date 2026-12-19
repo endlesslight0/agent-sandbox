@@ -317,6 +317,11 @@ func TestCompleteResetAndRemoveVolume(t *testing.T) {
 	if _, err := os.Stat(projectDir); !os.IsNotExist(err) {
 		t.Error("empty project volume dir survived removal")
 	}
+	// The project's ensure lock goes with its directory: the store must not
+	// keep one empty file per project ever seen.
+	if names, err := os.ReadDir(volRoot); err != nil || len(names) != 0 {
+		t.Errorf("volumes root after removing the last project volume = %v, %v; want empty", names, err)
+	}
 }
 
 func TestCopyTreePreservesModesAndTimestamps(t *testing.T) {

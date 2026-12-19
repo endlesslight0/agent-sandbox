@@ -155,6 +155,26 @@ func (e *env) removeSandboxNetworkLocked(ctx context.Context, proj project.Proje
 	}
 }
 
+// resolveRun resolves the run's environment. A project on a case-insensitive
+// disk gets the clone offer (offerClone in production) first, before
+// anything is keyed by the project (prune lock, trust, config): when it
+// returns a directory, the run continues there and resolves again, so trust,
+// volumes and state belong to the clone (spec 12.6).
+func resolveRun(ctx context.Context, offer func(context.Context, *env) (string, error)) (*env, error) {
+	e, err := resolve()
+	if err != nil {
+		return nil, err
+	}
+	dir, err := offer(ctx, e)
+	if err != nil || dir == "" {
+		return e, err
+	}
+	if err := os.Chdir(dir); err != nil {
+		return nil, err
+	}
+	return resolve()
+}
+
 // RunOptions are the main command's arguments.
 type RunOptions struct {
 	Name    string
@@ -182,21 +202,9 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err := selfbin.CheckStatic(); err != nil {
 		return 1, err
 	}
-	e, err := resolve()
+	e, err := resolveRun(ctx, func(ctx context.Context, e *env) (string, error) { return e.offerClone(ctx) })
 	if err != nil {
 		return 1, err
-	}
-	// A project on a case-insensitive disk: offer to clone it to the
-	// case-sensitive projects_dir and continue there, before its trust check.
-	if dir, err := e.offerClone(ctx); err != nil {
-		return 1, err
-	} else if dir != "" {
-		if err := os.Chdir(dir); err != nil {
-			return 1, err
-		}
-		if e, err = resolve(); err != nil {
-			return 1, err
-		}
 	}
 	// Held from the trust check until the container runs: prune must not
 	// remove the trust record, an image or a volume while they are in use
@@ -785,19 +793,9 @@ func projectCaseDirsFor(root, gitDir string, ok bool) []string {
 // set too: on a case-sensitive volume the opt-in still enables the
 // case-folded scan and protected-file baseline (spec 7, 12.6).
 func checkCaseGate(cfg config.Config, dirs []string, detect func(string) (bool, error)) (detected, caseFold bool, err error) {
-	all := caseDirs(cfg, dirs)
-	if err := fspath.CheckCaseSensitive(all, cfg.AllowCaseInsensitiveFS, detect); err != nil {
+	detected, err = fspath.CheckCaseSensitive(caseDirs(cfg, dirs), cfg.AllowCaseInsensitiveFS, detect)
+	if err != nil {
 		return false, false, err
-	}
-	for _, d := range all {
-		cs, err := detect(d)
-		if err != nil {
-			return false, false, err
-		}
-		if !cs {
-			detected = true
-			break
-		}
 	}
 	return detected, cfg.AllowCaseInsensitiveFS || detected, nil
 }

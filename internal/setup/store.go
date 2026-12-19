@@ -119,9 +119,52 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	if err := file.DeleteIfEmpty(); err != nil {
 		return nil, "", err
 	}
+	if o.KeychainPrompt {
+		if err := reapplyKeychainPrompt(ctx, o, keychain, keys); err != nil {
+			return nil, "", err
+		}
+	}
 	o.Summary.Add("Secrets backend: macOS Keychain (service "+o.KeychainService+")",
 		"run `security delete-generic-password -s "+o.KeychainService+" -a <NAME>` for each key, or choose the file store")
 	return keychain, "keychain", nil
+}
+
+// reapplyKeychainPrompt offers to re-add the Keychain items this step did not
+// just write (written lists those), so keychain_prompt applies to them too:
+// an item's ACL is set when it is written, and an item added before
+// keychain_prompt was set keeps reading silently (spec 13.2, 13.3). Set
+// reads the value, deletes the item and adds it back with the asking ACL,
+// restoring the old item if that fails. Values are never printed.
+func reapplyKeychainPrompt(ctx context.Context, o Options, kc secrets.Store, written []string) error {
+	keys, err := kc.Keys(ctx)
+	if err != nil {
+		return err
+	}
+	var older []string
+	for _, key := range keys {
+		if !slices.Contains(written, key) {
+			older = append(older, key)
+		}
+	}
+	if len(older) == 0 {
+		return nil
+	}
+	ok, err := o.Prompter.Confirm(fmt.Sprintf("keychain_prompt is set, but Keychain items added before it was set (%s) read without asking. Re-add them so every read asks?",
+		strings.Join(older, ", ")), true)
+	if err != nil || !ok {
+		return err
+	}
+	for _, key := range older {
+		value, err := kc.Get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if err := kc.Set(ctx, key, value); err != nil {
+			return err
+		}
+		o.Prompter.Printf("  re-added %s; reading it now asks", key)
+	}
+	return nil
 }
 
 // migrateStrandedKeychain runs when the file store is chosen and the config
