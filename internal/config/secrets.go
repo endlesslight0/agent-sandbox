@@ -19,9 +19,10 @@ func (e *SecretsModeError) Error() string {
 }
 
 // CheckSecrets reports whether the secrets env file exists (spec 3.2). It
-// refuses a file that is not a regular file or whose mode is not exactly 0600.
+// refuses a symlink or other non-regular file (os.Lstat, like the secrets
+// store's Get/Set) and a mode other than exactly 0600.
 func CheckSecrets(path string) (bool, error) {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

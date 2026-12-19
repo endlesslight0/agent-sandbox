@@ -95,7 +95,6 @@ type Image struct {
 }
 
 // BuildSpec is one image build. File defaults to ContextDir/Containerfile;
-// Pull refreshes the distribution image and implies NoCache. Memory is only
 // used by engines with a separate builder VM (Apple container), where the
 // empty string means the builder's default.
 type BuildSpec struct {
@@ -106,7 +105,6 @@ type BuildSpec struct {
 	BuildArgs  []string // KEY=VAL
 	NoCache    bool
 	Pull       bool
-	Memory     string
 }
 
 // RunSpec is a complete engine argv for a run, built by the backend's pure

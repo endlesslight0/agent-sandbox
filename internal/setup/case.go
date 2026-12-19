@@ -245,8 +245,14 @@ func caseVolumeSuccess(o Options, name string) (bool, error) {
 // useCaseVolume records vol as projects_dir: a run in a project on the
 // case-insensitive disk then offers to clone it there.
 func useCaseVolume(o Options, vol, summary, undo string) error {
-	if _, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "projects_dir", Value: strconv.Quote(vol)}}, o.Prompter); err != nil {
+	applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "projects_dir", Value: strconv.Quote(vol)}}, o.Prompter)
+	if err != nil {
 		return err
+	}
+	if len(applied) == 0 {
+		// The user kept an existing projects_dir: do not claim it changed.
+		o.Prompter.Printf("  Nothing changed.")
+		return nil
 	}
 	o.Prompter.Printf("  Projects go to %s: running agent-sandbox in a project on the", vol)
 	o.Prompter.Printf("  case-insensitive disk offers to clone it there and continue.")

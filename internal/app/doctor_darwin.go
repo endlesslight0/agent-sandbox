@@ -190,7 +190,7 @@ func inspectSecrets(path, storeKind, keychainService string, keychainPrompt bool
 	}
 	ctx := context.Background()
 	file := secrets.FileStore{Path: path}
-	fileKeys, _ := file.Keys(ctx)
+	fileKeys, fileKeysErr := file.Keys(ctx)
 	keychain := secrets.NewKeychainStore(secrets.ExecRunner{}, keychainService, keychainPrompt)
 	keychainKeys, keychainErr := keychain.Keys(ctx)
 
@@ -222,9 +222,12 @@ func inspectSecrets(path, storeKind, keychainService string, keychainPrompt bool
 			s.Err = err
 		} else if present {
 			s.Present = true
-			if fi, err := os.Stat(path); err == nil {
+			if fi, err := os.Lstat(path); err == nil {
 				s.Mode = fi.Mode()
 			}
+		}
+		if fileKeysErr != nil {
+			s.Err = errors.Join(s.Err, fileKeysErr)
 		}
 	}
 	if selected != nil {

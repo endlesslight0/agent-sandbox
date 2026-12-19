@@ -235,3 +235,29 @@ func TestValidateRefusesFractionalCPUsDarwin(t *testing.T) {
 		t.Errorf("integer cpus: %v", err)
 	}
 }
+
+// The Keychain store is macOS only, secrets_store is an enum and
+// projects_dir must be absolute and clean; both are global only.
+func TestValidateSecretsStoreAndProjectsDir(t *testing.T) {
+	if hostOS() != "darwin" {
+		t.Skip("the Keychain store is macOS only")
+	}
+	for _, tc := range []struct{ name, global, project, want string }{
+		{"unknown store", `secrets_store = "bogus"`, "", "secrets_store"},
+		{"keychain ok", `secrets_store = "keychain"`, "", ""},
+		{"relative projects dir", `projects_dir = "rel/dir"`, "", "projects_dir"},
+		{"unclean projects dir", `projects_dir = "/a/../b"`, "", "projects_dir"},
+		{"absolute projects dir", `projects_dir = "/Volumes/cs"`, "", ""},
+		{"keychain in project", "", `secrets_store = "keychain"`, "global only"},
+		{"projects dir in project", "", `projects_dir = "/Volumes/cs"`, "global only"},
+	} {
+		_, err := load(t, tc.global, tc.project)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %s", tc.name, err, tc.want)
+		}
+	}
+}

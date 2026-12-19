@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/hostfs"
@@ -30,17 +32,29 @@ func (p caseProbes) CaseSensitiveVolumes() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Only local mounts: a stale network mount under /Volumes can hang every
+	// probe.
+	local, err := hostfs.LocalMountPoints()
+	if err != nil {
+		return nil, err
+	}
 	var vols []string
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		path := filepath.Join("/Volumes", e.Name())
+		if !slices.Contains(local, path) {
+			continue
+		}
 		cs, err := hostfs.CaseSensitive(path)
 		if err != nil || !cs {
 			continue
 		}
-		out, err := p.out.Output(context.Background(), "diskutil", "info", "-plist", path)
+		// Bounded: diskutil can block on a wedged volume.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, err := p.out.Output(ctx, "diskutil", "info", "-plist", path)
+		cancel()
 		if err != nil {
 			continue
 		}

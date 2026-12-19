@@ -1,10 +1,13 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -243,8 +246,12 @@ func TestOpenSelectsStore(t *testing.T) {
 	if s, err := Open("file", "/x", "", nil, false); err != nil || s.Name() != "file" {
 		t.Errorf("file = %v, %v", s, err)
 	}
-	if s, err := Open("keychain", "/x", "agent-sandbox-test", &fakeKeychain{}, true); err != nil || s.Name() != "keychain" {
-		t.Errorf("keychain = %v, %v", s, err)
+	if s, err := Open("keychain", "/x", "agent-sandbox-test", &fakeKeychain{}, true); runtime.GOOS == "darwin" {
+		if err != nil || s.Name() != "keychain" {
+			t.Errorf("keychain = %v, %v", s, err)
+		}
+	} else if err == nil {
+		t.Error("keychain accepted off macOS")
 	}
 	if _, err := Open("bogus", "/x", "", nil, false); err == nil {
 		t.Error("accepted an unknown store")
@@ -289,5 +296,48 @@ func TestKeychainRejectsBadNames(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Errorf("bad names reached the runner: %q", f.calls)
+	}
+}
+
+// The same config directory reached through a symlinked spelling selects the
+// same Keychain service: run canonicalizes its paths, setup and doctor do not.
+func TestServiceForCanonicalSpellings(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".config", "agent-sandbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(home, link); err != nil {
+		t.Fatal(err)
+	}
+	a := ServiceFor(paths.Paths{Home: home, ConfigDir: filepath.Join(home, ".config", "agent-sandbox")})
+	b := ServiceFor(paths.Paths{Home: link, ConfigDir: filepath.Join(link, ".config", "agent-sandbox")})
+	if a != b {
+		t.Errorf("service depends on the spelling: %q != %q", a, b)
+	}
+}
+
+// Reserved names never enter the exec environment, so the store does not
+// surface them as keys.
+func TestKeychainKeysSkipsReserved(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "dump-keychain.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = bytes.ReplaceAll(b, []byte("OPENCODE_API_KEY"), []byte("HOME"))
+	keys, err := NewKeychainStore(&fakeKeychain{dump: b}, defaultKeychainService).Keys(context.Background())
+	if err != nil || !slices.Equal(keys, []string{"CLAUDE_CODE_OAUTH_TOKEN"}) {
+		t.Errorf("keys = %q, %v", keys, err)
+	}
+}
+
+// The Keychain store is macOS only.
+func TestOpenRefusesKeychainOffDarwin(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("the keychain is available here")
+	}
+	if _, err := Open("keychain", "", "", nil, false); err == nil {
+		t.Error("keychain accepted off macOS")
 	}
 }

@@ -539,9 +539,6 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 	case spec.NoCache:
 		args = append(args, "--no-cache")
 	}
-	if spec.Memory != "" {
-		args = append(args, "--memory", spec.Memory)
-	}
 	code, err := c.R.Stream(ctx, stdio, append(args, spec.ContextDir)...)
 	if err != nil {
 		return err

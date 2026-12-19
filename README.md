@@ -206,8 +206,9 @@ gate, lifecycle, worktrees, mounts); the podman integration suite is Linux-only.
 
 Each project gets its own home state (a podman named volume on Linux; a host directory bind-mounted on macOS), so a
 `claude login` or `opencode auth login` inside one sandbox does not carry over to another project, and host logins
-(`~/.claude`, `~/.config/opencode`, ...) are never mounted. Instead, agent credentials live in one file,
-`~/.config/agent-sandbox/secrets.env`, which is passed to every sandbox session as environment variables:
+(`~/.claude`, `~/.config/opencode`, ...) are never mounted. Instead, agent credentials live in one store, the file
+`~/.config/agent-sandbox/secrets.env` (the default) or, with `secrets_store = "keychain"` on macOS, Keychain items
+under the agent-sandbox service. They are passed to every sandbox session as environment variables:
 
 ```sh
 # ~/.config/agent-sandbox/secrets.env, one KEY=value per line
@@ -216,8 +217,11 @@ ANTHROPIC_API_KEY=sk-ant-api03-...
 OPENAI_API_KEY=sk-...
 ```
 
-- The file is optional. If it exists it must be a regular file with mode exactly `0600`; otherwise agent-sandbox
-  refuses to start and prints the `chmod` to run.
+- The file is optional. If it exists it must be a regular (not symlinked) file with mode exactly `0600`;
+  otherwise agent-sandbox refuses to start and prints the `chmod` to run.
+- `secrets_store = "keychain"` (macOS only) keeps the same keys as Keychain generic-password items instead of the
+  file; `keychain_prompt = true` asks before every read. `agent-sandbox setup` imports keys from the other agent
+  CLIs into the selected store, and `doctor` shows what each store holds without printing values.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.
 - Names may contain letters, digits, `-`, `.`, `_` and spaces inside (no leading or trailing space). Empty names, `=`,
@@ -272,6 +276,8 @@ are bounded.
 | `agent-sandbox worktree list` | worktree-mode worktrees: branch, commits ahead, dirty, running, path |
 | `agent-sandbox worktree rm NAME [--force] [--delete-branch]` | remove a worktree (the branch stays by default) |
 | `agent-sandbox prune KIND... [--orphaned \| --all-projects] [--base] [--force] [--dry-run] [-y]` | remove this project's `containers`, `volumes`, `images`, `state` or `all`; see [Cleaning up](#cleaning-up) |
+| `agent-sandbox doctor` | read-only check of the macOS runtime, config, secrets, home seed and project (exit 1 when a check fails) |
+| `agent-sandbox setup` | guided first-time macOS setup: runtime, agent keys, home seed, config edits and volumes, each step asking first |
 
 Inside the sandbox the project is at the same path as on the host, the working directory follows yours, and `$HOME`
 is the project's own home state (a podman named volume on Linux, a host directory bind-mounted on macOS). `$HOME`
@@ -305,10 +311,17 @@ resources     = { memory = "8g", cpus = 4, pids = 4096 }
 strict        = false               # refuse to start while scan findings are unresolved
 git_user_name  = ""                 # worktree mode commit identity, default "agent-sandbox (<name>)"
 git_user_email = ""                 # default "agent-sandbox@localhost"
+
+# global only (~/.config/agent-sandbox/config.toml):
+allow_case_insensitive_fs = false   # macOS: accept a project on a case-insensitive volume (detected, not prevented)
+secrets_store  = "file"             # file (default) | keychain (macOS): where agent keys are read and written
+keychain_prompt = false             # macOS Keychain: ask before every read
+projects_dir   = ""                 # macOS: case-sensitive directory to clone a case-insensitive project into
 ```
 
 `env` follows the same reserved-key rule as secrets (listed under [Secrets](#secrets)); wrapper-set keys cannot be
-overridden. `allow_case_insensitive_fs = true` is **global only** (`~/.config/agent-sandbox/config.toml`) and off by default. On macOS,
+overridden. `secrets_store`, `keychain_prompt` and `projects_dir` are **global only** and documented under
+[Secrets](#secrets) and [macOS (Apple container)](#macos-apple-container). `allow_case_insensitive_fs = true` is **global only** (`~/.config/agent-sandbox/config.toml`) and off by default. On macOS,
 where the default APFS volume is case-insensitive, agent-sandbox refuses to start when the project, the worktree, the
 main `.git` or a read-write `mounts` source lies on such a volume, unless this opt-in is set: otherwise writing
 `.ENVRC` would modify the read-only-protected `.envrc` on the host. With the opt-in, protected files (including

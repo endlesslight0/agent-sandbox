@@ -98,6 +98,8 @@ agent-sandbox stop [-n NAME | --all]                  # stop now instead of wait
 agent-sandbox worktree list                           # name, branch, ahead of HEAD, dirty, running, path
 agent-sandbox worktree rm NAME [--force] [--delete-branch]
 agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all-projects] [--base] [--force] [--dry-run] [-y]
+agent-sandbox doctor
+agent-sandbox setup
 ```
 
 - Without `-- CMD`, run `command` from the config, or `bash -l` if it is unset. Unknown positional arguments are an
@@ -270,6 +272,10 @@ mounts        = []                  # [{ src = "~/.kube/kind.yaml", dst = "~/.ku
 caches        = ["go"]              # presets, see 3.5; volumes are per project
 resources     = { memory = "8g", cpus = 4, pids = 4096 }
 strict        = false               # see section 7
+# global only (~/.config/agent-sandbox/config.toml):
+secrets_store   = "file"            # file | keychain (macOS), section 13.3
+keychain_prompt = false             # macOS: ask before every Keychain read
+projects_dir    = ""               # macOS: case-sensitive directory for the clone offer, section 12.6
 git_user_name  = ""                 # worktree mode commit identity; default "agent-sandbox (<name>)"
 git_user_email = ""                 # default "agent-sandbox@localhost"
 ```
@@ -324,12 +330,14 @@ Validation:
   `DISABLE_TELEMETRY`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, or any env var a cache preset sets. The
   wrapper's pass-through and anti-telemetry key set is defined once and shared by session argv construction and
   this reserved-key check, so secrets and config env cannot shadow a wrapper value (section 3.2, 4.3).
-- `allow_case_insensitive_fs` is global only; setting it in a project config is an error (macOS, section 12).
+- `allow_case_insensitive_fs`, `secrets_store`, `keychain_prompt` and `projects_dir` are global only; setting one in
+  a project config is an error (macOS, sections 12 and 13).
 
 ### 3.2 Secrets
 
-`~/.config/agent-sandbox/secrets.env` (global only, must be mode 0600, otherwise refuse) is passed with
-`--env-file`. Since home volumes are per project (section 3.5), this is the way to authenticate agents once for all
+`~/.config/agent-sandbox/secrets.env` (global only, must be a regular non-symlink file with mode 0600, otherwise
+refuse) is the default credential store, passed with `--env-file` on Linux; with `secrets_store = "keychain"`
+(macOS only, section 13.3) the same keys live in Keychain instead. Since home volumes are per project (section 3.5), this is the way to authenticate agents once for all
 projects: it holds `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`, plus the
 equivalent tokens for codex and opencode. Project config cannot reference other env files. The agent can read these
 tokens (section 11).
@@ -742,7 +750,8 @@ private-range, on-link and host-address rejects are the same.
 
   `host.containers.internal`, the pasta gateway and the LAN are therefore unreachable unless listed in `allow_cidrs`.
   `_init` prints the applied ruleset to `podman logs`.
-- **allowlist:** one container, no sidecar:
+- **allowlist:** one container, no sidecar (the configured caches add their package registries,
+  `config.CacheDomains`, to the allowed domains):
   - the proxy runs as uid 65533 on `127.0.0.1:3128`;
   - rules: accept `lo` and ICMPv6 neighbor discovery for everyone; for `meta skuid 65533` (the proxy, including its
     DNS) apply the restricted rules above and then accept, so an allowed domain that resolves to a private or on-link
@@ -760,6 +769,18 @@ private-range, on-link and host-address rejects are the same.
     the proxy ever exits, so the sandbox never runs without it. The proxy is not counted as a session. `_proxy`
     refuses to run as root;
   - tools that ignore the proxy fail closed, by design.
+
+### 4.5 Prefetching Go modules (allowlist mode)
+
+In allowlist mode a Go project's modules are downloaded before its sandbox starts, into the project's go-mod cache,
+by a short-lived container that runs only the go command with full network but no home volume, no secrets and the
+project read-only (`sandbox.GoDownload`). The allowlist does not include storage.googleapis.com, where large module
+and toolchain zips are served, because anyone can create a bucket there; the prefetch runs with
+`GOPROXY=proxy.golang.org` only, the checksum database on and version-control fetches off (`GOVCS=*:off`), so the
+agent's `go.mod` can reach proxy.golang.org only. A stamp over the tree's `go.mod`, `go.sum`, `go.work` and the go
+command version decides whether it is needed; a failure is reported and the session still starts. The container
+carries the go-mod volume's helper labels, so an interrupted run is prunable, and it is skipped while a sandbox of
+the project runs, since the cache is shared.
 
 ## 5. Git modes
 
@@ -1011,6 +1032,11 @@ internal/hostgit     # hardened host git runner, .git/config parser (hooksPath, 
 internal/fspath      # path containment, canonicalization and Darwin case/firmlink probing (security-critical)
 internal/hostfs      # Darwin case probing, mount points, local mount points, shared fd-relative
                      # no-follow host walker (leaf)
+internal/secrets     # the credential stores (secrets.env file, macOS Keychain), the only writer
+internal/setup       # `setup`'s steps, terminal prompts, capture-based token import
+internal/doctor      # `doctor`'s checks and their table
+internal/pkghosts    # the package hosts a project declares, for allowlist mode at init
+internal/relocate    # the clone offer for a project on a case-insensitive volume
 ```
 
 - Build: on Linux `CGO_ENABLED=0 go build -o dist/agent-sandbox ./cmd/agent-sandbox`. On macOS use
@@ -1625,3 +1651,49 @@ with syft. The README documents verifying the checksum file with `cosign verify-
 sha256 line before extracting the single `agent-sandbox` binary. The darwin binary is not notarized; archives
 downloaded with a browser carry the quarantine attribute, so the README documents removing it with `xattr -d
 com.apple.quarantine` (curl downloads do not quarantine).
+
+## 13. macOS setup and doctor
+
+### 13.1 doctor
+
+`agent-sandbox doctor` is read-only. It prints one table of checks: the container runtime and its service, the base
+image and builder, the global and project config, the secrets store and the keys it holds (never their values), the
+home seed, the project's filesystem and case setting, the volumes and the free disk space. It exits 1 when a check
+fails and 0 otherwise, and every failing row names the command that fixes it (`agent-sandbox setup`,
+`container system start`, a `chmod`, ...). It never starts the service or changes a file.
+
+### 13.2 setup
+
+`agent-sandbox setup` is the guided first run on macOS. Each step asks before changing anything, and the final
+summary lists every change with its undo:
+
+1. the container runtime: the CLI version, the service (offered to start), and the base image;
+2. the agent keys: import the Claude token from the host's Claude store or `claude setup-token`, the OpenCode key
+   from the host's OpenCode auth, or a pasted value, written through the selected store (13.3);
+3. the home seed: copy the host's agent settings to `~/.config/agent-sandbox/home`, the seed of every new project
+   home;
+4. config edits: `projects_dir` for the clone offer (12.6), `allow_case_insensitive_fs` when the user insists, and
+   the cache presets;
+5. the project volumes: prepare home and cache state for existing projects;
+6. a one-off verification of `_init` in a throwaway container, then the summary.
+
+### 13.3 Secrets stores
+
+The `file` store is `~/.config/agent-sandbox/secrets.env` (3.2). The `keychain` store (macOS only,
+`secrets_store = "keychain"`) keeps each key as a generic-password item under the service `agent-sandbox`, or
+`agent-sandbox.<hash>` when the config directory is not the default one; `keychain_prompt = true` asks before every
+read. Reserved names are refused in both stores (3.1), and `internal/secrets` is the only writer of either.
+
+### 13.6 Verification and tests
+
+`setup` ends with a one-off `_init` run in a throwaway container that checks the ready file, the guest binds and the
+proxy state, and removes the container. Unit tests cover each step against a fake prompter and runner, the
+Keychain store against a fake `security` runner, and the doctor table against fake probes; the darwin integration
+suite runs `doctor` and `setup` end to end.
+
+### 13.7 The clone offer
+
+When the project root is on a case-insensitive volume and `allow_case_insensitive_fs` is off, a run offers to clone
+the project to a case-sensitive `projects_dir` and continue in the clone (12.6). The clone is made with the hardened
+host git runner; it warns about the uncommitted, untracked and ignored files it leaves behind and about a stale
+clone, and it carries an untracked `.agent-sandbox/` over.

@@ -54,6 +54,9 @@ func (c cloneOffer) run(ctx context.Context) (string, error) {
 
 	if plan.Existing {
 		c.prompt.Printf("%s is on a case-insensitive disk; using its clone %s.", c.root, plan.Dst)
+		if plan.Stale != "" {
+			c.prompt.Printf("Warning: %s; update it there (git pull) or remove it to clone again.", plan.Stale)
+		}
 	} else {
 		if !c.interactive {
 			return "", fmt.Errorf("%s is on a case-insensitive filesystem; run agent-sandbox in a terminal to clone it to %s and continue there (or set allow_case_insensitive_fs = true in the global config)", c.root, plan.Dst)

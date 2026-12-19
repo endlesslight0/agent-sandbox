@@ -556,12 +556,14 @@ func Init(_ context.Context, o InitOptions, out io.Writer) error {
 	if _, err := os.Lstat(dir); err == nil {
 		return fmt.Errorf("%s already exists; edit it, then run 'agent-sandbox trust'", dir)
 	}
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		return err
-	}
+	// Scan and prompt before creating anything: an error or Ctrl-C must not
+	// leave an empty .agent-sandbox/ that makes every later init refuse.
 	goProject := slices.Contains(detectCaches(e.proj.Root), "go")
 	domains, err := e.declaredHosts(caches, out)
 	if err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
 		return err
 	}
 	files := map[string]string{"config.toml": scaffoldConfig(base, caches, domains), "Containerfile": scaffoldContainerfile(base, goProject)}

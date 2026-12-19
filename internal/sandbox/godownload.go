@@ -3,6 +3,8 @@ package sandbox
 import (
 	"fmt"
 	"slices"
+
+	"k8c.io/agent-sandbox/internal/labels"
 )
 
 // GoDownload describes the short-lived container that downloads a Go
@@ -19,6 +21,9 @@ type GoDownload struct {
 	GID     int
 	Network string // Apple container: the sandbox's own network
 	Relabel bool   // podman: the tree mount needs ":z" (as in the mount plan)
+	// Labels mark the container as a one-shot helper of the go-mod volume,
+	// so an interrupted run is prunable and stays out of status/stop.
+	Labels map[string]string
 }
 
 // GoModCache is where the go-mod cache volume is mounted.
@@ -64,8 +69,9 @@ func GoDownloadArgs(in GoDownload) []string {
 	args := []string{
 		"run", "--rm", "--userns=keep-id", "--user", fmt.Sprintf("%d:%d", in.UID, in.GID),
 		"--cap-drop=all", "--security-opt", "no-new-privileges", "--network", "pasta",
-		"-v", in.Volume + ":" + GoModCache, "-v", tree, "-w", in.Tree,
 	}
+	args = append(args, labels.Args(in.Labels)...)
+	args = append(args, "-v", in.Volume+":"+GoModCache, "-v", tree, "-w", in.Tree)
 	for _, e := range GoDownloadEnv() {
 		args = append(args, "--env", e)
 	}

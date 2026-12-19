@@ -119,7 +119,8 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 	if err != nil || !need {
 		return nil, err
 	}
-	in := sandbox.GoDownload{Image: image, Tree: tree, Volume: volumeSource, UID: uid, GID: gid, Network: network}
+	in := sandbox.GoDownload{Image: image, Tree: tree, Volume: volumeSource, UID: uid, GID: gid, Network: network,
+		Labels: labels.VolumeInit(volume, labels.Volume(e.proj))}
 	for _, m := range plan.Mounts {
 		if m.Src == tree && !m.Volume {
 			in.Relabel = m.Relabel
@@ -127,7 +128,8 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 	}
 	return func() error {
 		if runtime.GOOS == "darwin" {
-			// An Apple volume is a disk image attached to one VM at a time.
+			// The go-mod cache is a host directory shared by the project's
+			// sandboxes: do not write it under a running session.
 			cs, err := e.pm.ListContainers(ctx, map[string]string{labels.ProjectID: e.proj.ID})
 			if err != nil {
 				return err

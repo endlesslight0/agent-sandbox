@@ -74,6 +74,9 @@ type Options struct {
 	// VmnetGateway is the gateway of the sandbox's own Apple container
 	// network, the vmnet profile's only DNS forwarder (required there).
 	VmnetGateway string
+	// User names the session user in the guest for Apple container, which
+	// has no passwd entry for the host uid (--user-name, --gid, --home).
+	User SessionUser
 
 	ReadyFile  string        // default ReadyFile
 	ProcDir    string        // default /proc
@@ -144,6 +147,11 @@ func (o Options) Validate() error {
 	case o.Profile == "vmnet":
 		if a, err := netip.ParseAddr(o.VmnetGateway); err != nil || !a.Is4() {
 			return fmt.Errorf("--vmnet-gateway %q: the vmnet profile needs the network's IPv4 gateway", o.VmnetGateway)
+		}
+		if o.User != (SessionUser{}) {
+			if err := o.User.Validate(); err != nil {
+				return err
+			}
 		}
 	case o.VmnetGateway != "":
 		return fmt.Errorf("--vmnet-gateway is only for the vmnet profile")

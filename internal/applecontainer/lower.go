@@ -619,6 +619,7 @@ func GoDownloadArgs(in sandbox.GoDownload) []string {
 		"--cap-drop", "ALL",
 		"--network", in.Network,
 	}
+	args = append(args, labels.Args(in.Labels)...)
 	if filepath.IsAbs(in.Volume) {
 		// Apple volumes are host-directory-backed on this branch; bind the
 		// go-mod cache directory directly instead of creating a named volume.
@@ -628,7 +629,7 @@ func GoDownloadArgs(in sandbox.GoDownload) []string {
 	}
 	args = append(args,
 		"--mount", "type=bind,source="+in.Tree+",target="+in.Tree+",readonly",
-		"-w", in.Tree,
+		"--workdir", in.Tree,
 	)
 	for _, e := range sandbox.GoDownloadEnv() {
 		args = append(args, "--env", e)

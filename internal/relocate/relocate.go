@@ -4,17 +4,17 @@
 package relocate
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+
+	"k8c.io/agent-sandbox/internal/hostgit"
 )
 
 // agentSandboxDir is the project config directory (trust.DirName). An
@@ -30,6 +30,9 @@ type Plan struct {
 	// untracked files (except .agent-sandbox/), stash entries and linked
 	// worktrees.
 	LeftBehind []string
+	// Stale is set for an existing clone whose HEAD differs from the source's:
+	// continuing there would run older code than the project.
+	Stale string
 }
 
 // Prepare plans a clone of the git work tree at src into dir/<base of src>.
@@ -61,6 +64,17 @@ func Prepare(ctx context.Context, src, dir string) (Plan, error) {
 			return Plan{}, fmt.Errorf("%s already exists and is not a clone of %s", p.Dst, src)
 		}
 		p.Existing = true
+		srcHead, err := gitOut(ctx, src, "rev-parse", "--short", "HEAD")
+		if err != nil {
+			return Plan{}, err
+		}
+		dstHead, err := gitOut(ctx, p.Dst, "rev-parse", "--short", "HEAD")
+		if err != nil {
+			return Plan{}, err
+		}
+		if srcHead != dstHead {
+			p.Stale = fmt.Sprintf("the clone is at %s, the project at %s", dstHead, srcHead)
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return Plan{}, err
 	}
@@ -99,23 +113,38 @@ func (p Plan) Clone(ctx context.Context) error {
 
 func leftBehind(ctx context.Context, src string) ([]string, error) {
 	var out []string
-	status, err := gitRaw(ctx, src, "status", "--porcelain=v1")
+	status, err := gitRaw(ctx, src, "status", "--porcelain=v1", "--ignored")
 	if err != nil {
 		return nil, err
 	}
+	ignored := 0
 	for line := range strings.SplitSeq(status, "\n") {
 		if len(line) < 4 {
 			continue
 		}
 		path := strings.TrimSuffix(line[3:], "/")
 		if path == agentSandboxDir || strings.HasPrefix(path, agentSandboxDir+"/") {
-			continue
+			// An untracked .agent-sandbox is copied by Clone; edits to a
+			// tracked one are not, so they are reported.
+			if strings.HasPrefix(line, "??") {
+				continue
+			}
 		}
 		kind := "uncommitted"
-		if strings.HasPrefix(line, "??") {
+		switch {
+		case strings.HasPrefix(line, "??"):
 			kind = "untracked"
+		case strings.HasPrefix(line, "!!"):
+			kind = "ignored"
+			ignored++
+			if ignored > 10 {
+				continue
+			}
 		}
 		out = append(out, kind+": "+line[3:])
+	}
+	if ignored > 10 {
+		out = append(out, fmt.Sprintf("... and %d more ignored entries", ignored-10))
 	}
 	stash, err := gitOut(ctx, src, "stash", "list")
 	if err != nil {
@@ -183,14 +212,13 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(out), err
 }
 
-// gitRaw keeps leading spaces, which git status --porcelain uses.
+// gitRaw keeps leading spaces, which git status --porcelain uses. It runs the
+// host git through hostgit.Runner: the source tree is agent-controlled, so
+// hooks, fsmonitor and system config must never run (AGENTS.md, spec 5.4).
 func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, err := (hostgit.Runner{}).Run(ctx, dir, args...)
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return strings.TrimRight(string(out), "\n"), nil
 }

@@ -9,9 +9,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/paths"
 )
 
@@ -121,12 +123,11 @@ func WriteEnvFile(ctx context.Context, store Store, dst string, names ...string)
 // "agent-sandbox.<first 12 hex of sha256(absolute ConfigDir)>", so test and
 // isolated setups can never see or change the real items.
 func ServiceFor(p paths.Paths) string {
-	dir, err := filepath.Abs(p.ConfigDir)
-	if err != nil {
-		dir = filepath.Clean(p.ConfigDir)
-	}
-	dir = filepath.Clean(dir)
-	if dir == filepath.Clean(filepath.Join(p.Home, ".config", "agent-sandbox")) {
+	// Canonicalize both spellings: run passes canonicalized paths while
+	// setup and doctor pass raw ones, and a symlinked $HOME or ~/.config must
+	// still select the same Keychain service for all of them.
+	dir := fspath.Canonical(fspath.Real(p.ConfigDir))
+	if dir == fspath.Canonical(fspath.Real(filepath.Join(p.Home, ".config", "agent-sandbox"))) {
 		return defaultKeychainService
 	}
 	sum := sha256.Sum256([]byte(dir))
@@ -140,6 +141,9 @@ func Open(kind, path, service string, r Runner, prompt bool) (Store, error) {
 	case "", "file":
 		return FileStore{Path: path}, nil
 	case "keychain":
+		if runtime.GOOS != "darwin" {
+			return nil, errors.New("the keychain secrets store is macOS only")
+		}
 		if service == "" {
 			service = defaultKeychainService
 		}

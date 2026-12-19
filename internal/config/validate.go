@@ -60,6 +60,9 @@ func VolumeSuffixes() []string {
 var (
 	envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	memoryRE = regexp.MustCompile(`^[0-9]+[bkmgBKMG]?$`)
+	// secretsStore are the credential backends; keychain is macOS only.
+	secretsStore = []string{"file", "keychain"}
+
 	domainRE = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
@@ -193,6 +196,22 @@ func (f *file) validate(path string, env Env, project bool) error {
 		}
 		if r.PIDs != nil && *r.PIDs <= 0 {
 			bad("resources.pids", "must be positive")
+		}
+	}
+
+	if f.SecretsStore != nil {
+		if !slices.Contains(secretsStore, *f.SecretsStore) {
+			bad("secrets_store", "%q is not one of %s", *f.SecretsStore, strings.Join(secretsStore, ", "))
+		} else if *f.SecretsStore == "keychain" && hostOS() != "darwin" {
+			bad("secrets_store", "keychain is macOS only")
+		}
+	}
+	if f.KeychainPrompt != nil && hostOS() != "darwin" {
+		bad("keychain_prompt", "is macOS only")
+	}
+	if f.ProjectsDir != nil {
+		if d := *f.ProjectsDir; !filepath.IsAbs(d) || filepath.Clean(d) != d {
+			bad("projects_dir", "%q must be a clean absolute path", d)
 		}
 	}
 	for i, m := range f.Mounts {

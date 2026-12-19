@@ -84,6 +84,9 @@ func newFlagSet(o *Options) *pflag.FlagSet {
 	fs.StringArrayVar(&o.LockAncestors, "lock-ancestor", nil, "guest directory to make a mountpoint so a protected overlay's parent cannot be renamed")
 	fs.StringArrayVar(&o.RoRuntime, "ro-runtime", nil, "runtime read-only directory mount target to verify before the privilege drop")
 	fs.StringVar(&o.Hostname, "hostname", "", "guest hostname, set before the privilege drop (Apple container)")
+	fs.StringVar(&o.User.Name, "user-name", "", "session user's name, added to /etc/passwd before the privilege drop (Apple container)")
+	fs.IntVar(&o.User.GID, "gid", 0, "with --user-name: the session user's gid")
+	fs.StringVar(&o.User.Home, "home", "", "with --user-name: the session user's home")
 	fs.StringVar(&o.VmnetGateway, "vmnet-gateway", "", "gateway of the sandbox's Apple container network, its only DNS forwarder")
 	return fs
 }

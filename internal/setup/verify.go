@@ -261,8 +261,13 @@ func verifyOne(ctx context.Context, o Options, agent string, imported bool) erro
 				o.Prompter.Printf("  kept %s", key)
 				return nil
 			case 2:
-				if err := secrets.Remove(o.Paths.SecretsFile(), key); err != nil {
+				if err := o.Store.Remove(ctx, key); err != nil {
 					return err
+				}
+				if fs, ok := o.Store.(secrets.FileStore); ok {
+					if err := fs.DeleteIfEmpty(); err != nil {
+						return err
+					}
 				}
 				o.Prompter.Printf("  removed %s", key)
 				return nil

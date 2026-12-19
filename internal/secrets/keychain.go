@@ -105,7 +105,9 @@ func (s *KeychainStore) Keys(ctx context.Context) ([]string, error) {
 	all := parseKeychainDump(out, s.Service)
 	keys := all[:0]
 	for _, name := range all {
-		if config.CheckEnvName(name) == nil {
+		// Reserved names would override the wrapper's own environment in the
+		// exec process, so they are skipped like argv secrets skip them.
+		if config.CheckEnvName(name) == nil && !config.ReservedEnv(name) {
 			keys = append(keys, name)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,9 +83,29 @@ func TestClaudeStepStreamsURLAndSavesToken(t *testing.T) {
 	}
 }
 
+// lockedBuffer is a bytes.Buffer safe to read while the idle-flush timer
+// goroutine writes it.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 func TestStreamRedactedFlushesPromptWithoutNewline(t *testing.T) {
 	pr, pw := io.Pipe()
-	var out, raw bytes.Buffer
+	var raw bytes.Buffer
+	var out lockedBuffer
 	done := make(chan struct{})
 	go func() {
 		streamRedacted(pr, &raw, &out)

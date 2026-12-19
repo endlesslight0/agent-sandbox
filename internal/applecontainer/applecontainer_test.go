@@ -210,7 +210,6 @@ func TestBuildArgs(t *testing.T) {
 		File:       "/ctx/Containerfile",
 		Labels:     map[string]string{"b": "2", "a": "1"},
 		BuildArgs:  []string{"BASE_IMAGE=localhost/agent-sandbox-base:def"},
-		Memory:     "4g",
 	}
 	if err := client(f).Build(context.Background(), engine.Stdio{}, spec); err != nil {
 		t.Fatal(err)
@@ -218,7 +217,7 @@ func TestBuildArgs(t *testing.T) {
 	want := []string{
 		"build", "--tag", "localhost/agent-sandbox-base:abc", "--file", "/ctx/Containerfile",
 		"--label", "a=1", "--label", "b=2", "--build-arg", "BASE_IMAGE=localhost/agent-sandbox-base:def",
-		"--memory", "4g", "/ctx",
+		"/ctx",
 	}
 	if diff := cmp.Diff(want, f.Calls()[0]); diff != "" {
 		t.Errorf("build argv (-want +got):\n%s", diff)
