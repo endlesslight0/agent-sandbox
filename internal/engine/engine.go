@@ -42,11 +42,16 @@ func (e *ExitError) Error() string {
 // without a runtime, and so both backends share one CLI runner.
 type Runner interface {
 	// Output runs the command and returns its stdout. A non-zero exit is an *ExitError.
+	// When ctx ends, the command's whole process group is killed and WaitDelay
+	// bounds the wait for its output; if I/O is still open after that, the
+	// error wraps exec.ErrWaitDelay.
 	Output(ctx context.Context, args ...string) ([]byte, error)
 	// OutputTail is Output keeping only the last max bytes of stdout (and of
 	// stderr for an *ExitError), starting at a line boundary when anything
 	// was dropped (TailBuffer), so an unbounded output such as a sandbox's
-	// logs costs O(max) host memory.
+	// logs costs O(max) host memory. Cancellation works as for Output: the
+	// process group is killed, WaitDelay bounds the wait, and I/O still open
+	// after that makes the error wrap exec.ErrWaitDelay.
 	OutputTail(ctx context.Context, max int, args ...string) ([]byte, error)
 	// Stream runs the command attached to stdio and returns its exit code. The
 	// error is non-nil only if the command could not be run at all.

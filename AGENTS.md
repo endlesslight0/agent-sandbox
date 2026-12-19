@@ -28,8 +28,12 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   are `integration && darwin` in `test/apple_test.go`. Focused:
   `go test -tags integration ./test -run TestName`.
 - `make lint` is the gate: gofmt (must print nothing), `go vet` with and without the integration tag, `GOOS=linux` and
-  `GOOS=darwin` vet, golangci-lint v2. There is no CI; run `make lint test`, plus integration tests when
-  touching runtime or isolation.
+  `GOOS=darwin` vet, golangci-lint v2. CI is Linux-only: Prow runs `pull-agent-sandbox-test` (`make test`) and
+  `pull-agent-sandbox-govulncheck` as root in a `golang` container, and the GitHub `lint` workflow runs golangci-lint
+  and `GOOS=darwin` vet on ubuntu. No CI job runs integration tests, and the Apple/macOS paths and darwin-only code
+  are at most vetted, never tested; run `make lint test` locally, plus integration tests (on each affected host OS)
+  when touching runtime or isolation. The mount-namespace ancestor-lock test skips where unprivileged; set
+  `ASB_REQUIRE_MOUNTNS=1` (any non-empty value) to make it fail instead, as privileged CI should.
 
 ## Golden files
 

@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -102,11 +104,34 @@ func TestTailBufferKeepsBoundedTail(t *testing.T) {
 
 // A process group that is already gone is not an error: exec.Cmd treats
 // os.ErrProcessDone as "the process finished first", so the cancel race must
-// not turn a successful command into a failure.
+// not turn a successful command into a failure. A live child that is not a
+// group leader passes the p.Signal(0) check while no group has its id, so
+// the group kill fails with ESRCH, as in the window after the check.
 func TestKillGroupMapsESRCH(t *testing.T) {
-	p := &os.Process{Pid: 1 << 30} // no such process group, so the kill fails with ESRCH
-	if err := killGroup(p); !errors.Is(err, os.ErrProcessDone) {
-		t.Errorf("killGroup(gone) = %v, want os.ErrProcessDone", err)
+	cmd := exec.Command("sleep", "10")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	if err := killGroup(cmd.Process); !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("killGroup(no such group) = %v, want os.ErrProcessDone", err)
+	}
+}
+
+// A real process that exited and was waited is done for os.Process, so
+// killGroup reports os.ErrProcessDone without signalling its old pid, which
+// (and therefore its group id) may already belong to someone else.
+func TestKillGroupWaitedProcessIsDone(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := killGroup(cmd.Process); !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("killGroup(waited) = %v, want os.ErrProcessDone", err)
 	}
 }
 
@@ -136,15 +161,31 @@ func TestOutputTailIsBounded(t *testing.T) {
 	// The context still ends the command. The shell keeps a child around
 	// (`sleep 10 & wait`), like an engine CLI that runs its work in a
 	// child: killing only the shell must not leave Wait blocked on the
-	// child's copy of stdout.
+	// child's copy of stdout. The bound is below WaitDelay (1s), so only the
+	// process-group kill can meet it, not WaitDelay giving up on the I/O.
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	start := time.Now()
 	if _, err := (CLI{Bin: "/bin/sh"}).OutputTail(ctx, 4096, "-c", "sleep 10 & wait"); err == nil {
 		t.Error("cancelled OutputTail succeeded")
 	}
-	if time.Since(start) > 5*time.Second {
-		t.Error("OutputTail ignored the context")
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Errorf("cancelled OutputTail took %v, want well under WaitDelay: the process group was not killed", d)
+	}
+}
+
+// Output stops at the context like OutputTail: the shell keeps a child
+// holding stdout (`sleep 10 & wait`), so only killing the process group
+// returns before WaitDelay (1s) instead of after the child's 10s.
+func TestOutputStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := (CLI{Bin: "/bin/sh"}).Output(ctx, "-c", "sleep 10 & wait"); err == nil {
+		t.Error("cancelled Output succeeded")
+	}
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Errorf("cancelled Output took %v, want well under WaitDelay: the process group was not killed", d)
 	}
 }
 

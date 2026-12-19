@@ -329,14 +329,21 @@ func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
 		}
 		return
 	}
-	if _, err := exec.LookPath("unshare"); err != nil {
-		t.Skip("unshare unavailable")
-	}
 	// Sandboxed CI environments (for example a Prow pod) may allow unshare
 	// but not changing mount propagation. Probe the exact namespace setup
-	// and skip instead of failing a test that needs real mount privileges.
+	// and skip instead of failing a test that needs real mount privileges,
+	// unless ASB_REQUIRE_MOUNTNS is set (any non-empty value): privileged CI
+	// sets it so a broken namespace setup fails instead of silently skipping
+	// the only test of the ancestor lock.
+	skip := t.Skipf
+	if os.Getenv("ASB_REQUIRE_MOUNTNS") != "" {
+		skip = t.Fatalf
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		skip("unshare unavailable: %v", err)
+	}
 	if out, err := exec.Command("unshare", "-rm", "--propagation", "private", "true").CombinedOutput(); err != nil {
-		t.Skipf("mount namespaces unavailable: %v\n%s", err, out)
+		skip("mount namespaces unavailable: %v\n%s", err, out)
 	}
 	cmd := exec.Command("unshare", "-rm", "--propagation", "private", os.Args[0], "-test.run=^TestApplyBindsLocksAncestorAgainstParentRename$")
 	cmd.Env = append(os.Environ(), "ASB_MOUNT_LOCK_HELPER=1")

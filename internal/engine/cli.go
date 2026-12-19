@@ -36,6 +36,7 @@ func (c CLI) command() string {
 // Output implements Runner.
 func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	killGroupOnCancel(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -51,14 +52,7 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 // command prints.
 func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	// The engine CLI can run the real work in a child of its own (a shell
-	// wrapper). exec kills only the direct child, and a grandchild holding
-	// stdout open would keep Wait blocked past the context: run the CLI in
-	// its own process group, kill the group, and bound the wait for I/O so
-	// an escaped process cannot block it forever either.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return killGroup(cmd.Process) }
-	cmd.WaitDelay = time.Second
+	killGroupOnCancel(cmd)
 	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
@@ -72,11 +66,35 @@ func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, e
 	return stdout.Bytes(), nil
 }
 
+// killGroupOnCancel makes the context end cmd's whole process group. The
+// engine CLI can run the real work in a child of its own (a shell wrapper).
+// exec kills only the direct child, and a grandchild holding stdout open
+// would keep Wait blocked past the context: run the CLI in its own process
+// group, kill the group, and bound the wait for I/O so an escaped process
+// cannot block it forever either. Not for Stream: an interactive session
+// must stay in the terminal's foreground process group to receive Ctrl-C.
+func killGroupOnCancel(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return killGroup(cmd.Process) }
+	cmd.WaitDelay = time.Second
+}
+
 // killGroup kills the process group led by p. exec.Cmd's default Cancel
-// reports os.ErrProcessDone when the process already finished; syscall.Kill
-// reports ESRCH instead, so map it to keep the cancel race from turning a
-// successful command into an error.
+// reports os.ErrProcessDone when the process already finished, and so does
+// killGroup, to keep the cancel race from turning a successful command into
+// an error.
+//
+// os.Process knows a waited process is done (and on Linux signals through a
+// pidfd), so p.Signal(0) answers race-free; checking it first keeps the raw
+// group kill from hitting a reaped pid, and therefore group id, that was
+// reused. The window between that check and the kill remains, so ESRCH from
+// the kill is mapped too: on darwin and Linux kill(-pgid) reports ESRCH for a
+// group that is gone, and EPERM only for a reused group owned by another
+// user, which a root caller never sees because root may signal any process.
 func killGroup(p *os.Process) error {
+	if err := p.Signal(syscall.Signal(0)); errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
 	if err := syscall.Kill(-p.Pid, syscall.SIGKILL); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return os.ErrProcessDone
