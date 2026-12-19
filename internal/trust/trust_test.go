@@ -143,6 +143,17 @@ func TestSymlinkRefused(t *testing.T) {
 	}
 }
 
+// caches open package hosts in allowlist mode, so the summary says which.
+func TestSummaryCachesHosts(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, DirName, "config.toml"), "caches = [\"go\", \"npm\"]\n", 0o644)
+	s := evaluate(t, root, NewStore(t.TempDir(), "p-1")).Summary()
+	want := "  caches = [\"go\", \"npm\"]: allowlist mode also allows proxy.golang.org, sum.golang.org, registry.npmjs.org\n"
+	if !strings.Contains(s, want) {
+		t.Errorf("summary lacks %q:\n%s", want, s)
+	}
+}
+
 func TestSummaryAndPrompt(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, DirName, "config.toml"), `
@@ -162,6 +173,9 @@ mounts = [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
 	}
 	if strings.Contains(s, "command") {
 		t.Errorf("summary lists a non-security key:\n%s", s)
+	}
+	if strings.Contains(s, "caches") {
+		t.Errorf("summary mentions caches without any:\n%s", s)
 	}
 
 	var out strings.Builder

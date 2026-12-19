@@ -10,10 +10,22 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"k8c.io/agent-sandbox/internal/config"
 )
+
+// quoteJoin renders a list of names as a TOML-style list.
+func quoteJoin(ss []string) string {
+	q := make([]string, len(ss))
+	for i, s := range ss {
+		q[i] = strconv.Quote(s)
+	}
+	return strings.Join(q, ", ")
+}
 
 // securityKeys are the config keys the trust prompt summarizes (spec 3.4).
 var securityKeys = []string{"network", "allow_cidrs", "allow_domains", "git", "mounts", "readonly", "env", "worktree_copy"}
@@ -50,6 +62,17 @@ func (c *Check) Summary() string {
 				}
 			}
 			shown = true
+		}
+		if caches, ok := m["caches"].([]any); ok {
+			names := make([]string, 0, len(caches))
+			for _, c := range caches {
+				if name, ok := c.(string); ok {
+					names = append(names, name)
+				}
+			}
+			if ds := config.CacheDomains(names); len(ds) > 0 {
+				fmt.Fprintf(&b, "  caches = [%s]: allowlist mode also allows %s\n", quoteJoin(names), strings.Join(ds, ", "))
+			}
 		}
 		if !shown {
 			b.WriteString("  config.toml: no security-relevant settings\n")

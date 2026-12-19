@@ -83,6 +83,75 @@ func (c Client) hostVersion() (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+type HostInfo struct {
+	OS, Arch, OSVersion string
+	OSVersionErr        error
+	Path, Version       string
+	VersionErr          error
+	ServiceRunning      bool
+	AppRoot             string
+}
+
+func (c Client) Host(ctx context.Context) HostInfo {
+	info := HostInfo{OS: c.hostOS(), Arch: c.hostArch()}
+	info.OSVersion, info.OSVersionErr = c.hostVersion()
+	info.Path, _ = exec.LookPath("container")
+	if out, err := c.R.Output(ctx, "system", "version", "--format", "json"); err != nil {
+		info.VersionErr = err
+	} else {
+		var versions []struct {
+			AppName string `json:"appName"`
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(out, &versions); err != nil {
+			info.VersionErr = fmt.Errorf("parsing container system version: %w", err)
+		} else {
+			for _, v := range versions {
+				if v.AppName == "container" {
+					info.Version = v.Version
+				}
+			}
+			if info.Version == "" {
+				info.VersionErr = errors.New("container system version did not report the container CLI version")
+			}
+		}
+	}
+	var status struct {
+		Status string `json:"status"`
+		Paths  struct {
+			AppRoot string `json:"appRoot"`
+		} `json:"paths"`
+		Host struct {
+			Architecture    string `json:"architecture"`
+			OperatingSystem string `json:"operatingSystem"`
+		} `json:"host"`
+	}
+	if out, err := c.R.Output(ctx, "system", "status", "--format", "json"); err == nil {
+		if json.Unmarshal(out, &status) == nil {
+			info.ServiceRunning = status.Status == "running"
+			info.AppRoot = status.Paths.AppRoot
+			if status.Host.Architecture != "" {
+				info.Arch = status.Host.Architecture
+			}
+			if status.Host.OperatingSystem != "" && info.OSVersion == "" {
+				info.OSVersion = status.Host.OperatingSystem
+			}
+		}
+	}
+	return info
+}
+
+func (c Client) Start(ctx context.Context, stdio engine.Stdio) error {
+	code, err := c.R.Stream(ctx, stdio, "system", "start")
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("container system start exited %d", code)
+	}
+	return nil
+}
+
 // Check implements engine.Engine: macOS >= 26, Apple silicon, container CLI
 // >= 1.7.0 and a running service. It never starts the service implicitly.
 func (c Client) Check(ctx context.Context) error {

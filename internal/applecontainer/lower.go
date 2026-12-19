@@ -611,3 +611,27 @@ func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, binds *Gues
 	}
 	return initd.Bind{Src: target + "/" + base, Dst: m.Dst}, shareArgs, nil
 }
+
+func GoDownloadArgs(in sandbox.GoDownload) []string {
+	args := []string{
+		"run", "--rm",
+		"--uid", strconv.Itoa(in.UID), "--gid", strconv.Itoa(in.GID),
+		"--cap-drop", "ALL",
+		"--network", in.Network,
+	}
+	if filepath.IsAbs(in.Volume) {
+		// Apple volumes are host-directory-backed on this branch; bind the
+		// go-mod cache directory directly instead of creating a named volume.
+		args = append(args, "--mount", "type=bind,source="+in.Volume+",target="+sandbox.GoModCache)
+	} else {
+		args = append(args, "-v", in.Volume+":"+sandbox.GoModCache)
+	}
+	args = append(args,
+		"--mount", "type=bind,source="+in.Tree+",target="+in.Tree+",readonly",
+		"-w", in.Tree,
+	)
+	for _, e := range sandbox.GoDownloadEnv() {
+		args = append(args, "--env", e)
+	}
+	return append(append(args, in.Image), sandbox.GoDownloadCommand...)
+}

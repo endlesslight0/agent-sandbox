@@ -47,11 +47,11 @@ func TestTemplates(t *testing.T) {
 	if _, err := toml.Decode(configTemplate, &m); err != nil || len(m) != 0 {
 		t.Errorf("config template must parse to nothing (all commented): %v, %v", m, err)
 	}
-	if scaffoldConfig("", nil) != configTemplate {
+	if scaffoldConfig("", nil, nil) != configTemplate {
 		t.Error("config scaffold without --base must be the template")
 	}
 	for _, base := range append([]string{""}, config.Bases...) {
-		cf := scaffoldContainerfile(base)
+		cf := scaffoldContainerfile(base, false)
 		if err := image.CheckProjectContainerfile([]byte(cf)); err != nil {
 			t.Errorf("Containerfile template for %q: %v", base, err)
 		}
@@ -62,7 +62,7 @@ func TestTemplates(t *testing.T) {
 			continue
 		}
 		var got map[string]any
-		if _, err := toml.Decode(scaffoldConfig(base, nil), &got); err != nil || len(got) != 1 || got["base"] != base {
+		if _, err := toml.Decode(scaffoldConfig(base, nil, nil), &got); err != nil || len(got) != 1 || got["base"] != base {
 			t.Errorf("config scaffold for %q = %v, %v; want only base set", base, got, err)
 		}
 	}
@@ -80,13 +80,13 @@ func TestScaffoldConfigCaches(t *testing.T) {
 			Base   string
 			Caches []string
 		}
-		cfg := scaffoldConfig("alpine:3", caches)
+		cfg := scaffoldConfig("alpine:3", caches, nil)
 		if _, err := toml.Decode(cfg, &got); err != nil || got.Base != "alpine:3" || !slices.Equal(got.Caches, caches) {
 			t.Errorf("config scaffold for caches %q = %+v, %v", caches, got, err)
 		}
 	}
-	if !strings.Contains(scaffoldConfig("", []string{"go", "npm"}), "\ncaches        = [\"go\", \"npm\"]       # go | npm | pip\n") {
-		t.Errorf("caches line misaligned:\n%s", scaffoldConfig("", []string{"go", "npm"}))
+	if !strings.Contains(scaffoldConfig("", []string{"go", "npm"}, nil), "\ncaches        = [\"go\", \"npm\"]       # go | npm | pip\n") {
+		t.Errorf("caches line misaligned:\n%s", scaffoldConfig("", []string{"go", "npm"}, nil))
 	}
 }
 
@@ -858,5 +858,34 @@ func TestStopContainerRefusesUnnamed(t *testing.T) {
 	e := &env{paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()}}
 	if err := e.stopContainer(context.Background(), engine.Container{ID: "abc"}); err == nil || !strings.Contains(err.Error(), "no name") {
 		t.Errorf("err = %v, want the no-name refusal", err)
+	}
+}
+
+// A Go project gets an uncommented Go install line and GOTOOLCHAIN=auto.
+func TestScaffoldContainerfileGoProject(t *testing.T) {
+	want := map[string]string{
+		"fedora:45":    "\nRUN dnf -y install golang && dnf clean all\n",
+		"debian:12":    "\nRUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*\n",
+		"ubuntu:26.04": "\nRUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*\n",
+		"alpine:3":     "\nRUN apk add --no-cache go\n",
+	}
+	for base, line := range want {
+		cf := scaffoldContainerfile(base, true)
+		// Fedora's go.env sets GOTOOLCHAIN=local; auto lets go.mod ask for a newer Go.
+		if !strings.Contains(cf, line) || !strings.Contains(cf, "go.mod") || !strings.Contains(cf, "\nENV GOTOOLCHAIN=auto\n") {
+			t.Errorf("Go Containerfile for %q lacks %q:\n%s", base, line, cf)
+		}
+		if err := image.CheckProjectContainerfile([]byte(cf)); err != nil {
+			t.Errorf("Go Containerfile for %q: %v", base, err)
+		}
+		for l := range strings.Lines(cf) {
+			if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") && !strings.HasPrefix(l, "ARG ") && !strings.HasPrefix(l, "ENV ") &&
+				!strings.HasPrefix(l, "FROM ") && !strings.HasPrefix(l, "RUN ") {
+				t.Errorf("Go Containerfile for %q has a stray line %q", base, l)
+			}
+		}
+		if plain := scaffoldContainerfile(base, false); !strings.Contains(plain, "\n# "+strings.TrimPrefix(line, "\n")) {
+			t.Errorf("non-Go Containerfile for %q should keep the example commented:\n%s", base, plain)
+		}
 	}
 }

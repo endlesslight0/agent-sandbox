@@ -35,6 +35,8 @@ type commands struct {
 	scaffold     func(ctx context.Context, o app.InitOptions, out io.Writer) error
 	prune        func(ctx context.Context, o app.PruneOptions, out io.Writer) error
 	session      func(uid, gid int, cmd []string, log io.Writer) int
+	doctor       func(ctx context.Context, out io.Writer) (int, error)
+	setup        func(ctx context.Context, out io.Writer) (int, error)
 }
 
 func main() {
@@ -49,6 +51,8 @@ func main() {
 		scaffold:     app.Init,
 		prune:        app.Prune,
 		session:      initd.SessionMain,
+		doctor:       app.Doctor,
+		setup:        app.Setup,
 	}))
 }
 
@@ -145,7 +149,7 @@ func runWithSignals(args []string, stderr io.Writer, cmds commands) int {
 func usesSignalContext(args []string) bool {
 	subcommands := map[string]bool{
 		"init": true, "trust": true, "build": true, "status": true,
-		"stop": true, "worktree": true, "prune": true,
+		"stop": true, "worktree": true, "prune": true, "doctor": true, "setup": true,
 		"_init": true, "_proxy": true, "_session": true, "_sessions": true, "_ready": true,
 	}
 	for i := 0; i < len(args); i++ {
@@ -229,8 +233,35 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
 		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newReadyCmd(code), newSessionCmd(code, cmds),
+		newDoctorCmd(cmds, code), newSetupCmd(cmds, code),
 	)
 	return root
+}
+
+func newDoctorCmd(cmds commands, code *int) *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "Check the macOS runtime, config, secrets and home seed (read-only)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			n, err := cmds.doctor(cmd.Context(), cmd.OutOrStdout())
+			*code = n
+			return err
+		},
+	}
+}
+
+func newSetupCmd(cmds commands, code *int) *cobra.Command {
+	return &cobra.Command{
+		Use:   "setup",
+		Short: "Guided first-time macOS setup (runtime, agent keys, home seed)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			n, err := cmds.setup(cmd.Context(), cmd.OutOrStdout())
+			*code = n
+			return err
+		},
+	}
 }
 
 func newScaffoldCmd(cmds commands) *cobra.Command {

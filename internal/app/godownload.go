@@ -1,0 +1,153 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/sandbox"
+	"k8c.io/agent-sandbox/internal/scan"
+	"k8c.io/agent-sandbox/internal/volstore"
+)
+
+// goModuleFiles decide which modules a Go project needs.
+var goModuleFiles = []string{"go.mod", "go.sum", "go.work", "go.work.sum"}
+
+// goDownloadStamp records the hash of the module files whose modules are in
+// the project's go-mod cache volume.
+func goDownloadStamp(dataDir, projectID string) string {
+	return filepath.Join(scan.StatesDir(dataDir), projectID, "go-modules")
+}
+
+// goDownloadNeeded reports whether the modules of the Go project in tree
+// must be downloaded before an allowlist sandbox starts (spec 4.5), and the
+// hash to record afterwards. volumeExists is false when the go-mod volume is
+// about to be created, empty: the stamp is then removed.
+func goDownloadNeeded(cfg config.Config, tree, stamp string, volumeExists bool) (string, bool, error) {
+	if cfg.Network != "allowlist" || !slices.Contains(cfg.Caches, "go") {
+		return "", false, nil
+	}
+	h := sha256.New()
+	found := false
+	for _, name := range goModuleFiles {
+		b, err := os.ReadFile(filepath.Join(tree, name))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			fmt.Fprintf(h, "%s\x00-\x00", name)
+			continue
+		case err != nil:
+			return "", false, err
+		}
+		if name == "go.mod" || name == "go.work" {
+			found = true
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", name, len(b))
+		h.Write(b)
+	}
+	if !found {
+		return "", false, nil
+	}
+	hash := hex.EncodeToString(h.Sum(nil))
+	if !volumeExists {
+		if err := os.Remove(stamp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", false, err
+		}
+		return hash, true, nil
+	}
+	b, err := os.ReadFile(stamp)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", false, err
+	}
+	return hash, strings.TrimSpace(string(b)) != hash, nil
+}
+
+func recordGoDownload(stamp, hash string) error {
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(stamp, []byte(hash+"\n"), 0o600)
+}
+
+// goDownload returns the step that downloads the project's Go modules into
+// its go-mod cache volume before the sandbox starts, or nil when none is
+// needed. It runs after the volumes exist and before the sandbox's own
+// container (sandbox.Sandbox.Stage). A failure is reported, not fatal: the
+// session starts and only builds that need the missing modules fail.
+func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image string, plan mounts.Plan, uid, gid int, network string) (func() error, error) {
+	volume := mounts.VolumeName(e.proj.ID, "go-mod")
+	volumeSource := volume
+	var exists bool
+	var err error
+	for _, m := range plan.Mounts {
+		if m.Dst != sandbox.GoModCache {
+			continue
+		}
+		switch {
+		case m.HostVolume:
+			// Apple container: the cache is a host-backed directory. Its
+			// path is validated by Lower before this runs; check the
+			// completion marker to know whether the cache already has state.
+			projectDir := filepath.Join(volstore.Root(e.paths.DataDir), e.proj.ID)
+			exists, err = volstore.Complete(projectDir, "go-mod")
+			if err != nil {
+				return nil, err
+			}
+			volumeSource = m.Src
+		case m.Volume:
+			exists, err = e.pm.VolumeExists(ctx, volume)
+			if err != nil {
+				return nil, err
+			}
+		}
+		break
+	}
+	stamp := goDownloadStamp(e.paths.DataDir, e.proj.ID)
+	hash, need, err := goDownloadNeeded(cfg, tree, stamp, exists)
+	if err != nil || !need {
+		return nil, err
+	}
+	in := sandbox.GoDownload{Image: image, Tree: tree, Volume: volumeSource, UID: uid, GID: gid, Network: network}
+	for _, m := range plan.Mounts {
+		if m.Src == tree && !m.Volume {
+			in.Relabel = m.Relabel
+		}
+	}
+	return func() error {
+		if runtime.GOOS == "darwin" {
+			// An Apple volume is a disk image attached to one VM at a time.
+			cs, err := e.pm.ListContainers(ctx, map[string]string{labels.ProjectID: e.proj.ID})
+			if err != nil {
+				return err
+			}
+			for _, c := range cs {
+				if c.State == "running" {
+					fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: sandbox %s of this project is running and uses the module cache; stop it to download them\n", c.Labels[labels.Name])
+					return nil
+				}
+			}
+		}
+		fmt.Fprintln(os.Stderr, "agent-sandbox: downloading Go modules for allowlist mode (go mod download, proxy.golang.org only)")
+		args := sandbox.GoDownloadArgs(in)
+		if runtime.GOOS == "darwin" {
+			args = applecontainer.GoDownloadArgs(in)
+		}
+		if err := e.pm.Run(ctx, engine.RunSpec{Args: args}); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: downloading Go modules failed; the session starts anyway, and builds that need them will fail: %v\n", err)
+			return nil
+		}
+		return recordGoDownload(stamp, hash)
+	}, nil
+}

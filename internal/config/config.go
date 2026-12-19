@@ -55,18 +55,28 @@ type Config struct {
 	// read-only-protected file. Changes are then detected after the session
 	// instead of prevented. Global only.
 	AllowCaseInsensitiveFS bool
-	GitUserName            string // worktree mode commit identity; "" means agent-sandbox (<name>)
-	GitUserEmail           string // "" means agent-sandbox@localhost
+	// SecretsStore is "file" (default) or "keychain" (macOS only). Global
+	// only: a project cannot choose the host credential store.
+	SecretsStore string
+	// KeychainPrompt creates Keychain items with no trusted applications
+	// (macOS only). Global only.
+	KeychainPrompt bool
+	// ProjectsDir is where agent-sandbox offers to clone a project that is
+	// on a case-insensitive volume (macOS). Global only.
+	ProjectsDir  string
+	GitUserName  string // worktree mode commit identity; "" means agent-sandbox (<name>)
+	GitUserEmail string // "" means agent-sandbox@localhost
 }
 
 // Defaults returns the configuration used when no file sets a key.
 func Defaults() Config {
 	return Config{
-		Base:        Bases[0],
-		Network:     "restricted",
-		Git:         "ro",
-		IdleTimeout: 10 * time.Minute,
-		Resources:   Resources{Memory: "8g", CPUs: 4, PIDs: 4096},
+		Base:         Bases[0],
+		Network:      "restricted",
+		Git:          "ro",
+		IdleTimeout:  10 * time.Minute,
+		Resources:    Resources{Memory: "8g", CPUs: 4, PIDs: 4096},
+		SecretsStore: "file",
 	}
 }
 
@@ -105,6 +115,15 @@ func Load(globalPath, projectPath string, env Env) (Config, error) {
 		if err := f.validate(in.path, env, in.project); err != nil {
 			return Config{}, err
 		}
+		if in.project && f.SecretsStore != nil {
+			return Config{}, fmt.Errorf("%s: secrets_store is global only; a project cannot choose the host credential store", in.path)
+		}
+		if in.project && f.KeychainPrompt != nil {
+			return Config{}, fmt.Errorf("%s: keychain_prompt is global only", in.path)
+		}
+		if in.project && f.ProjectsDir != nil {
+			return Config{}, fmt.Errorf("%s: projects_dir is global only", in.path)
+		}
 		c.apply(f)
 	}
 	return c, nil
@@ -139,6 +158,9 @@ type file struct {
 	// AllowCaseInsensitiveFS is global only: validate rejects it in a project
 	// file because a project may not relax host protection.
 	AllowCaseInsensitiveFS *bool   `toml:"allow_case_insensitive_fs"`
+	SecretsStore           *string `toml:"secrets_store"`
+	KeychainPrompt         *bool   `toml:"keychain_prompt"`
+	ProjectsDir            *string `toml:"projects_dir"`
 	GitUserName            *string `toml:"git_user_name"`
 	GitUserEmail           *string `toml:"git_user_email"`
 }
@@ -219,6 +241,15 @@ func (c *Config) apply(f *file) {
 	}
 	if f.AllowCaseInsensitiveFS != nil {
 		c.AllowCaseInsensitiveFS = *f.AllowCaseInsensitiveFS
+	}
+	if f.SecretsStore != nil {
+		c.SecretsStore = *f.SecretsStore
+	}
+	if f.KeychainPrompt != nil {
+		c.KeychainPrompt = *f.KeychainPrompt
+	}
+	if f.ProjectsDir != nil {
+		c.ProjectsDir = *f.ProjectsDir
 	}
 	if f.GitUserName != nil {
 		c.GitUserName = *f.GitUserName
