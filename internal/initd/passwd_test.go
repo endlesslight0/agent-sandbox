@@ -46,7 +46,8 @@ func TestAddSessionUser(t *testing.T) {
 		{"uid already named", root + "other:x:502:502::/home/other:/bin/sh\n", "root:x:0:\n",
 			root + "other:x:502:502::/home/other:/bin/sh\n", "root:x:0:\nyalok:x:20:\n"},
 		{"name taken by another uid", root + "yalok:x:1000:1000::/home/yalok:/bin/sh\n", "root:x:0:\nyalok:x:1000:\n",
-			root + "yalok:x:1000:1000::/home/yalok:/bin/sh\n", "root:x:0:\nyalok:x:1000:\n"},
+			root + "yalok:x:1000:1000::/home/yalok:/bin/sh\n" + "yalok-502:x:502:20:yalok:/Users/yalok:/bin/bash\n",
+			"root:x:0:\nyalok:x:1000:\nyalok-20:x:20:\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

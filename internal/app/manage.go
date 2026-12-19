@@ -558,7 +558,7 @@ func Init(_ context.Context, o InitOptions, out io.Writer) error {
 	}
 	// Scan and prompt before creating anything: an error or Ctrl-C must not
 	// leave an empty .agent-sandbox/ that makes every later init refuse.
-	goProject := slices.Contains(detectCaches(e.proj.Root), "go")
+	goProject := slices.Contains(caches, "go")
 	domains, err := e.declaredHosts(caches, out)
 	if err != nil {
 		return err

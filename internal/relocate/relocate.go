@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/hostgit"
+
+	"k8c.io/agent-sandbox/internal/project"
 )
 
 // agentSandboxDir is the project config directory (trust.DirName). An
@@ -42,8 +44,9 @@ func Prepare(ctx context.Context, src, dir string) (Plan, error) {
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 		return Plan{}, fmt.Errorf("projects directory %s does not exist (is the volume mounted?)", dir)
 	}
-	top, err := gitOut(ctx, src, "rev-parse", "--show-toplevel")
-	if err != nil {
+	// Pure-Go discovery (AGENTS.md: never host git for project discovery).
+	top, hasGit := project.FindRoot(src)
+	if !hasGit {
 		return Plan{}, fmt.Errorf("%s is not a git repository, so it cannot be cloned; move it to %s yourself", src, dir)
 	}
 	if !samePath(top, src) {

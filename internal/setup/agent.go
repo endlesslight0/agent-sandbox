@@ -28,7 +28,7 @@ func AgentStep(ctx context.Context, o Options) error {
 		}
 		applied = append(applied, changed...)
 	case 2:
-		changed, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "command", Remove: true}}, o.Prompter)
+		changed, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "command", Remove: true, RemoveDefaultYes: true}}, o.Prompter)
 		if err != nil {
 			return err
 		}

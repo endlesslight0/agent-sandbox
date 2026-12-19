@@ -1,12 +1,15 @@
 package initd
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // SessionUser names the session uid in the guest. Apple container starts
@@ -37,33 +40,81 @@ func (u SessionUser) Validate() error {
 }
 
 // addSessionUser appends a passwd entry for uid, and a group for the gid,
-// unless one with that id or name exists: the image's own entries win, and
-// a restarted sandbox's _init adds nothing twice.
+// unless one with that id exists: the image's own entries win, and a
+// restarted sandbox's _init adds nothing twice. A name already used by
+// another id gets a disambiguated one, so the session uid still has a name.
 func addSessionUser(passwd, group string, uid int, u SessionUser, shell string) error {
-	entry := fmt.Sprintf("%s:x:%d:%d:%s:%s:%s", u.Name, uid, u.GID, u.Name, u.Home, shell)
-	if err := appendEntry(passwd, u.Name, uid, entry); err != nil {
+	if name, err := freeName(passwd, u.Name, uid); err != nil {
 		return err
+	} else if name != "" {
+		if err := appendEntry(passwd, uid, fmt.Sprintf("%s:x:%d:%d:%s:%s:%s", name, uid, u.GID, u.Name, u.Home, shell)); err != nil {
+			return err
+		}
 	}
-	return appendEntry(group, u.Name, u.GID, fmt.Sprintf("%s:x:%d:", u.Name, u.GID))
+	if gname, err := freeName(group, u.Name, u.GID); err != nil {
+		return err
+	} else if gname != "" {
+		return appendEntry(group, u.GID, fmt.Sprintf("%s:x:%d:", gname, u.GID))
+	}
+	return nil
 }
 
-// appendEntry appends line to an /etc/passwd-style file unless an entry
-// already has name (field 1) or id (field 3).
-func appendEntry(path, name string, id int, line string) error {
-	b, err := os.ReadFile(path)
+// freeName returns name if id has no entry yet and no other id owns the name,
+// name-<id> if another id does, and "" when id is already listed.
+func freeName(path, name string, id int) (string, error) {
+	b, err := readNoFollow(path)
 	if err != nil {
-		return err
+		return "", err
 	}
+	taken := false
 	for l := range strings.SplitSeq(string(b), "\n") {
 		f := strings.Split(l, ":")
-		if len(f) >= 3 && (f[0] == name || f[2] == strconv.Itoa(id)) {
-			return nil
+		if len(f) < 3 {
+			continue
 		}
+		if f[2] == strconv.Itoa(id) {
+			return "", nil
+		}
+		if f[0] == name {
+			taken = true
+		}
+	}
+	if taken {
+		alt := fmt.Sprintf("%s-%d", name, id)
+		if len(alt) > 32 {
+			alt = alt[:32]
+		}
+		return alt, nil
+	}
+	return name, nil
+}
+
+// readNoFollow reads path without following a symlink: a mounted or linked
+// passwd is never used.
+func readNoFollow(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(f)
+}
+
+// appendEntry appends line to an /etc/passwd-style file. A symlinked or
+// read-only file is skipped: naming the user is best effort and must not
+// fail a start that worked before.
+func appendEntry(path string, id int, line string) error {
+	b, err := readNoFollow(path)
+	if err != nil {
+		return err
 	}
 	if len(b) > 0 && b[len(b)-1] != '\n' {
 		line = "\n" + line
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

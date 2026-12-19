@@ -169,8 +169,14 @@ func Run(_ context.Context, p Probes) []Check {
 	if store == "" {
 		store = "file"
 	}
+	unselected := 0
+	if store == "keychain" {
+		unselected = len(p.Secrets.FileKeys)
+	} else {
+		unselected = len(p.Secrets.KeychainKeys)
+	}
 	switch {
-	case len(p.Secrets.FileKeys) > 0 && len(p.Secrets.KeychainKeys) > 0:
+	case unselected > 0:
 		add("secrets store", Warn,
 			fmt.Sprintf("both the file (%d keys) and the Keychain (%d keys) hold keys; using %s", len(p.Secrets.FileKeys), len(p.Secrets.KeychainKeys), store),
 			"remove the unused keys, or run `agent-sandbox setup`")

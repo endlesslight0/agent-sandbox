@@ -133,15 +133,20 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 		case m.Volume:
 			exists, err = e.pm.VolumeExists(ctx, volume)
 			if err != nil {
-				return nil, err
+				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
+				return nil, nil
 			}
 		}
 		break
 	}
 	stamp := goDownloadStamp(e.paths.DataDir, e.proj.ID)
 	hash, need, err := goDownloadNeeded(cfg, tree, stamp, exists)
-	if err != nil || !need {
-		return nil, err
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
+		return nil, nil
+	}
+	if !need {
+		return nil, nil
 	}
 	in := sandbox.GoDownload{Image: image, Tree: tree, Volume: volumeSource, UID: uid, GID: gid, Network: network,
 		Labels: labels.VolumeInit(volume, labels.Volume(e.proj))}

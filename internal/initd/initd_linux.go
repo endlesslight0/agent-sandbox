@@ -89,11 +89,6 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, fmt.Errorf("setting the hostname: %w", err)
 		}
 	}
-	if o.User.Name != "" {
-		if err := addSessionUser("/etc/passwd", "/etc/group", o.UID, o.User, sessionShell()); err != nil {
-			return 0, fmt.Errorf("naming the session user: %w", err)
-		}
-	}
 	if o.Profile == "vmnet" {
 		// no_new_privs first, on every thread, so the proxy (and anything
 		// else PID 1 starts) cannot gain privileges through a setuid binary
@@ -107,6 +102,11 @@ func setup(o Options, log io.Writer) (int, error) {
 		}
 		if err != nil {
 			return 0, err
+		}
+	}
+	if o.User.Name != "" {
+		if err := addSessionUser("/etc/passwd", "/etc/group", o.UID, o.User, sessionShell()); err != nil {
+			return 0, fmt.Errorf("naming the session user: %w", err)
 		}
 	}
 	// 1. Network rules. Open mode has none.

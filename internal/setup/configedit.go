@@ -25,6 +25,9 @@ type ConfigEdit struct {
 	Key    string
 	Value  string
 	Remove bool
+	// RemoveDefaultYes makes the removal confirmation default to Yes: for a
+	// choice the user just made explicitly (the "none" agent).
+	RemoveDefaultYes bool
 }
 
 // EditGlobalConfig applies edits to p.GlobalConfig(): it creates the file
@@ -82,7 +85,7 @@ func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string,
 
 		oldLine := strings.TrimSpace(lines[idx])
 		if edit.Remove {
-			ok, err := pr.Confirm(fmt.Sprintf("Remove the line %s from %s?", oldLine, path), false)
+			ok, err := pr.Confirm(fmt.Sprintf("Remove the line %s from %s?", oldLine, path), edit.RemoveDefaultYes)
 			if err != nil {
 				return nil, err
 			}
