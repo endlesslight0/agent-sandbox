@@ -1105,9 +1105,6 @@ func readStoreEnv(ctx context.Context, store secrets.Store, keys []string) ([]st
 		if err != nil {
 			return nil, nil, fmt.Errorf("cannot read %s from the %s secrets store: %w; fix it or run `agent-sandbox setup`", key, store.Name(), err)
 		}
-		if value == "" {
-			return nil, nil, fmt.Errorf("%s is empty in the %s secrets store; run `agent-sandbox setup`", key, store.Name())
-		}
 		env = append(env, key+"="+value)
 		names = append(names, key)
 	}

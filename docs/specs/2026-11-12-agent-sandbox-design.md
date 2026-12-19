@@ -1354,8 +1354,9 @@ root's.
 Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <env> <c>
 /opt/agent-sandbox/bin/agent-sandbox _session --uid U --gid G --
 CMD`. The secret values are in the exec CLI process environment only; the argv carries their names. A retry reuses
-the same in-memory values; no file is created. `HOME` is passed explicitly (Apple exec has no passwd entry for the host
-uid); `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
+the same in-memory values; no file is created. `HOME` is passed explicitly and `_init` adds a passwd/group entry for the session
+uid (`--user-name`/`--gid`/`--home`), since Apple exec has no passwd entry for the host
+uid; `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
 root of a virtiofs mount appears root-owned (0:0), and git refuses such a repository (verified; the first command of
 a fresh sandbox fails otherwise). Home and cache state are host directories under
 `<data>/volumes/<project-id>/<suffix>` prepared under the per-volume lock (section 3.5): fresh directories copy the

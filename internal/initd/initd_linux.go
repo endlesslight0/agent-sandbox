@@ -89,6 +89,11 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, fmt.Errorf("setting the hostname: %w", err)
 		}
 	}
+	if o.User.Name != "" {
+		if err := addSessionUser("/etc/passwd", "/etc/group", o.UID, o.User, sessionShell()); err != nil {
+			return 0, fmt.Errorf("naming the session user: %w", err)
+		}
+	}
 	if o.Profile == "vmnet" {
 		// no_new_privs first, on every thread, so the proxy (and anything
 		// else PID 1 starts) cannot gain privileges through a setuid binary
@@ -334,4 +339,12 @@ func ensureReadyDir(dir string) error {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
 	return os.Chmod(dir, 0o755)
+}
+
+// sessionShell is bash when the image has it (every base does), else sh.
+func sessionShell() string {
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		return "/bin/bash"
+	}
+	return "/bin/sh"
 }

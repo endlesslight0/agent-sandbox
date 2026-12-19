@@ -83,7 +83,7 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		Plan:      plan,
 		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
 		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", b)
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", b, initd.SessionUser{})
 		},
 		DataDir: dataDir,
 		Stat: func(path string) (bool, error) {
@@ -336,7 +336,7 @@ func TestLowerFileOverlays(t *testing.T) {
 	if !slices.Contains(binds.RoRuntime, "/run/asb-files/0") {
 		t.Errorf("RoRuntime lacks the staged directory /run/asb-files/0: %q", binds.RoRuntime)
 	}
-	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds)
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds, initd.SessionUser{})
 	if !slices.Contains(cmd, "--ro-runtime=/run/asb-files/0") {
 		t.Errorf("init command lacks --ro-runtime=/run/asb-files/0: %q", cmd)
 	}
@@ -382,7 +382,7 @@ func TestLowerRWFileMount(t *testing.T) {
 	if diff := cmp.Diff(want, binds); diff != "" {
 		t.Errorf("binds (-want +got):\n%s", diff)
 	}
-	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds)
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds, initd.SessionUser{})
 	for _, a := range []string{"--bind-from=/run/asb-shares/0/kind.yaml:/Users/u/.kube/config", "--detach=/run/asb-shares/0"} {
 		if !slices.Contains(cmd, a) {
 			t.Errorf("init command lacks %s: %q", a, cmd)
@@ -984,7 +984,7 @@ func TestLowerWorktree(t *testing.T) {
 		},
 		Resolve: func(p string) (string, error) { return p, nil },
 		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", b)
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", b, initd.SessionUser{})
 		},
 	}
 	args, binds, err := applecontainer.Lower(in)
@@ -1057,7 +1057,7 @@ func TestLowerLocksOverlayAncestorsInGuest(t *testing.T) {
 		return isDir, nil
 	}
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
-		return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(root), "192.168.65.1", b)
+		return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(root), "192.168.65.1", b, initd.SessionUser{})
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -1109,7 +1109,7 @@ func TestLowerLocksConfigOverlayAncestor(t *testing.T) {
 		return false, nil
 	}
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
-		return applecontainer.InitCommand(cfg, 502, nil, project.Hostname("/Users/u/src/proj"), "192.168.65.1", b)
+		return applecontainer.InitCommand(cfg, 502, nil, project.Hostname("/Users/u/src/proj"), "192.168.65.1", b, initd.SessionUser{})
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -1136,7 +1136,7 @@ func TestLowerLocksHomeVolumeOverlayAncestor(t *testing.T) {
 	}
 	_, in := lowerFixture(t, nil, cfg)
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
-		return applecontainer.InitCommand(cfg, 502, nil, project.Hostname("/Users/u/src/proj"), "192.168.65.1", b)
+		return applecontainer.InitCommand(cfg, 502, nil, project.Hostname("/Users/u/src/proj"), "192.168.65.1", b, initd.SessionUser{})
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -1199,12 +1199,12 @@ func TestInitCommandGoldenBinds(t *testing.T) {
 		Detach:    []string{"/run/asb-shares/0"},
 		RoRuntime: []string{"/Users/u/src/proj/.claude/hooks", "/run/asb-files/0"},
 	}
-	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds))
+	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds, initd.SessionUser{}))
 }
 
 func TestInitCommandSetsLinuxHostname(t *testing.T) {
 	cfg := config.Defaults()
-	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", "192.168.65.1", applecontainer.GuestBinds{})
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", "192.168.65.1", applecontainer.GuestBinds{}, initd.SessionUser{})
 	if !slices.Contains(cmd, "--hostname=asb-my-project") {
 		t.Errorf("init command lacks --hostname: %q", cmd)
 	}

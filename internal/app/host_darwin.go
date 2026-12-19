@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"slices"
 
@@ -13,6 +14,7 @@ import (
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
@@ -78,7 +80,7 @@ func (e *env) buildRun(rs *runState) error {
 		Resolve:    filepath.EvalSymlinks,
 		CheckShare: checkShare,
 		CommandWithBinds: func(binds applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(rs.cfg, rs.uid, rs.hostAddrs, hostname, gateway, binds)
+			return applecontainer.InitCommand(rs.cfg, rs.uid, rs.hostAddrs, hostname, gateway, binds, sessionUser(rs.execIn.GID, e.paths.Home))
 		},
 	}
 	lowered, binds, err := applecontainer.Lower(in)
@@ -117,4 +119,19 @@ func (e *env) buildRun(rs *runState) error {
 	rs.execIn.Env = sandbox.GitConfigAdd(rs.execIn.Env, "safe.directory", "*")
 	rs.execArgv = applecontainer.ExecArgs(rs.execIn)
 	return nil
+}
+
+// sessionUser names the session uid in an Apple container guest: the host
+// user's short name, gid and home. Without a usable name it is empty, and the
+// guest keeps an unnamed uid as before.
+func sessionUser(gid int, home string) initd.SessionUser {
+	name := os.Getenv("USER")
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		name = u.Username
+	}
+	su := initd.SessionUser{Name: name, GID: gid, Home: home}
+	if su.Validate() != nil {
+		return initd.SessionUser{}
+	}
+	return su
 }

@@ -485,9 +485,12 @@ func CopyVolumeArgs(volume, dir, image string, l ...map[string]string) ([]string
 // the guest-side read-only binds (spec 12.3, 12.4), the hostname, which
 // Apple's CLI cannot set (podman's --hostname does it on Linux), and the
 // gateway of the sandbox's own network, its DNS forwarder.
-func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname, gateway string, binds GuestBinds) []string {
+func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname, gateway string, binds GuestBinds, user initd.SessionUser) []string {
 	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
 	cmd = append(cmd, "--net-profile=vmnet", "--hostname="+hostname, "--vmnet-gateway="+gateway)
+	if user.Name != "" {
+		cmd = append(cmd, "--user-name="+user.Name, "--gid="+strconv.Itoa(user.GID), "--home="+user.Home)
+	}
 	for _, p := range binds.Lock {
 		cmd = append(cmd, "--lock-ancestor="+p)
 	}

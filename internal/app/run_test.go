@@ -21,6 +21,7 @@ import (
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/hostfs"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
@@ -828,7 +829,7 @@ func TestAppleStageRevalidatesHostVolumeSource(t *testing.T) {
 		},
 		Resolve: filepath.EvalSymlinks,
 		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(projectRoot), "192.168.65.1", b)
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(projectRoot), "192.168.65.1", b, initd.SessionUser{})
 		},
 	}
 	lowered, _, err := applecontainer.Lower(in)
@@ -921,7 +922,7 @@ func TestAppleStageRevalidatesSharedParentDirectory(t *testing.T) {
 		Resolve:    filepath.EvalSymlinks,
 		CheckShare: checkShare,
 		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(projectRoot), "192.168.65.1", b)
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(projectRoot), "192.168.65.1", b, initd.SessionUser{})
 		},
 	}
 	lowered, _, err := applecontainer.Lower(in)
