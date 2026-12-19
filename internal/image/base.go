@@ -57,6 +57,38 @@ func EmbeddedContainerfile(base string) ([]byte, error) {
 // overrideRoot/Containerfile, the override location from before there was a
 // choice of bases, is refused rather than silently ignored.
 func BaseContext(base, overrideRoot, workDir string) (dir string, cleanup func(), err error) {
+	override, embedded, err := baseContextSource(base, overrideRoot)
+	if err != nil {
+		return "", nil, err
+	}
+	if override != "" {
+		return override, func() {}, nil
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return "", nil, err
+	}
+	dir, err = os.MkdirTemp(workDir, "base-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() { _ = os.RemoveAll(dir) }
+	file := filepath.Join(dir, "Containerfile")
+	if err := os.WriteFile(file, embedded, 0o644); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	// The umask may have narrowed the mode; BaseTagFor hashes 0644.
+	if err := os.Chmod(file, 0o644); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return dir, cleanup, nil
+}
+
+// baseContextSource is where base's build context comes from: the override
+// directory when it has a Containerfile (directory non-empty), else the
+// embedded Containerfile. It refuses the legacy override location.
+func baseContextSource(base, overrideRoot string) (string, []byte, error) {
 	embedded, err := EmbeddedContainerfile(base)
 	if err != nil {
 		return "", nil, err
@@ -69,23 +101,11 @@ func BaseContext(base, overrideRoot, workDir string) (dir string, cleanup func()
 	}
 	overrideDir := filepath.Join(overrideRoot, Distro(base))
 	if _, err := os.Stat(filepath.Join(overrideDir, "Containerfile")); err == nil {
-		return overrideDir, func() {}, nil
+		return overrideDir, nil, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", nil, err
 	}
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		return "", nil, err
-	}
-	dir, err = os.MkdirTemp(workDir, "base-")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup = func() { _ = os.RemoveAll(dir) }
-	if err := os.WriteFile(filepath.Join(dir, "Containerfile"), embedded, 0o644); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	return dir, cleanup, nil
+	return "", embedded, nil
 }
 
 // BaseTag returns the base image tag for a build context: the first 16 hex
@@ -102,18 +122,14 @@ func BaseTag(contextDir string) (string, error) {
 // staging the context: the override directory's hash when it exists, else the
 // embedded Containerfile's. Read-only callers (doctor) use it.
 func BaseTagFor(base, overrideRoot string) (string, error) {
-	overrideDir := filepath.Join(overrideRoot, Distro(base))
-	if _, err := os.Stat(filepath.Join(overrideDir, "Containerfile")); err == nil {
-		return BaseTag(overrideDir)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
-	embedded, err := EmbeddedContainerfile(base)
+	override, embedded, err := baseContextSource(base, overrideRoot)
 	if err != nil {
 		return "", err
 	}
-	h := treehash.File("Containerfile", embedded, 0o644)
-	return BaseRepo + ":" + h[:16], nil
+	if override != "" {
+		return BaseTag(override)
+	}
+	return BaseRepo + ":" + treehash.File("Containerfile", embedded, 0o644)[:16], nil
 }
 
 // EnsureBase returns the tag of the base image base (config key base),

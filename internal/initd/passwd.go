@@ -47,14 +47,14 @@ func addSessionUser(passwd, group string, uid int, u SessionUser, shell string) 
 	if name, err := freeName(passwd, u.Name, uid); err != nil {
 		return err
 	} else if name != "" {
-		if err := appendEntry(passwd, uid, fmt.Sprintf("%s:x:%d:%d:%s:%s:%s", name, uid, u.GID, u.Name, u.Home, shell)); err != nil {
+		if err := appendEntry(passwd, fmt.Sprintf("%s:x:%d:%d:%s:%s:%s", name, uid, u.GID, u.Name, u.Home, shell)); err != nil {
 			return err
 		}
 	}
 	if gname, err := freeName(group, u.Name, u.GID); err != nil {
 		return err
 	} else if gname != "" {
-		return appendEntry(group, u.GID, fmt.Sprintf("%s:x:%d:", gname, u.GID))
+		return appendEntry(group, fmt.Sprintf("%s:x:%d:", gname, u.GID))
 	}
 	return nil
 }
@@ -103,7 +103,7 @@ func readNoFollow(path string) ([]byte, error) {
 // appendEntry appends line to an /etc/passwd-style file. A symlinked or
 // read-only file is skipped: naming the user is best effort and must not
 // fail a start that worked before.
-func appendEntry(path string, id int, line string) error {
+func appendEntry(path, line string) error {
 	b, err := readNoFollow(path)
 	if err != nil {
 		return err
