@@ -134,6 +134,9 @@ func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 	if err := checkKey(name); err != nil {
 		return err
 	}
+	if config.ReservedEnv(name) {
+		return fmt.Errorf("%s is reserved; agent-sandbox sets it", name)
+	}
 	if value == "" || strings.ContainsAny(value, "\r\n") {
 		return fmt.Errorf("%s: value is empty or contains a newline", name)
 	}

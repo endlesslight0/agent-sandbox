@@ -58,7 +58,10 @@ func (t *Terminal) Input(question, def string) (string, error) {
 	if err != nil && line == "" {
 		return "", err
 	}
-	return strings.TrimSpace(line), nil
+	if ans := strings.TrimSpace(line); ans != "" {
+		return ans, nil
+	}
+	return def, nil
 }
 
 func (t *Terminal) Choose(question string, options []string) (int, error) {

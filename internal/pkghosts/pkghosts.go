@@ -10,6 +10,7 @@ package pkghosts
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 
@@ -92,24 +94,34 @@ type scan struct {
 }
 
 // read returns a regular file's contents; a missing, oversized or
-// non-regular file (a symlink) is skipped.
+// non-regular file (a symlink, a FIFO) is skipped. The tree is the agent's, so
+// the file is opened no-follow and non-blocking and checked on its own
+// descriptor: a swap between the check and the read cannot hang or redirect it.
 func (s *scan) read(rel string) ([]byte, bool) {
 	p := filepath.Join(s.root, rel)
-	fi, err := os.Lstat(p)
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, false // a symlink: skipped like any non-regular file
+		}
 		if !errors.Is(err, fs.ErrNotExist) && s.err == nil {
 			s.err = err
 		}
 		return nil, false
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > maxFileSize {
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxFileSize {
 		return nil, false
 	}
-	b, err := os.ReadFile(p)
+	b, err := io.ReadAll(io.LimitReader(f, maxFileSize+1))
 	if err != nil {
 		if s.err == nil {
 			s.err = err
 		}
+		return nil, false
+	}
+	if len(b) > maxFileSize {
 		return nil, false
 	}
 	return b, true

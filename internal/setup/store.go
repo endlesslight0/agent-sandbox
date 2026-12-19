@@ -42,16 +42,9 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 
 	if choice == 1 {
 		if o.StoreKind == "keychain" {
-			// Migrate back before switching the config, so a declined
-			// replacement leaves the Keychain as the selected store.
-			applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"file"`}}, o.Prompter)
-			if err != nil {
-				return nil, "", err
-			}
-			if !hasKey(applied, "secrets_store") {
-				o.Prompter.Printf("  kept the macOS Keychain")
-				return o.Store, o.StoreKind, nil
-			}
+			// Copy into the file store first and switch the config only
+			// after: a failure never leaves the config pointing at an empty
+			// store. A declined edit keeps both copies, which is harmless.
 			keys, err := o.Store.Keys(ctx)
 			if err != nil {
 				return nil, "", err
@@ -64,6 +57,16 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 				if err := file.Set(ctx, key, value); err != nil {
 					return nil, "", err
 				}
+			}
+			applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"file"`}}, o.Prompter)
+			if err != nil {
+				return nil, "", err
+			}
+			if !hasKey(applied, "secrets_store") {
+				o.Prompter.Printf("  kept the macOS Keychain")
+				return o.Store, o.StoreKind, nil
+			}
+			for _, key := range keys {
 				if err := o.Store.Remove(ctx, key); err != nil {
 					return nil, "", err
 				}
@@ -78,16 +81,8 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if o.StoreKind != "keychain" {
-		applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
-		if err != nil {
-			return nil, "", err
-		}
-		if !hasKey(applied, "secrets_store") {
-			o.Prompter.Printf("  kept the secrets.env file")
-			return o.Store, o.StoreKind, nil
-		}
-	}
+	// Same order as above: copy into the Keychain, switch the config, then
+	// drop the file's keys.
 	keys, err := file.Keys(ctx)
 	if err != nil {
 		return nil, "", err
@@ -100,6 +95,18 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 		if err := keychain.Set(ctx, key, value); err != nil {
 			return nil, "", err
 		}
+	}
+	if o.StoreKind != "keychain" {
+		applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
+		if err != nil {
+			return nil, "", err
+		}
+		if !hasKey(applied, "secrets_store") {
+			o.Prompter.Printf("  kept the secrets.env file")
+			return o.Store, o.StoreKind, nil
+		}
+	}
+	for _, key := range keys {
 		if err := file.Remove(ctx, key); err != nil {
 			return nil, "", err
 		}

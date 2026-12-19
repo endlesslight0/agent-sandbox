@@ -654,8 +654,9 @@ If any of steps 1 to 4 fails, exit non-zero before writing `ready`. **Never run 
 The wrapper waits for ready by polling the staged binary's hidden `_ready` subcommand (`podman exec --user
 65534:65534 --workdir / <c> /usr/local/bin/agent-sandbox _ready`; on macOS `container exec --uid 65534 --gid 65534
 --workdir / <c> /opt/agent-sandbox/bin/agent-sandbox _ready`), which exits 0 once `/run/asb/ready` is a non-empty
-regular file (non-empty, not just present), 1 while it is missing or empty and 2 when it cannot be checked, for up
-to 10 s. The probe runs as nobody and by absolute path, never a PATH-resolved program as the container's root: root
+regular file (non-empty, not just present), 1 while it is missing, empty or not yet reachable (a permission error
+is retried while `_init` finishes setting the directory up) and 2 when it is not a regular file or fails for another
+reason, for up to 10 s. The probe runs as nobody and by absolute path, never a PATH-resolved program as the container's root: root
 keeps the sandbox's added capabilities (on macOS with neither seccomp nor no_new_privs), and a configured mount on
 root's PATH (`/usr/local/sbin`, `/usr/bin`, ...) could otherwise plant a `test` it would run, on every start and every
 reuse of a running sandbox. The binary's destination is reserved, so no mount can replace it. `/run/asb` is made
@@ -770,17 +771,36 @@ private-range, on-link and host-address rejects are the same.
     refuses to run as root;
   - tools that ignore the proxy fail closed, by design.
 
-### 4.5 Prefetching Go modules (allowlist mode)
+### 4.5 Allowlist mode: declared hosts and Go modules
 
-In allowlist mode a Go project's modules are downloaded before its sandbox starts, into the project's go-mod cache,
-by a short-lived container that runs only the go command with full network but no home volume, no secrets and the
-project read-only (`sandbox.GoDownload`). The allowlist does not include storage.googleapis.com, where large module
-and toolchain zips are served, because anyone can create a bucket there; the prefetch runs with
-`GOPROXY=proxy.golang.org` only, the checksum database on and version-control fetches off (`GOVCS=*:off`), so the
-agent's `go.mod` can reach proxy.golang.org only. A stamp over the tree's `go.mod`, `go.sum`, `go.work` and the go
-command version decides whether it is needed; a failure is reported and the session still starts. The container
-carries the go-mod volume's helper labels, so an interrupted run is prunable, and it is skipped while a sandbox of
-the project runs, since the cache is shared.
+**Declared hosts.** `init` scans the project's top-level files for the hosts it fetches code or packages from
+(`internal/pkghosts`): `url` values in `.git/config` `[remote]` and `.gitmodules` `[submodule]` sections (includes
+not followed), `.npmrc` registries, URL and `github:`/`gitlab:`/`bitbucket:` dependency specs in `package.json`,
+`resolved`/`tarball` URLs in `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock` and `pnpm-lock.yaml`, index and
+URL lines of `requirements*.txt` and `requirements/*.txt`, and the package sources of poetry, uv and pdm in
+`pyproject.toml` (not `[project.urls]`, which nothing fetches). Files are parsed, never executed; a file that is a
+symlink or over 64 MiB is skipped; localhost, IP addresses and names `allow_domains` would reject are dropped. Hosts
+the allowlist reaches already (defaults, cache registries) are left out. Shared hosts, where anyone can host or
+upload (`github.com`, `gitlab.com`, `bitbucket.org`, `codeberg.org`, `*.githubusercontent.com`,
+`*.googleapis.com`, `*.amazonaws.com`, `*.blob.core.windows.net`, `dev.azure.com`, `*.visualstudio.com`,
+`huggingface.co`), are listed with why and never offered. In a terminal `init` lists the rest with the files naming
+them and asks once, `[Y/n]`; yes writes them into the scaffolded `allow_domains`, approved with the rest of the config
+as `init` always does. Without a terminal it lists them and adds nothing. On macOS, `doctor`, for a project whose config says
+`network = "allowlist"` (parsed, not acted on, trusted or not), warns about declared dedicated hosts not allowed.
+
+**Go modules.** In allowlist mode with the `go` cache, and a `go.mod` or `go.work` in the mounted tree, a
+short-lived container downloads the modules into the `go-mod` cache volume before the sandbox's container starts
+(the `Stage` step, after the volumes exist): `run --rm` of the project image, as the session user, with the tree
+read-only and only the `go-mod` volume, no home volume and no secrets, on full network (pasta; on macOS the sandbox's
+own network). It runs `go mod download`, for a module with `-modfile` copies of `go.mod`/`go.sum` in `/tmp`, so the
+tree is never written. The go command alone runs, and the settings that choose hosts are pinned, overriding the
+image: `GOPROXY=https://proxy.golang.org` (no `direct`), `GOVCS=*:off`, `GOSUMDB=sum.golang.org`, `GOENV=off`,
+`GOFLAGS`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` and `GOINSECURE` empty, `GOTOOLCHAIN=auto`. `go.mod` is the agent's
+and can name any module path; with these settings that reaches only `proxy.golang.org` (allowed in the sandbox anyway)
+and the zips it redirects to. The sha256 of `go.mod`, `go.sum`, `go.work` and `go.work.sum` is recorded in
+`state/<project-id>/go-modules` after a successful download, and a start with the same hash and an existing volume
+skips it; a new volume removes the record. On macOS it is skipped, with a note, while another sandbox of the project
+runs, since an Apple volume is attached to one VM at a time. A failure is reported and the session starts anyway.
 
 ## 5. Git modes
 
@@ -1652,48 +1672,217 @@ sha256 line before extracting the single `agent-sandbox` binary. The darwin bina
 downloaded with a browser carry the quarantine attribute, so the README documents removing it with `xattr -d
 com.apple.quarantine` (curl downloads do not quarantine).
 
-## 13. macOS setup and doctor
+## 13. First-time setup (macOS)
 
-### 13.1 doctor
+`agent-sandbox doctor` and `agent-sandbox setup` are macOS-only. On Linux they print
+`not supported on Linux yet` and exit 2. They share the runtime probes, so the checks and the flow cannot disagree.
 
-`agent-sandbox doctor` is read-only. It prints one table of checks: the container runtime and its service, the base
-image and builder, the global and project config, the secrets store and the keys it holds (never their values), the
-home seed, the project's filesystem and case setting, the volumes and the free disk space. It exits 1 when a check
-fails and 0 otherwise, and every failing row names the command that fixes it (`agent-sandbox setup`,
-`container system start`, a `chmod`, ...). It never starts the service or changes a file.
+### 13.1 `doctor`
 
-### 13.2 setup
+Read-only: no network calls, no writes, secrets by name only. Checks, in order:
 
-`agent-sandbox setup` is the guided first run on macOS. Each step asks before changing anything, and the final
-summary lists every change with its undo:
+- macOS 26+ on arm64;
+- `container` on PATH, version 1.7.0+;
+- the `container` service, kernel and embedded guest binary;
+- the global config parses and validates;
+- the selected `secrets_store` (`file` or `keychain`) is shown with its key names; `secrets.env` exists, is regular
+  and mode 0600 when the file store is selected, and at least one agent credential is present
+  (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `OPENCODE_API_KEY`); a wrong mode warns with
+  `chmod 600 <the actual path>`, including under `AGENT_SANDBOX_CONFIG_DIR`; each listed key is read (length only)
+  and a key that cannot be read is named; keys in the unselected store trigger a warning;
+- host `claude` / `opencode` on PATH (informational);
+- the base image is built;
+- the current directory is a git project, and whether it is on a case-sensitive volume (if not, the fix names the
+  clone a run offers: to `projects_dir`, the only case-sensitive volume, or one the run asks for; with none, setup);
+- case-sensitive APFS volumes mounted under `/Volumes`; none is OK when the home volume is case-sensitive or
+  `allow_case_insensitive_fs` is set, and a warning otherwise (a volume-scan error is also a warning);
+- the home seed has the Claude onboarding keys and, unless permission defaults were declined, the agents' permissive
+  defaults.
 
-1. the container runtime: the CLI version, the service (offered to start), and the base image;
-2. the agent keys: import the Claude token from the host's Claude store or `claude setup-token`, the OpenCode key
-   from the host's OpenCode auth, or a pasted value, written through the selected store (13.3);
-3. the home seed: copy the host's agent settings to `~/.config/agent-sandbox/home`, the seed of every new project
-   home;
-4. config edits: `projects_dir` for the clone offer (12.6), `allow_case_insensitive_fs` when the user insists, and
-   the cache presets;
-5. the project volumes: prepare home and cache state for existing projects;
-6. a one-off verification of `_init` in a throwaway container, then the summary.
+The output is a `✓`/`!`/`✗` table with a one-line fix. Warnings exit 0; any failure exits 1. The runtime probes are
+injected (`internal/doctor.Probes`), so the checks are unit-testable without a Mac.
 
-### 13.3 Secrets stores
+### 13.2 `setup` flow
 
-The `file` store is `~/.config/agent-sandbox/secrets.env` (3.2). The `keychain` store (macOS only,
-`secrets_store = "keychain"`) keeps each key as a generic-password item under the service `agent-sandbox`, or
-`agent-sandbox.<hash>` when the config directory is not the default one; `keychain_prompt = true` asks before every
-read. Reserved names are refused in both stores (3.1), and `internal/secrets` is the only writer of either.
+Without a TTY both stdin and stdout, `setup` refuses: a secret is never read from a pipe. Steps:
 
-### 13.6 Verification and tests
+1. **Runtime.** Doctor's blocking failures print their fixes and stop. If only the `container` service is stopped,
+   setup offers to start it (warning that the first start may download a ~200 MB kernel), runs
+   `container system start` with inherited stdio, and re-probes. A missing kernel is not blocking while the service
+   is stopped: the first start offers to install it, and setup re-runs the checks afterwards.
+2. **Case sensitivity.** Detect the home volume and case-sensitive APFS volumes under `/Volumes`. If the home is
+   case-sensitive or `allow_case_insensitive_fs` is set, print one ✓. Otherwise explain that `.ENVRC`/`.envrc` are
+   the same file, the opt-in reports such changes after the session rather than blocking them, and a case-sensitive
+   APFS volume shares free space and keeps protection. Find the boot APFS container first; if that fails, print why
+   and omit the create choice for this pass. The menu loops until a choice completes or skip:
+   - create (only when no case-sensitive volume exists): ask for a name defaulting to `Code`; reject empty-after-retry,
+     names containing `/`, `:` or a newline, names starting with `.`, and existing `/Volumes/<name>` with a printed
+     reason and ask again. Then show the shell-quoted exact `diskutil apfs addVolume ...` command, confirm (default
+     No), run it, and verify the mount is case-sensitive. A failed command prints the error, the exact command and a
+     manual-run hint; "Re-check now?" (default Yes) continues on a mounted case-sensitive volume, otherwise the menu
+     returns. A volume that exists but is not case-sensitive is reported and never deleted. A created volume is
+     recorded as `projects_dir` (section 12.6), and setup says that runs elsewhere offer to clone there;
+   - use an existing case-sensitive volume (with several, ask which) and record it as `projects_dir`;
+   - allow the disk (write and show the opt-in diff);
+   - skip with a warning that runs are refused until one of the above is done.
 
-`setup` ends with a one-off `_init` run in a throwaway container that checks the ready file, the guest binds and the
-proxy state, and removes the container. Unit tests cover each step against a fake prompter and runner, the
-Keychain store against a fake `security` runner, and the doctor table against fake probes; the darwin integration
-suite runs `doctor` and `setup` end to end.
+   Shell quoting: names made only of `[A-Za-z0-9._-]` stay bare; otherwise single-quote them, with `'` written as
+   `'\''`. The undo is `diskutil apfs deleteVolume /Volumes/<quoted name>` once the volume is empty (it erases it).
+   The add argv passes the raw name as one argument. A new volume is a separate volume for Spotlight and Time
+   Machine (Time Machine includes it by default); the user moves projects.
+3. **Permissive mode.** `Run agents in permissive mode inside the sandbox?` (default yes) selects which keys the home
+   seed gets. It never adds flags or aliases; the seed does the work.
+4. **Secrets backend.** `Store agent keys in the macOS Keychain (recommended) or in ~/.config/agent-sandbox/secrets.env?`
+   writes `secrets_store` with the editor in 13.5; `keychain_prompt = true` (global only) makes each Keychain read ask
+   for Allow. Choosing the Keychain migrates every key already in `secrets.env`
+   (Set and sha256 read-back, then remove the line; delete the file when no keys remain); choosing the file migrates
+   Keychain items back. The following steps use the selected Store.
+5. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
+   stdout/stderr, extracts the token and writes it without displaying it; a hidden paste is the fallback when the host
+   tool is missing or returns no token. A prefix check (`sk-ant-oat01-`) only warns.
+6. **OpenCode Go.** The version-aware import in 13.3, or a hidden paste. Unknown formats never guess.
+7. **Default agent and network.** Choose `claude`, `opencode` or `none` (bash), then offer `network = "allowlist"`.
+   The config editor in 13.5 writes a plain `command`; no permission flags.
+8. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
+   minutes), and the returned tag is used for verification.
+9. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
+   the home seed reaches only new home volumes and prints `cd <project> && agent-sandbox prune volumes` for each.
+   It never prunes.
+10. **Verify keys.** 13.4, then the summary: every path, backend and key name written, how to undo it, a note that
+   Claude project trust is not seeded (the first interactive `claude` asks once), and `cd <project> && agent-sandbox`.
 
-### 13.7 The clone offer
+Re-runs are idempotent: an existing key shows `set` (name only) and asks keep / replace / remove; existing config
+values are shown before a replacement.
 
-When the project root is on a case-insensitive volume and `allow_case_insensitive_fs` is off, a run offers to clone
-the project to a case-sensitive `projects_dir` and continue in the clone (12.6). The clone is made with the hardened
-host git runner; it warns about the uncommitted, untracked and ignored files it leaves behind and about a stale
-clone, and it carries an untracked `.agent-sandbox/` over.
+### 13.3 Secrets, the store and the OpenCode import
+
+`internal/secrets` defines a `Store` (Keys, Get, Set, Remove) with a `FileStore` and a `KeychainStore`; nothing else
+touches either backend. The global-only `secrets_store` key selects `"file"` (default) or `"keychain"` (an error on
+Linux and in a project config). The `FileStore` writes `secrets.env` atomically with mode 0600, keeps other lines and
+comments, and refuses symlinks. Setup never passes a value in argv, never logs one and never prints one; error
+messages name keys only.
+
+`KeychainStore` uses `/usr/bin/security` by absolute path only. Items are generic passwords with service
+`agent-sandbox`, account = the environment variable name, and label `agent-sandbox: <NAME>`. Set runs
+`add-generic-password -U -s agent-sandbox -a NAME -l LABEL -w` with the value on stdin twice (`v\nv\n`), then reads
+it back and compares sha256; a mismatch deletes the item and fails. (Given the value once, `security` stores an empty
+item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline. Keys
+parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values. Remove runs
+`delete-generic-password`; a not-found item is not an error. Values never appear in argv.
+
+At session start the selected store supplies the values in the exec process environment (section 12.3); with
+`keychain`, each key is read with Get. A listed key that is missing or unreadable fails the start with its name and
+the fix (`agent-sandbox setup`); the wrapper never starts silently without it. Setup's Claude/OpenCode steps and verification
+write and read through the selected store, and the summary names the backend and the Keychain delete command as the
+undo.
+
+`claude setup-token` normally prints the token, so setup captures stdout/stderr instead of inheriting them, extracts
+the first `sk-ant-oat01-[A-Za-z0-9._-]+`, and passes it straight to `secrets.Set`. Only a success line is printed.
+The capture is bounded at five minutes; the hidden paste remains for a host without `claude`, a timeout, or a failed
+capture.
+
+The OpenCode import (`internal/setup/opencode.go`) is version-aware because a v1 `auth.json` can survive an upgrade
+with an older key:
+
+1. Locate with `opencode debug paths` (10 s) and parse `data`/`db`, or use `~/.local/share/opencode/`. Refuse paths
+   containing `?`/`#`, symlinks, non-regular files and files not owned by the user.
+2. Read metadata only: `/usr/bin/sqlite3` by absolute path, `-readonly -json "file:<db>?mode=ro"`, and the constant
+   query for `integration_id = 'opencode-go' AND active = 1` (newest `time_updated`), returning `time_updated`,
+   `json_extract(value,'$.type')` and `length(json_extract(value,'$.key'))`. v2 expects `type = "key"`; v1
+   `auth.json` expects `type = "api"`. Anything else is an unknown format.
+3. `chooseSource` prefers v2. If both exist, it notes that an older v1 key was ignored; it never reads both keys to
+   compare them.
+4. The import prompt defaults to No and explains that the key is copied to `secrets.env`, where every sandbox can
+   read it; a dedicated console key is safer.
+5. Only after yes, run the constant key query (or read the v1 key) and pass the value to `secrets.Set`. On any
+   failure, print the reason without the value and fall back to the hidden paste.
+
+Tests assert no key in argv or output, no key query on No, the absolute/read-only sqlite3 invocation, and the v2/v1
+choice. A darwin test creates a real temp database and `auth.json` (skipped if `/usr/bin/sqlite3` is missing).
+
+`setup` reads another tool's credential store only here. It is read-only, metadata comes first, the key only after an
+explicit yes, and only the one `opencode-go` credential is taken.
+
+### 13.4 Key verification
+
+After an explicit `Verify your keys now?` (default yes; the prompt mentions an imported key), setup runs one request
+per configured agent, sequentially:
+
+```
+container run -d --name agent-sandbox-verify-<agent>-<nsec> \
+  --network default <base image> sh -c "sleep 3600"
+container exec --env <NAME> agent-sandbox-verify-<agent>-<nsec> \
+  claude -p "Reply with OK"   # or: opencode run "Reply with OK"
+```
+
+Each verification run gets only its own agent's key from the selected Store, passed by name with `--env <NAME>` and
+only in the exec process environment. The throwaway container is deleted when the run returns.
+
+Setup verifies the credentials it manages: `CLAUDE_CODE_OAUTH_TOKEN` and `OPENCODE_API_KEY`. Doctor still reports
+`ANTHROPIC_API_KEY` as a credential, but setup does not verify or remove it.
+
+It is a one-off: no project mount, no home volume, no `_init`, no project sandbox path. The 60 s timeout kills the
+CLI; a failed or timed-out run is removed by name. The allowlist proxy is part of `_init` and needs a sandbox plan,
+so this fixed-command container uses the runtime's default network; it mounts no project content, and the command is
+not user-controlled. Do not reuse this path for anything else.
+
+Outcomes:
+
+- success: `✓`;
+- auth error (`401`, `unauthorized`, `invalid api key`, `reconnect OpenCode Console`, ...): say the key was rejected
+  (expired or revoked) and point at `claude setup-token` or the OpenCode console; for a key imported from the host
+  login, say so and suggest logging in to OpenCode again or pasting a new key; offer paste again / keep / remove, at
+  most three attempts;
+- OpenCode key valid but not entitled to Go: say exactly that and keep it;
+- network or other error: print a short reason, keep the key and suggest `agent-sandbox doctor`;
+- no base image: skip with `agent-sandbox build` and run setup again.
+
+`opencode models` is never used as verification: it succeeds with an expired key. Raw agent output is never printed
+(it may contain a key); only the fixed classification is.
+
+### 13.5 Config edits, volumes, summary
+
+The global config editor creates a missing file from a short header, appends a missing top-level key before the first
+table, replaces only the one line after showing the old and new values, keeps an inline comment, and removes a key
+when `none` is chosen. A multiline value or several lines for the key is ambiguous: it refuses and prints the line to
+edit by hand. Unrelated lines are never reformatted. The candidate text is written to a temp file and passed through
+`config.Load` first; only then is it renamed over the original.
+
+Existing project volumes are found by the `agent-sandbox` label and grouped by `agent-sandbox.project`. The warning
+is informational; pruning stays a separate, explicit command.
+
+The summary lists only what this run wrote (paths and key names), an undo for each, and the next command. It never
+contains a value.
+
+### 13.6 Home seed and permissive mode
+
+`SeedClaude` merges `hasCompletedOnboarding`, `hasSeenAutoDefaultNotice`, `hasSeenAutoDefaultNudge` and
+`hasResetAutoModeOptInForDefaultOffer` into `.claude.json`, and `theme: "auto"` plus, when permissive, `permissions.defaultMode: "bypassPermissions"` and
+`skipDangerousModePermissionPrompt: true` into `.claude/settings.json`. When declined, it writes
+`defaultMode: "default"` and `skipDangerousModePermissionPrompt: false`, so a later decline revokes an earlier
+permissive seed. `SeedOpenCode` writes the v2 `permissions` array (`action`/`resource`/`effect`) with an allow-all
+rule and explicit `.env` reads, or an empty array when declined. The merge keeps existing keys and arrays are
+replaced; writes are atomic and mode 0600. No project trust entries are written: Claude's trust is
+per absolute project path, the first interactive `claude` asks once, and `claude -p` never asks. The seed holds no
+secrets.
+
+### 13.7 Testing and spike results
+
+Unit tests inject a fake Prompter, case probes, command runner, output runner and engine/verifier, and cover every
+verification outcome, the config goldens (create, append, replace, ambiguous), the volume warning, store selection,
+the Keychain stdin/read-back/parse rules, the case-sensitivity choices (create/use/opt-in/skip, name checks and the
+exact command), the diskutil plist parser and the summary. Darwin integration tests run `setup` with fake tokens against
+an isolated `AGENT_SANDBOX_CONFIG_DIR`, then start a sandbox and assert the seeded Claude/OpenCode files. A darwin
+Keychain test uses a random `agent-sandbox-test-*` service, and an Apple integration test uses a dummy
+`ASB_TEST_KEY` in the real service, removes it, and asserts the session sees it and the container files do not
+persist it. The real interactive runs used the isolated `~/.asb-setup-demo` config.
+
+Spikes on 2026-11-24 (macOS 26, Apple container 1.7.1, OpenCode v2.3.2, Claude Code 2.1.323):
+
+- allowlist works for both agents (`claude -p` and `opencode run` returned `OK`); no built-in domain was missing;
+- OpenCode with only `OPENCODE_API_KEY` starts without prompts, its background service runs as the session user, the
+  model IDs are `opencode-go/<model>`, and the v2 `permissions` array auto-approves a tool call without `--auto`;
+- the host's v2 key (2026-10-18) is newer than the v1 `auth.json` key (2026-09-22); importing v2 and ignoring v1 is
+  correct;
+- `claude setup-token` prints the token once; capturing it without displaying it works, and `claude -p` never asks
+  for project trust.

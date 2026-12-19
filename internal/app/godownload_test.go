@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"k8c.io/agent-sandbox/internal/config"
@@ -66,5 +67,27 @@ func TestGoDownloadNeededForGoWork(t *testing.T) {
 	cfg := config.Config{Network: "allowlist", Caches: []string{"go"}}
 	if _, need, err := goDownloadNeeded(cfg, tree, filepath.Join(t.TempDir(), "s"), true); err != nil || !need {
 		t.Fatalf("go.work: need %v, %v", need, err)
+	}
+}
+
+// The module files are the agent's: a FIFO must not hang the start and a
+// symlink is never followed.
+func TestGoDownloadNeededRefusesNonRegularModuleFiles(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Network = "allowlist"
+	cfg.Caches = []string{"go"}
+	for name, mk := range map[string]func(string) error{
+		"fifo":    func(p string) error { return syscall.Mkfifo(p, 0o600) },
+		"symlink": func(p string) error { return os.Symlink("/dev/zero", p) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			tree := t.TempDir()
+			if err := mk(filepath.Join(tree, "go.mod")); err != nil {
+				t.Skipf("cannot create the entry here: %v", err)
+			}
+			if _, _, err := goDownloadNeeded(cfg, tree, filepath.Join(t.TempDir(), "stamp"), true); err == nil {
+				t.Error("accepted a non-regular go.mod")
+			}
+		})
 	}
 }

@@ -6,12 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
@@ -32,6 +34,26 @@ func goDownloadStamp(dataDir, projectID string) string {
 	return filepath.Join(scan.StatesDir(dataDir), projectID, "go-modules")
 }
 
+// readModuleFile reads one of the agent's Go module files: a regular file, no
+// symlink at the final component, opened non-blocking so a FIFO or device can
+// neither block (a FIFO would hang the start) nor stream forever, and capped.
+func readModuleFile(path string) ([]byte, error) {
+	const max = 64 << 20
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return io.ReadAll(io.LimitReader(f, max))
+}
+
 // goDownloadNeeded reports whether the modules of the Go project in tree
 // must be downloaded before an allowlist sandbox starts (spec 4.5), and the
 // hash to record afterwards. volumeExists is false when the go-mod volume is
@@ -43,7 +65,7 @@ func goDownloadNeeded(cfg config.Config, tree, stamp string, volumeExists bool) 
 	h := sha256.New()
 	found := false
 	for _, name := range goModuleFiles {
-		b, err := os.ReadFile(filepath.Join(tree, name))
+		b, err := readModuleFile(filepath.Join(tree, name))
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			fmt.Fprintf(h, "%s\x00-\x00", name)
