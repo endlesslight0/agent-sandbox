@@ -57,9 +57,7 @@ func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, e
 	// its own process group, kill the group, and bound the wait for I/O so
 	// an escaped process cannot block it forever either.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	cmd.Cancel = func() error { return killGroup(cmd.Process) }
 	cmd.WaitDelay = time.Second
 	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -72,6 +70,20 @@ func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, e
 		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+// killGroup kills the process group led by p. exec.Cmd's default Cancel
+// reports os.ErrProcessDone when the process already finished; syscall.Kill
+// reports ESRCH instead, so map it to keep the cancel race from turning a
+// successful command into an error.
+func killGroup(p *os.Process) error {
+	if err := syscall.Kill(-p.Pid, syscall.SIGKILL); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	return nil
 }
 
 // TailBuffer is an io.Writer that keeps only the last Max bytes written

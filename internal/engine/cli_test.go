@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,16 @@ func TestTailBufferKeepsBoundedTail(t *testing.T) {
 	_, _ = small.Write([]byte("a\nb\n"))
 	if string(small.Bytes()) != "a\nb\n" {
 		t.Errorf("untruncated tail = %q", small.Bytes())
+	}
+}
+
+// A process group that is already gone is not an error: exec.Cmd treats
+// os.ErrProcessDone as "the process finished first", so the cancel race must
+// not turn a successful command into a failure.
+func TestKillGroupMapsESRCH(t *testing.T) {
+	p := &os.Process{Pid: 1 << 30} // no such process group, so the kill fails with ESRCH
+	if err := killGroup(p); !errors.Is(err, os.ErrProcessDone) {
+		t.Errorf("killGroup(gone) = %v, want os.ErrProcessDone", err)
 	}
 }
 
