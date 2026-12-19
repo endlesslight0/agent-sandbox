@@ -801,8 +801,14 @@ image: `GOPROXY=https://proxy.golang.org` (no `direct`), `GOVCS=*:off`, `GOSUMDB
 and can name any module path; with these settings that reaches only `proxy.golang.org` (allowed in the sandbox anyway)
 and the zips it redirects to. The sha256 of `go.mod`, `go.sum`, `go.work` and `go.work.sum` is recorded in
 `state/<project-id>/go-modules` after a successful download, and a start with the same hash and an existing volume
-skips it; a new volume removes the record. On macOS it is skipped, with a note, while another sandbox of the project
-runs, since an Apple volume is attached to one VM at a time. A failure is reported and the session starts anyway.
+skips it; a new volume removes the record. The download step holds a per-project lock (`<project-id>-go-mod.lock` in
+the runtime dir; each start otherwise holds only its own sandbox's lock) and re-reads the record under it, so two
+starts of one project never download at once and the second skips a download the first just recorded. On macOS it is
+skipped, with a note, while another sandbox of the project runs, since the cache is a host directory that sandbox's
+session is using; that check runs under the same lock. A sandbox that needs no download does not take the lock, so it
+can start while another start downloads; that overlap is accepted, since the cache is session-writable anyway and
+the go command verifies what it uses against `go.sum` and the checksum database. A failure
+is reported and the session starts anyway.
 
 ## 5. Git modes
 
@@ -1400,12 +1406,12 @@ allowlist proxy and every child run under both, as under podman. After starting 
 `/proc/<pid>/status` and requires all four uids and gids 65533, no supplementary groups, empty
 inheritable/permitted/effective/ambient capability sets, `NoNewPrivs: 1` and `Seccomp: 2` (as strict as `_session`),
 killing the proxy and failing the setup otherwise. It creates missing file-bind
-targets fd-relative no-follow, ensures each `--lock-ancestor` directory exists and recursively self-binds it
-(verifying each is a mount point in `/proc/self/mountinfo`), then applies `--bind-from` and `--detach` (verifying the
-shares are gone) and `--ro-bind`/`--ro-bind-from` after nftables and before the privilege drop, and verifies every
-read-only target and every expected runtime read-only directory target from `--ro-runtime=PATH` is present and has
-`ro` in `/proc/self/mountinfo` (the flag validates clean absolute paths other than `/`); any failure exits before
-`/run/asb/ready`. For a staged file
+targets fd-relative no-follow, ensures each `--lock-ancestor` directory exists and recursively self-binds it, then
+applies `--bind-from` and `--detach` (verifying the shares are gone) and `--ro-bind`/`--ro-bind-from` after nftables
+and before the privilege drop. It then reads `/proc/self/mountinfo` once and verifies every `--lock-ancestor`
+directory is a mount point, and every read-only target and every expected runtime read-only directory target from
+`--ro-runtime=PATH` is present and has `ro` (the flag validates clean absolute paths other than `/`); checking the
+locks after the later binds also proves none of them unmounted a lock. Any failure exits before `/run/asb/ready`. For a staged file
 bind, missing parent directories (for example `~/.kube`) are created no-follow (refusing a symlink or
 non-directory parent) before the `--lock-ancestor` self-bind, which opens the directory no-follow. `--ro-bind-from` and `--bind-from` values are `SRC:DST` with both paths absolute and neither containing `:`, which the encoding cannot express; `_init` validates both. Its last log line is `agent-sandbox _init: exit status N`, also when its arguments do not parse: cobra hands `_init`'s raw arguments to `initd.MainArgs`, so every argument error (a malformed `SRC:DST` bind, a bad value such as `--idle=bogus`, an unknown flag or a positional argument) is logged as `agent-sandbox _init: …` and followed by the marker on the vmnet profile, wherever `--net-profile` appears; `initd`'s one exit path writes the marker for argument errors and for `Main` alike. A malformed `/proc/self/mountinfo` line that still carries a mount point is never treated as absent: the read-only and mount-point checks reject that target, and the detach check treats it as still mounted (all fail closed). `_session` is the no-new-privileges
 replacement (section 4.3): it sets `no_new_privs` on every thread (AllThreadsSyscall), installs the same filter with
@@ -1560,6 +1566,27 @@ exist does not cover a distinct folded sibling. The README documents `diskutil
 apfs addVolume … "Case-sensitive APFS" Code` and the residual risk. The data dir stays on the home volume, so
 worktrees of a project on a case-sensitive volume go to that volume instead (section 5.3); the mount point comes from
 `statfs`.
+
+**Clone offer** (`internal/relocate`, `internal/app/relocate.go`). Before the trust check, a run of a project on a
+case-insensitive volume (without `allow_case_insensitive_fs`) looks for a case-sensitive target: the global-only
+`projects_dir`, else the only case-sensitive APFS volume under `/Volumes`, else (in a terminal) the one the user
+picks. With none, the case gate refuses as above. The target must be case-sensitive. The project must be the top of
+a git work tree with commits; root discovery is pure Go and every `git` call goes through `hostgit.Runner`. The clone
+is `projects_dir/<base name>`:
+
+- a new clone needs a terminal and a yes (default yes); it lists what is not carried over (uncommitted, untracked and
+  ignored files, stash entries, linked worktrees), clones, points `origin` at the source's `origin`, and copies an
+  untracked `.agent-sandbox/` (regular files and directories only, with their exact modes, so its tree hash is
+  unchanged);
+- an existing target must share a root commit with the source and be the top of its own work tree; if its HEAD
+  differs from the source's, the run refuses without a terminal and otherwise asks `Continue in <clone> anyway?`
+  (default No), refusing on no, since it would run other code than the project's;
+- the approval of `.agent-sandbox/` is carried to the clone only when the original is trusted and the clone's tree
+  hash is identical, both resolved as a run resolves them (canonical root and project ID); otherwise the clone goes
+  through the normal trust prompt.
+
+The run then continues in the same subdirectory of the clone (when it exists there) and says to run agent-sandbox
+there from now on. The original is never changed.
 
 ### 12.7 Spike results
 
@@ -1773,10 +1800,13 @@ comments, and refuses symlinks. Setup never passes a value in argv, never logs o
 messages name keys only.
 
 `KeychainStore` uses `/usr/bin/security` by absolute path only. Items are generic passwords with service
-`agent-sandbox`, account = the environment variable name, and label `agent-sandbox: <NAME>`. Set runs
-`add-generic-password -U -s agent-sandbox -a NAME -l LABEL -w` with the value on stdin twice (`v\nv\n`), then reads
-it back and compares sha256; a mismatch deletes the item and fails. (Given the value once, `security` stores an empty
-item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline. Keys
+`agent-sandbox`, account = the environment variable name, and label `agent-sandbox: <NAME>`. Set first reads an existing item (an item that exists but cannot be read, for example
+because the user denied access, is refused and kept: it could not be restored), deletes it, so the new item gets the
+ACL `keychain_prompt` selects (`-U` keeps an existing item's ACL), then runs
+`add-generic-password -U -s agent-sandbox -a NAME -l LABEL [-T ""] -w` with the value on stdin twice (`v\nv\n`),
+reads it back and compares sha256. A failed add or a mismatch deletes the item, puts the previous value back the
+same way when there was one, and fails, so a failed replace never loses a working key. (Given the value once,
+`security` stores an empty item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline. Keys
 parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values. Remove runs
 `delete-generic-password`; a not-found item is not an error. Values never appear in argv.
 
@@ -1795,13 +1825,17 @@ still sign in, and then only a success line. The setup/doctor host-command runne
 `opencode debug paths`, sqlite3, diskutil and the verification `container` runs) use working directory `/`, never
 the process cwd, which is normally the agent-writable project.
 The capture is bounded at five minutes; the hidden paste remains for a host without `claude`, a timeout, or a failed
-capture.
+capture. The bounds are hard: the capture stays in the terminal's foreground process group (so a pasted code reaches
+it), is killed on the timeout, and stops waiting for its output a second later even if a child it started still
+holds it; the other runners (`opencode debug paths`, sqlite3, diskutil, the verification `container` runs) run in
+their own process group, which the timeout kills as a whole.
 
 The OpenCode import (`internal/setup/opencode.go`) is version-aware because a v1 `auth.json` can survive an upgrade
 with an older key:
 
-1. Locate with `opencode debug paths` (10 s) and parse `data`/`db`, or use `~/.local/share/opencode/`. Refuse paths
-   containing `?`/`#`, symlinks, non-regular files and files not owned by the user.
+1. Locate with `opencode debug paths` (10 s) and parse `data`/`db`, or use `~/.local/share/opencode/`. Refuse
+   relative paths (opencode ran in `/`, setup would resolve them in its cwd), paths containing `?`/`#`, symlinks,
+   non-regular files and files not owned by the user.
 2. Read metadata only: `/usr/bin/sqlite3` by absolute path, `-readonly -json "file:<db>?mode=ro"`, and the constant
    query for `integration_id = 'opencode-go' AND active = 1` (newest `time_updated`), returning `time_updated`,
    `json_extract(value,'$.type')` and `length(json_extract(value,'$.key'))`. v2 expects `type = "key"`; v1

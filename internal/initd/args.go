@@ -32,8 +32,8 @@ func MainArgs(args []string, log io.Writer) int {
 // container's CLI does not report a stopped container's exit code, so on the
 // vmnet profile the last line says it (ExitMarker). Podman reports it, so
 // Linux logs are unchanged. This is the only writer of the marker.
-func finish(profile string, code int, log io.Writer) int {
-	if profile == "vmnet" {
+func finish(profile NetProfile, code int, log io.Writer) int {
+	if profile == ProfileVmnet {
 		fmt.Fprintln(log, FormatExit(code))
 	}
 	return code
@@ -57,13 +57,13 @@ func ParseArgs(args []string) (Options, error) {
 // argsProfile is --net-profile from args that may not parse: every other
 // flag is skipped as unknown, so a bad value before or after it does not
 // hide the profile that decides whether finish writes the exit marker.
-func argsProfile(args []string) string {
+func argsProfile(args []string) NetProfile {
 	fs := pflag.NewFlagSet("_init", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.ParseErrorsAllowlist.UnknownFlags = true
 	profile := fs.String("net-profile", "", "")
 	_ = fs.Parse(args)
-	return *profile
+	return NetProfile(*profile)
 }
 
 func newFlagSet(o *Options) *pflag.FlagSet {
@@ -71,7 +71,7 @@ func newFlagSet(o *Options) *pflag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
 	fs.StringVar(&o.Network, "network", "", "network mode")
-	fs.StringVar(&o.Profile, "net-profile", "", "DNS profile: pasta (Linux) or vmnet (Apple container)")
+	fs.StringVar((*string)(&o.Profile), "net-profile", "", "DNS profile: pasta (Linux) or vmnet (Apple container)")
 	fs.DurationVar(&o.Idle, "idle", 0, "exit after this long without a session")
 	fs.IntVar(&o.UID, "uid", 0, "host uid the sessions run as")
 	fs.StringArrayVar(&o.AllowCIDRs, "allow-cidr", nil, "extra reachable CIDR")

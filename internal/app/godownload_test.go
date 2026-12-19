@@ -1,12 +1,18 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/project"
 )
 
 func TestGoDownloadNeeded(t *testing.T) {
@@ -89,5 +95,51 @@ func TestGoDownloadNeededRefusesNonRegularModuleFiles(t *testing.T) {
 				t.Error("accepted a non-regular go.mod")
 			}
 		})
+	}
+}
+
+// Two starts of one project can both plan a download before either runs it
+// (each start holds only its own sandbox lock). The download step runs under
+// a project-wide lock and re-checks the record there, so the second start
+// does not write the shared module cache again once the first has finished
+// the same download.
+func TestGoDownloadStepsOfOneProjectDoNotRepeat(t *testing.T) {
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, "go.mod"), []byte("module x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		if args[0] == "list" {
+			return applecontainertest.Result{Out: "[]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		proj:  project.Project{ID: "proj-12345678", Root: tree},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	cfg := config.Config{Network: "allowlist", Caches: []string{"go"}}
+	ctx := context.Background()
+	first := e.goDownload(ctx, cfg, tree, "img", mounts.Plan{}, 1000, 1000, "net")
+	if first == nil {
+		t.Fatalf("first start planned no download")
+	}
+	second := e.goDownload(ctx, cfg, tree, "img", mounts.Plan{}, 1000, 1000, "net")
+	if second == nil {
+		t.Fatalf("second start planned no download")
+	}
+	if err := first(); err != nil {
+		t.Fatal(err)
+	}
+	runs := len(f.CallsWith("run"))
+	if runs != 1 {
+		t.Fatalf("first step ran %d downloads, want 1", runs)
+	}
+	if err := second(); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.CallsWith("run")); got != runs {
+		t.Errorf("second step downloaded again (%d runs) after the first finished the same download", got)
 	}
 }

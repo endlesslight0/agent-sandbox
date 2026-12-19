@@ -582,18 +582,31 @@ func Init(_ context.Context, o InitOptions, out io.Writer) error {
 			return err
 		}
 	}
-	if len(caches) > 0 {
-		how := ""
-		if o.DetectCaches {
-			how = " (detected; override with --caches)"
-		}
-		fmt.Fprintf(out, "caches: %s%s\n", strings.Join(caches, ", "), how)
-	}
-	if goProject {
-		fmt.Fprintf(out, "Containerfile: installs Go (go.mod or go.work found)\n")
-	}
+	fmt.Fprint(out, initSummary(caches, o.DetectCaches))
 	fmt.Fprintf(out, "created %s/config.toml and %s/Containerfile (trusted); after editing them, run 'agent-sandbox trust'\n", dir, dir)
 	return nil
+}
+
+// initSummary is what init prints about the caches and the Go install. Go
+// is installed for the go cache, which detection selects for a go.mod or
+// go.work and --caches selects without either.
+func initSummary(caches []string, detected bool) string {
+	var b strings.Builder
+	if len(caches) > 0 {
+		how := ""
+		if detected {
+			how = " (detected; override with --caches)"
+		}
+		fmt.Fprintf(&b, "caches: %s%s\n", strings.Join(caches, ", "), how)
+	}
+	if slices.Contains(caches, "go") {
+		why := "the go cache is selected"
+		if detected {
+			why = "go.mod or go.work found"
+		}
+		fmt.Fprintf(&b, "Containerfile: installs Go (%s)\n", why)
+	}
+	return b.String()
 }
 
 // declaredHosts scans the project for the hosts it fetches from and offers
@@ -713,8 +726,8 @@ func scaffoldContainerfile(base string, goProject bool) string {
 		name, example = "Alpine", "RUN apk add --no-cache go"
 	}
 	if goProject {
-		example = "# Go, because the project has go.mod or go.work. GOTOOLCHAIN=auto lets a newer go\n" +
-			"# directive there fetch that toolchain from proxy.golang.org (Fedora's default is local).\n" +
+		example = "# Go, for the go cache. GOTOOLCHAIN=auto lets a newer go directive in go.mod or\n" +
+			"# go.work fetch that toolchain from proxy.golang.org (Fedora's default is local).\n" +
 			example + "\nENV GOTOOLCHAIN=auto"
 	} else {
 		example = "# " + example

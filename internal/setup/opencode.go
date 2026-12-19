@@ -202,6 +202,13 @@ func openCodePaths(ctx context.Context, o Options) (openCodeStorePaths, error) {
 		db = filepath.Join(data, "opencode.db")
 	}
 	paths := openCodeStorePaths{data: data, db: db, auth: filepath.Join(data, "auth.json")}
+	// opencode ran in /, but a relative answer would be resolved here, in
+	// the process cwd (normally the agent-writable project).
+	for _, p := range []string{paths.data, paths.db} {
+		if !filepath.IsAbs(p) {
+			return openCodeStorePaths{}, fmt.Errorf("opencode reported %q, which is not an absolute path", p)
+		}
+	}
 	for _, dir := range []string{paths.data, filepath.Dir(paths.db)} {
 		if err := checkOpenCodeDir(dir); err != nil {
 			return openCodeStorePaths{}, err

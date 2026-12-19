@@ -56,7 +56,7 @@ func TestParseArgsRefuses(t *testing.T) {
 func TestArgsProfile(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
-		want string
+		want NetProfile
 	}{
 		{[]string{"--idle=bogus", "--net-profile=vmnet"}, "vmnet"},
 		{[]string{"--bogus", "x", "--net-profile", "vmnet", "--uid=x"}, "vmnet"},

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -215,6 +216,23 @@ func TestRestrictedRulesVMNetOwnNetwork(t *testing.T) {
 	} {
 		if _, err := RestrictedRules(bad); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// The profile is one type with one validity check: Options.Validate and
+// dnsForwarders refuse the same values.
+func TestNetProfileValid(t *testing.T) {
+	for p, want := range map[NetProfile]bool{ProfileDefault: true, ProfilePasta: true, ProfileVmnet: true, "wide": false, "VMNET": false} {
+		if got := p.Valid(); got != want {
+			t.Errorf("NetProfile(%q).Valid() = %v, want %v", p, got, want)
+		}
+		o := Options{Network: "restricted", Profile: p, Idle: time.Minute, UID: 1000}
+		if p == ProfileVmnet {
+			o.VmnetGateway = "192.168.65.1"
+		}
+		if err := o.Validate(); (err == nil) != want {
+			t.Errorf("Options{Profile: %q}.Validate() = %v, want valid=%v", p, err, want)
 		}
 	}
 }

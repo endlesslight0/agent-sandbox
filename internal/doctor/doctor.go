@@ -7,9 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"strconv"
 	"strings"
 	"text/tabwriter"
+
+	"k8c.io/agent-sandbox/internal/hostreq"
 )
 
 // Names of the checks with behaviour beyond the table.
@@ -38,9 +39,11 @@ type Check struct {
 	Fix    string
 }
 
-// Platform is the host identity.
+// Platform is the host identity. VersionErr is why the macOS version could
+// not be read (sw_vers failed and the service did not report it).
 type Platform struct {
 	GOOS, GOARCH, Version string
+	VersionErr            error
 }
 
 // Tool is an external command found on PATH.
@@ -109,118 +112,170 @@ type Probes struct {
 	Seed                 Seed
 }
 
+// checks is the display order. Each function looks at the probes and
+// returns its rows (usually one; none when the check does not apply).
+var checks = []func(Probes) []Check{
+	checkPlatform,
+	checkContainer,
+	checkServiceRow,
+	checkKernelRow,
+	checkGuestBinary,
+	checkGlobalConfig,
+	checkSecretsStore,
+	checkSecretsFile,
+	checkCredentials,
+	checkHostAgents,
+	checkBaseImage,
+	checkCaseVolumes,
+	checkProjectFS,
+	checkPackageHosts,
+	checkHomeSeed,
+}
+
 // Run evaluates every check in display order.
 func Run(_ context.Context, p Probes) []Check {
-	var checks []Check
-	add := func(name string, status Status, detail, fix string) {
-		checks = append(checks, Check{Name: name, Status: status, Detail: detail, Fix: fix})
+	var out []Check
+	for _, check := range checks {
+		out = append(out, check(p)...)
 	}
+	return out
+}
 
-	// macOS / Apple silicon / version.
+func row(name string, status Status, detail, fix string) []Check {
+	return []Check{{Name: name, Status: status, Detail: detail, Fix: fix}}
+}
+
+// checkPlatform: macOS on Apple silicon, version from internal/hostreq (the
+// same parser the engine check uses).
+func checkPlatform(p Probes) []Check {
+	const fixVersion = "Apple container requires macOS 26 or newer"
 	switch {
 	case p.Platform.GOOS != "darwin" || p.Platform.GOARCH != "arm64":
-		add("macOS", Fail, fmt.Sprintf("%s/%s", p.Platform.GOOS, p.Platform.GOARCH),
+		return row("macOS", Fail, fmt.Sprintf("%s/%s", p.Platform.GOOS, p.Platform.GOARCH),
 			"Apple container requires macOS on Apple silicon")
-	case !versionAtLeast(p.Platform.Version, 26, 0):
-		add("macOS", Fail, p.Platform.Version, "Apple container requires macOS 26 or newer")
+	case p.Platform.Version == "" && p.Platform.VersionErr != nil:
+		return row("macOS", Fail, p.Platform.VersionErr.Error(), fixVersion)
+	case !hostreq.MacOSOK(p.Platform.Version):
+		return row("macOS", Fail, p.Platform.Version, fixVersion)
 	default:
-		add("macOS", OK, p.Platform.Version+" "+p.Platform.GOARCH, "")
+		return row("macOS", OK, p.Platform.Version+" "+p.Platform.GOARCH, "")
 	}
+}
 
-	// Container CLI.
+// checkContainer: the container CLI and its version (internal/hostreq).
+func checkContainer(p Probes) []Check {
 	switch {
 	case p.Container.Err != nil:
-		add("container", Fail, p.Container.Err.Error(), "brew install container")
+		return row("container", Fail, p.Container.Err.Error(), "brew install container")
 	case p.Container.Path == "" || p.Container.Version == "":
-		add("container", Fail, "not found", "brew install container")
-	case !versionAtLeast(p.Container.Version, 1, 7):
-		add("container", Fail, p.Container.Version, "container 1.7.0 or newer is required; brew upgrade container")
+		return row("container", Fail, "not found", "brew install container")
+	case !hostreq.ContainerOK(p.Container.Version):
+		return row("container", Fail, p.Container.Version,
+			"container "+hostreq.MinContainer+" or newer is required; brew upgrade container")
 	default:
-		add("container", OK, p.Container.Version, "")
+		return row("container", OK, p.Container.Version, "")
 	}
+}
 
+func checkServiceRow(p Probes) []Check {
 	if p.ServiceRunning {
-		add(checkService, OK, "running", "")
-	} else {
-		add(checkService, Fail, "not running", "container system start")
+		return row(checkService, OK, "running", "")
 	}
-	if p.KernelInstalled {
-		add(checkKernel, OK, "installed", "")
-	} else {
-		add(checkKernel, Fail, "not installed", "container system start (it offers the kernel download)")
-	}
+	return row(checkService, Fail, "not running", "container system start")
+}
 
+func checkKernelRow(p Probes) []Check {
+	if p.KernelInstalled {
+		return row(checkKernel, OK, "installed", "")
+	}
+	return row(checkKernel, Fail, "not installed", "container system start (it offers the kernel download)")
+}
+
+func checkGuestBinary(p Probes) []Check {
 	switch {
 	case p.GuestErr != nil:
-		add("guest binary", Fail, p.GuestErr.Error(), "make build")
+		return row("guest binary", Fail, p.GuestErr.Error(), "make build")
 	case !p.GuestBinary:
-		add("guest binary", Fail, "no embedded Linux binary", "make build")
+		return row("guest binary", Fail, "no embedded Linux binary", "make build")
 	default:
-		add("guest binary", OK, "embedded linux/arm64", "")
+		return row("guest binary", OK, "embedded linux/arm64", "")
 	}
+}
 
+func checkGlobalConfig(p Probes) []Check {
 	if p.GlobalConfigErr != nil {
-		add("global config", Fail, p.GlobalConfigErr.Error(), "fix the global config, then run `agent-sandbox doctor` again")
-	} else {
-		add("global config", OK, "valid", "")
+		return row("global config", Fail, p.GlobalConfigErr.Error(), "fix the global config, then run `agent-sandbox doctor` again")
 	}
+	return row("global config", OK, "valid", "")
+}
 
-	store := p.Secrets.Store
-	if store == "" {
-		store = "file"
+// secretsStore is the selected store, "file" when unset.
+func secretsStore(s Secrets) string {
+	if s.Store == "" {
+		return "file"
 	}
-	unselected := 0
+	return s.Store
+}
+
+func checkSecretsStore(p Probes) []Check {
+	store := secretsStore(p.Secrets)
+	unselected := len(p.Secrets.KeychainKeys)
 	if store == "keychain" {
 		unselected = len(p.Secrets.FileKeys)
-	} else {
-		unselected = len(p.Secrets.KeychainKeys)
 	}
 	switch {
 	case unselected > 0:
-		add("secrets store", Warn,
+		return row("secrets store", Warn,
 			fmt.Sprintf("both the file (%d keys) and the Keychain (%d keys) hold keys; using %s", len(p.Secrets.FileKeys), len(p.Secrets.KeychainKeys), store),
 			"remove the unused keys, or run `agent-sandbox setup`")
 	case p.Secrets.Err != nil && store == "keychain":
-		add("secrets store", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
+		return row("secrets store", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
 	default:
 		detail := store + ": " + keyList(p.Secrets.Keys)
 		if store == "keychain" && p.Secrets.Service != "" {
 			detail = store + " (" + p.Secrets.Service + "): " + keyList(p.Secrets.Keys)
 		}
-		add("secrets store", OK, detail, "")
+		return row("secrets store", OK, detail, "")
 	}
+}
 
-	if store == "keychain" {
-		add("secrets.env", OK, "not used (Keychain selected)", "")
-	} else {
-		switch {
-		case p.Secrets.Present && p.Secrets.Mode.Perm() != 0o600:
-			fix := "chmod 600 " + secretsPathPlaceholder
-			if p.Secrets.Path != "" {
-				fix = "chmod 600 " + p.Secrets.Path
-			}
-			add("secrets.env", Warn, fmt.Sprintf("mode %04o", p.Secrets.Mode.Perm()), fix)
-		case p.Secrets.Err != nil:
-			add("secrets.env", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
-		case !p.Secrets.Present:
-			add("secrets.env", Warn, "not found", "agent-sandbox setup")
-		default:
-			add("secrets.env", OK, keyList(p.Secrets.Keys), "")
+func checkSecretsFile(p Probes) []Check {
+	if secretsStore(p.Secrets) == "keychain" {
+		return row("secrets.env", OK, "not used (Keychain selected)", "")
+	}
+	switch {
+	case p.Secrets.Present && p.Secrets.Mode.Perm() != 0o600:
+		fix := "chmod 600 " + secretsPathPlaceholder
+		if p.Secrets.Path != "" {
+			fix = "chmod 600 " + p.Secrets.Path
 		}
+		return row("secrets.env", Warn, fmt.Sprintf("mode %04o", p.Secrets.Mode.Perm()), fix)
+	case p.Secrets.Err != nil:
+		return row("secrets.env", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
+	case !p.Secrets.Present:
+		return row("secrets.env", Warn, "not found", "agent-sandbox setup")
+	default:
+		return row("secrets.env", OK, keyList(p.Secrets.Keys), "")
 	}
+}
 
+func checkCredentials(p Probes) []Check {
 	creds := presentCredentials(p.Secrets.Keys)
 	switch {
 	case len(p.Secrets.Unreadable) > 0:
-		add("agent credentials", Warn, "unreadable: "+strings.Join(p.Secrets.Unreadable, ", "),
+		return row("agent credentials", Warn, "unreadable: "+strings.Join(p.Secrets.Unreadable, ", "),
 			"run `agent-sandbox setup`")
 	case len(creds) == 0:
-		add("agent credentials", Warn, "none of CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, OPENCODE_API_KEY",
+		return row("agent credentials", Warn, "none of CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, OPENCODE_API_KEY",
 			"agent-sandbox setup")
 	default:
-		add("agent credentials", OK, strings.Join(creds, ", "), "")
+		return row("agent credentials", OK, strings.Join(creds, ", "), "")
 	}
+}
 
+// checkHostAgents is informational: a host agent is convenient, not
+// required.
+func checkHostAgents(p Probes) []Check {
 	var missing []string
 	if p.HostClaude == "" {
 		missing = append(missing, "claude (brew install claude-code)")
@@ -229,80 +284,92 @@ func Run(_ context.Context, p Probes) []Check {
 		missing = append(missing, "opencode (see opencode.ai)")
 	}
 	if len(missing) > 0 {
-		// Informational: a host agent is convenient, not required.
-		add("host agents", OK, "missing (optional): "+strings.Join(missing, ", "), "")
-	} else {
-		add("host agents", OK, "claude and opencode found", "")
+		return row("host agents", OK, "missing (optional): "+strings.Join(missing, ", "), "")
 	}
+	return row("host agents", OK, "claude and opencode found", "")
+}
 
-	if p.BaseImageErr != nil {
-		add("base image", Warn, p.BaseImageErr.Error(), "agent-sandbox build")
-	} else if !p.BaseImage {
-		add("base image", Warn, "not built", "agent-sandbox build")
-	} else {
-		add("base image", OK, "built", "")
+func checkBaseImage(p Probes) []Check {
+	switch {
+	case p.BaseImageErr != nil:
+		return row("base image", Warn, p.BaseImageErr.Error(), "agent-sandbox build")
+	case !p.BaseImage:
+		return row("base image", Warn, "not built", "agent-sandbox build")
+	default:
+		return row("base image", OK, "built", "")
 	}
+}
 
+func checkCaseVolumes(p Probes) []Check {
+	const name = "case-sensitive volumes"
 	switch {
 	case p.CaseVolumesErr != nil:
-		add("case-sensitive volumes", Warn, p.CaseVolumesErr.Error(), "run `agent-sandbox setup`")
+		return row(name, Warn, p.CaseVolumesErr.Error(), "run `agent-sandbox setup`")
 	case len(p.CaseSensitiveVolumes) > 0:
-		add("case-sensitive volumes", OK, strings.Join(p.CaseSensitiveVolumes, ", "), "")
+		return row(name, OK, strings.Join(p.CaseSensitiveVolumes, ", "), "")
 	case p.HomeCaseSensitive:
-		add("case-sensitive volumes", OK, "none under /Volumes; the home volume is case-sensitive", "")
+		return row(name, OK, "none under /Volumes; the home volume is case-sensitive", "")
 	case p.Project.AllowCaseInsensitive:
-		add("case-sensitive volumes", OK, "none under /Volumes; allow_case_insensitive_fs is set", "")
+		return row(name, OK, "none under /Volumes; allow_case_insensitive_fs is set", "")
 	case p.HomeCaseErr != nil:
-		add("case-sensitive volumes", Warn, "none under /Volumes; couldn't check the home volume: "+p.HomeCaseErr.Error(),
+		return row(name, Warn, "none under /Volumes; couldn't check the home volume: "+p.HomeCaseErr.Error(),
 			"run `agent-sandbox setup`")
 	default:
-		add("case-sensitive volumes", Warn, "none under /Volumes", "run `agent-sandbox setup` to create or choose one")
+		return row(name, Warn, "none under /Volumes", "run `agent-sandbox setup` to create or choose one")
 	}
+}
+
+func checkProjectFS(p Probes) []Check {
+	const name = "project filesystem"
 	switch {
 	case p.Project.CaseErr != nil:
-		add("project filesystem", Warn, p.Project.CaseErr.Error(), "check the project's filesystem")
+		return row(name, Warn, p.Project.CaseErr.Error(), "check the project's filesystem")
 	case !p.Project.IsProject:
-		add("project filesystem", Warn, "not inside a git project", "run `agent-sandbox setup` inside a project, or ignore this")
+		return row(name, Warn, "not inside a git project", "run `agent-sandbox setup` inside a project, or ignore this")
 	case p.Project.CaseSensitive:
-		add("project filesystem", OK, "case-sensitive", "")
+		return row(name, OK, "case-sensitive", "")
 	case p.Project.AllowCaseInsensitive:
-		add("project filesystem", OK, "case-insensitive, accepted by allow_case_insensitive_fs", "")
+		return row(name, OK, "case-insensitive, accepted by allow_case_insensitive_fs", "")
+	}
+	dir := p.Project.ProjectsDir
+	if dir == "" && len(p.CaseSensitiveVolumes) == 1 {
+		dir = p.CaseSensitiveVolumes[0]
+	}
+	fix := "run `agent-sandbox setup` to create a case-sensitive volume, or set allow_case_insensitive_fs = true"
+	switch {
+	case dir != "":
+		fix = "run agent-sandbox here: it offers to clone the project to " + dir + " and continue there"
+	case len(p.CaseSensitiveVolumes) > 1:
+		fix = "run agent-sandbox here: it asks which case-sensitive volume to clone the project to"
+	}
+	return row(name, Warn, "case-insensitive volume", fix)
+}
+
+// checkPackageHosts applies only in allowlist mode.
+func checkPackageHosts(p Probes) []Check {
+	if !p.Project.Allowlist {
+		return nil
+	}
+	switch {
+	case p.Project.HostsErr != nil:
+		return row("package hosts", Warn, p.Project.HostsErr.Error(), "")
+	case len(p.Project.UnallowedHosts) > 0:
+		return row("package hosts", Warn, "allowlist mode cannot reach "+strings.Join(p.Project.UnallowedHosts, ", "),
+			"add them to allow_domains in .agent-sandbox/config.toml, then run `agent-sandbox trust`")
 	default:
-		dir := p.Project.ProjectsDir
-		if dir == "" && len(p.CaseSensitiveVolumes) == 1 {
-			dir = p.CaseSensitiveVolumes[0]
-		}
-		fix := "run `agent-sandbox setup` to create a case-sensitive volume, or set allow_case_insensitive_fs = true"
-		switch {
-		case dir != "":
-			fix = "run agent-sandbox here: it offers to clone the project to " + dir + " and continue there"
-		case len(p.CaseSensitiveVolumes) > 1:
-			fix = "run agent-sandbox here: it asks which case-sensitive volume to clone the project to"
-		}
-		add("project filesystem", Warn, "case-insensitive volume", fix)
+		return row("package hosts", OK, "the hosts the project fetches from are allowed", "")
 	}
+}
 
-	if p.Project.Allowlist {
-		switch {
-		case p.Project.HostsErr != nil:
-			add("package hosts", Warn, p.Project.HostsErr.Error(), "")
-		case len(p.Project.UnallowedHosts) > 0:
-			add("package hosts", Warn, "allowlist mode cannot reach "+strings.Join(p.Project.UnallowedHosts, ", "),
-				"add them to allow_domains in .agent-sandbox/config.toml, then run `agent-sandbox trust`")
-		default:
-			add("package hosts", OK, "the hosts the project fetches from are allowed", "")
-		}
-	}
-
+func checkHomeSeed(p Probes) []Check {
 	switch {
 	case !p.Seed.ClaudeOnboarding:
-		add("home seed", Warn, "Claude onboarding keys not seeded", "agent-sandbox setup")
+		return row("home seed", Warn, "Claude onboarding keys not seeded", "agent-sandbox setup")
 	case !p.Seed.ClaudePermissive || !p.Seed.OpenCodePermissive:
-		add("home seed", Warn, "permissive defaults are not seeded", "run `agent-sandbox setup` to enable them; ignore if you declined")
+		return row("home seed", Warn, "permissive defaults are not seeded", "run `agent-sandbox setup` to enable them; ignore if you declined")
 	default:
-		add("home seed", OK, "onboarding and permissive defaults", "")
+		return row("home seed", OK, "onboarding and permissive defaults", "")
 	}
-	return checks
 }
 
 const secretsPathPlaceholder = "~/.config/agent-sandbox/secrets.env"
@@ -325,35 +392,6 @@ func presentCredentials(keys []string) []string {
 		}
 	}
 	return out
-}
-
-func versionAtLeast(v string, wantMajor, wantMinor int) bool {
-	maj, min, ok := parseVersion(v)
-	if !ok {
-		return false
-	}
-	return maj > wantMajor || (maj == wantMajor && min >= wantMinor)
-}
-
-func parseVersion(v string) (int, int, bool) {
-	for _, f := range strings.Fields(v) {
-		parts := strings.Split(f, ".")
-		if len(parts) < 1 {
-			continue
-		}
-		maj, err := strconv.Atoi(parts[0])
-		if err != nil {
-			continue
-		}
-		min := 0
-		if len(parts) > 1 {
-			if n, err := strconv.Atoi(parts[1]); err == nil {
-				min = n
-			}
-		}
-		return maj, min, true
-	}
-	return 0, 0, false
 }
 
 // Render formats the checks as an aligned table plus a summary line.

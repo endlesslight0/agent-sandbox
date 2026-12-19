@@ -889,3 +889,19 @@ func TestScaffoldContainerfileGoProject(t *testing.T) {
 		}
 	}
 }
+
+// init says why the Containerfile installs Go: detection found go.mod or
+// go.work, or the go cache was chosen with --caches (no go.mod needed).
+func TestInitSummaryNamesWhyGoIsInstalled(t *testing.T) {
+	detected := initSummary([]string{"go"}, true)
+	if !strings.Contains(detected, "Containerfile: installs Go (go.mod or go.work found)") || !strings.Contains(detected, "(detected; override with --caches)") {
+		t.Errorf("detected:\n%s", detected)
+	}
+	explicit := initSummary([]string{"go"}, false)
+	if !strings.Contains(explicit, "Containerfile: installs Go (the go cache is selected)") || strings.Contains(explicit, "go.mod") {
+		t.Errorf("explicit --caches go:\n%s", explicit)
+	}
+	if none := initSummary([]string{"npm"}, false); strings.Contains(none, "installs Go") {
+		t.Errorf("no go cache:\n%s", none)
+	}
+}

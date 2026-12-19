@@ -89,7 +89,7 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, fmt.Errorf("setting the hostname: %w", err)
 		}
 	}
-	if o.Profile == "vmnet" {
+	if o.Profile == ProfileVmnet {
 		// no_new_privs first, on every thread, so the proxy (and anything
 		// else PID 1 starts) cannot gain privileges through a setuid binary
 		// in the image. Podman sets it for the whole container on Linux.
@@ -197,7 +197,7 @@ func startProxy(o Options) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("starting the proxy: %w", err)
 	}
-	if o.Profile == "vmnet" {
+	if o.Profile == ProfileVmnet {
 		// StartProcess returns after the exec, so this is the proxy's own
 		// state, not PID 1's.
 		st, err := os.ReadFile(filepath.Join(o.ProcDir, strconv.Itoa(p.Pid), "status"))

@@ -94,9 +94,8 @@ type Image struct {
 	Dangling   bool              `json:"Dangling"`
 }
 
-// BuildSpec is one image build. File defaults to ContextDir/Containerfile;
-// used by engines with a separate builder VM (Apple container), where the
-// empty string means the builder's default.
+// BuildSpec is one image build. File defaults to ContextDir/Containerfile.
+// Pull refreshes the distribution image and implies NoCache.
 type BuildSpec struct {
 	Tag        string
 	ContextDir string

@@ -19,6 +19,7 @@ import (
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/setup"
 	"k8c.io/agent-sandbox/internal/trust"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
@@ -184,18 +185,12 @@ func (e *env) projectConfig(state trust.State) string {
 }
 
 // configEnv is the host context used to validate config mounts.
+// It is setup.ConfigEnv, which setup and doctor use for the global file,
+// plus the project root.
 func (e *env) configEnv() config.Env {
-	p := e.paths
-	return config.Env{
-		Home:        p.Home,
-		ConfigHome:  p.ConfigHome,
-		DataHome:    p.DataHome,
-		XDGRuntime:  p.XDGRuntime,
-		DataDir:     p.DataDir,
-		ProjectRoot: e.proj.Root,
-		PathDirs:    filepath.SplitList(os.Getenv("PATH")),
-		MountPoint:  hostfs.MountPoint,
-	}
+	env := setup.ConfigEnv(e.paths)
+	env.ProjectRoot = e.proj.Root
+	return env
 }
 
 // loadConfig loads the global config and, if the project is trusted, the

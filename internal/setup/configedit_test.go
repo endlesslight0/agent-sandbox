@@ -183,3 +183,39 @@ func TestEditGlobalConfigRemovesKey(t *testing.T) {
 		t.Errorf("edited config does not validate: %v", err)
 	}
 }
+
+// The candidate config is validated with the same host context as a run's
+// (ConfigEnv), including the volume probe: a global mount over the
+// sandboxes' worktrees directory is refused here, not only by every later
+// run.
+func TestEditGlobalConfigRefusesAMountOverTheWorktreesDir(t *testing.T) {
+	p := testPaths(t)
+	vol, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(vol, ".agent-sandbox-worktrees", "x")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// macOS protects $TMPDIR, where the test directories are: point it
+	// elsewhere so only the worktrees check can refuse the mount.
+	t.Setenv("TMPDIR", filepath.Join(p.Home, "tmp"))
+	old := hostMountPoint
+	hostMountPoint = func(string) (string, error) { return vol, nil }
+	t.Cleanup(func() { hostMountPoint = old })
+	if err := os.MkdirAll(filepath.Dir(p.GlobalConfig()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "mounts = [{ src = \"" + src + "\", dst = \"/mnt/x\", ro = true }]\n"
+	if err := os.WriteFile(p.GlobalConfig(), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = EditGlobalConfig(p, []ConfigEdit{{Key: "network", Value: `"allowlist"`}}, &fakePrompter{})
+	if err == nil || !strings.Contains(err.Error(), "worktrees") {
+		t.Errorf("EditGlobalConfig = %v, want the worktrees-overlap refusal", err)
+	}
+	if b, _ := os.ReadFile(p.GlobalConfig()); string(b) != cfg {
+		t.Errorf("config rewritten despite the refusal:\n%s", b)
+	}
+}

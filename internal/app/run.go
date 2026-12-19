@@ -53,10 +53,8 @@ type runState struct {
 	dataDir   string
 	uid       int
 	hostAddrs []netip.Prefix
-	// hasSecrets is true when secrets.env exists; secretVars are parsed on
-	// every OS so reserved names are validated.
-	binHash string
-	execIn  sandbox.ExecInput
+	binHash   string
+	execIn    sandbox.ExecInput
 	// networkCreated is set by buildRun (Apple) when this start created the
 	// sandbox network, or may have (an ambiguous create error); a failed
 	// start then removes it under the sandbox lock (withSandboxLock).
@@ -412,11 +410,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 
 		// Go modules for allowlist mode, after the volumes exist and before
 		// the sandbox starts (spec 4.5).
-		download, err := e.goDownload(ctx, cfg, tree, im.tag, plan, uid, gid, container)
-		if err != nil {
-			return err
-		}
-		if download != nil {
+		if download := e.goDownload(ctx, cfg, tree, im.tag, plan, uid, gid, container); download != nil {
 			before := rs.stage
 			rs.stage = func() error {
 				if before != nil {

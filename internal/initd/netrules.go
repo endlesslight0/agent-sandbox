@@ -41,11 +41,36 @@ const (
 	protoICMPv6 = 58
 )
 
+// NetProfile selects how _init finds the DNS forwarder and whether it is
+// on Apple container (--net-profile).
+type NetProfile string
+
+const (
+	// ProfileDefault is podman's pasta network, like ProfilePasta.
+	ProfileDefault NetProfile = ""
+	// ProfilePasta is podman's pasta network on Linux: DNS forwarders in
+	// 169.254.0.0/16.
+	ProfilePasta NetProfile = "pasta"
+	// ProfileVmnet is Apple container's per-sandbox network: the gateway
+	// (the Mac) is the DNS forwarder, and _init also sets no_new_privs,
+	// installs the seccomp filter and writes the exit marker.
+	ProfileVmnet NetProfile = "vmnet"
+)
+
+// Valid reports whether p is a known profile.
+func (p NetProfile) Valid() bool {
+	switch p {
+	case ProfileDefault, ProfilePasta, ProfileVmnet:
+		return true
+	}
+	return false
+}
+
 // NetInputs are what _init reads from the container before building rules.
 type NetInputs struct {
 	// Profile selects the DNS forwarder: "" or "pasta" on Linux (169.254/16),
 	// "vmnet" on macOS (Gateway).
-	Profile string
+	Profile NetProfile
 	// Gateway is the vmnet profile's DNS forwarder: the gateway (the Mac) of
 	// the sandbox's own Apple container network, passed by the host
 	// (--vmnet-gateway). Unused by other profiles.
@@ -159,7 +184,7 @@ func RestrictedRules(in NetInputs) ([]Rule, error) {
 func dnsForwarders(in NetInputs) ([]netip.Addr, error) {
 	var dns []netip.Addr
 	switch in.Profile {
-	case "", "pasta":
+	case ProfileDefault, ProfilePasta:
 		for _, r := range in.Resolvers {
 			if r.Is4() && pastaDNS.Contains(r) && !slices.Contains(dns, r) {
 				dns = append(dns, r)
@@ -168,7 +193,7 @@ func dnsForwarders(in NetInputs) ([]netip.Addr, error) {
 		if len(dns) == 0 {
 			return nil, fmt.Errorf("no link-local nameserver (pasta's DNS forwarder) in resolv.conf among %v", in.Resolvers)
 		}
-	case "vmnet":
+	case ProfileVmnet:
 		// The gateway of the sandbox's own network is the Mac and the DNS
 		// forwarder. Only port 53 to it is accepted before the private-range
 		// rejects, which also cover the rest of the network.

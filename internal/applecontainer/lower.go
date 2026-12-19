@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
@@ -532,10 +531,10 @@ func PrepareStaged(dataDir, container string, staged []Staged) error {
 		}
 		// Open once and look at the descriptor: the source may lie in a
 		// directory another sandbox can write, so nothing may be checked by
-		// path and then opened again. No-follow refuses a symlink (anywhere
-		// in the path on macOS) and non-blocking keeps a FIFO from hanging
-		// the open.
-		in, err := os.OpenFile(st.Src, os.O_RDONLY|openNoFollow|syscall.O_NONBLOCK, 0)
+		// path and then opened again. openStagedSource refuses a symlink
+		// anywhere in the path (O_NOFOLLOW_ANY on macOS, a component-wise
+		// walk elsewhere) and never blocks on a FIFO.
+		in, err := openStagedSource(st.Src)
 		if err != nil {
 			return fmt.Errorf("staged mount source %s: %w", st.Src, err)
 		}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/hostreq"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 )
@@ -29,8 +30,8 @@ import (
 const BinaryPath = "/opt/agent-sandbox/bin/agent-sandbox"
 
 // MinVersion is the oldest Apple container CLI this code was verified
-// against; the spec records 1.7.1.
-const MinVersion = "1.7.0"
+// against (hostreq.MinContainer); the spec records 1.7.1.
+const MinVersion = hostreq.MinContainer
 
 // Client implements engine.Engine on top of a Runner.
 type Client struct {
@@ -72,17 +73,84 @@ func (c Client) hostArch() string {
 	return runtime.GOARCH
 }
 
-func (c Client) hostVersion() (string, error) {
+// hostVersion is the macOS product version, from sw_vers under ctx.
+func (c Client) hostVersion(ctx context.Context) (string, error) {
 	if c.HostVersion != "" {
 		return c.HostVersion, nil
 	}
-	out, err := exec.Command("sw_vers", "-productVersion").Output()
+	out, err := exec.CommandContext(ctx, "sw_vers", "-productVersion").Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return "", fmt.Errorf("reading the macOS version with sw_vers: %w", err)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
 
+// cliVersion is the container CLI's own version from `container system
+// version`. Check and Host both read it here.
+func (c Client) cliVersion(ctx context.Context) (string, error) {
+	out, err := c.R.Output(ctx, "system", "version", "--format", "json")
+	if err != nil {
+		return "", fmt.Errorf("container is missing or not working: %w", err)
+	}
+	var versions []struct {
+		AppName string `json:"appName"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(out, &versions); err != nil {
+		return "", fmt.Errorf("parsing container system version: %w", err)
+	}
+	ver := ""
+	for _, v := range versions {
+		if v.AppName == "container" {
+			ver = v.Version
+		}
+	}
+	if ver == "" {
+		return "", errors.New("container system version did not report the container CLI version")
+	}
+	return ver, nil
+}
+
+// systemStatus is `container system status`. Check and Host both read it
+// here.
+type systemStatus struct {
+	Status string `json:"status"`
+	Paths  struct {
+		AppRoot string `json:"appRoot"`
+	} `json:"paths"`
+	Host struct {
+		Architecture    string `json:"architecture"`
+		OperatingSystem string `json:"operatingSystem"`
+	} `json:"host"`
+}
+
+// status reads the service status. A command failure (a stopped service
+// exits non-zero) is returned as is; a parse failure is a statusParseError.
+func (c Client) status(ctx context.Context) (systemStatus, error) {
+	var st systemStatus
+	out, err := c.R.Output(ctx, "system", "status", "--format", "json")
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(out, &st); err != nil {
+		return st, statusParseError{err}
+	}
+	return st, nil
+}
+
+// statusParseError is a `container system status` that ran but printed
+// something other than its JSON.
+type statusParseError struct{ err error }
+
+func (e statusParseError) Error() string { return "parsing container system status: " + e.err.Error() }
+func (e statusParseError) Unwrap() error { return e.err }
+
+// HostInfo is what doctor and setup show about the host and the runtime.
+// OSVersionErr is set when sw_vers failed and the service did not report the
+// OS version either.
 type HostInfo struct {
 	OS, Arch, OSVersion string
 	OSVersionErr        error
@@ -92,50 +160,22 @@ type HostInfo struct {
 	AppRoot             string
 }
 
+// Host collects HostInfo. It never fails: each problem is recorded for the
+// caller to show. The versions are judged with internal/hostreq, as Check
+// judges them.
 func (c Client) Host(ctx context.Context) HostInfo {
 	info := HostInfo{OS: c.hostOS(), Arch: c.hostArch()}
-	info.OSVersion, info.OSVersionErr = c.hostVersion()
+	info.OSVersion, info.OSVersionErr = c.hostVersion(ctx)
 	info.Path, _ = exec.LookPath("container")
-	if out, err := c.R.Output(ctx, "system", "version", "--format", "json"); err != nil {
-		info.VersionErr = err
-	} else {
-		var versions []struct {
-			AppName string `json:"appName"`
-			Version string `json:"version"`
+	info.Version, info.VersionErr = c.cliVersion(ctx)
+	if st, err := c.status(ctx); err == nil {
+		info.ServiceRunning = st.Status == "running"
+		info.AppRoot = st.Paths.AppRoot
+		if st.Host.Architecture != "" {
+			info.Arch = st.Host.Architecture
 		}
-		if err := json.Unmarshal(out, &versions); err != nil {
-			info.VersionErr = fmt.Errorf("parsing container system version: %w", err)
-		} else {
-			for _, v := range versions {
-				if v.AppName == "container" {
-					info.Version = v.Version
-				}
-			}
-			if info.Version == "" {
-				info.VersionErr = errors.New("container system version did not report the container CLI version")
-			}
-		}
-	}
-	var status struct {
-		Status string `json:"status"`
-		Paths  struct {
-			AppRoot string `json:"appRoot"`
-		} `json:"paths"`
-		Host struct {
-			Architecture    string `json:"architecture"`
-			OperatingSystem string `json:"operatingSystem"`
-		} `json:"host"`
-	}
-	if out, err := c.R.Output(ctx, "system", "status", "--format", "json"); err == nil {
-		if json.Unmarshal(out, &status) == nil {
-			info.ServiceRunning = status.Status == "running"
-			info.AppRoot = status.Paths.AppRoot
-			if status.Host.Architecture != "" {
-				info.Arch = status.Host.Architecture
-			}
-			if status.Host.OperatingSystem != "" && info.OSVersion == "" {
-				info.OSVersion = status.Host.OperatingSystem
-			}
+		if st.Host.OperatingSystem != "" && info.OSVersion == "" {
+			info.OSVersion, info.OSVersionErr = st.Host.OperatingSystem, nil
 		}
 	}
 	return info
@@ -158,81 +198,29 @@ func (c Client) Check(ctx context.Context) error {
 	if hostOS, arch := c.hostOS(), c.hostArch(); hostOS != "darwin" || arch != "arm64" {
 		return fmt.Errorf("this build runs on %s/%s; Apple container requires macOS on Apple silicon", hostOS, arch)
 	}
-	hv, err := c.hostVersion()
+	hv, err := c.hostVersion(ctx)
 	if err != nil {
 		return err
 	}
-	if n, ok := majorVersion(hv); !ok || n < 26 {
-		return fmt.Errorf("macOS %s is too old; Apple container requires macOS 26 or newer", hv)
+	if !hostreq.MacOSOK(hv) {
+		return fmt.Errorf("macOS %s is too old; Apple container requires macOS %d or newer", hv, hostreq.MinMacOSMajor)
 	}
-	out, err := c.R.Output(ctx, "system", "version", "--format", "json")
+	ver, err := c.cliVersion(ctx)
 	if err != nil {
-		return fmt.Errorf("container is missing or not working: %w", err)
+		return err
 	}
-	var versions []struct {
-		AppName string `json:"appName"`
-		Version string `json:"version"`
-	}
-	if err := json.Unmarshal(out, &versions); err != nil {
-		return fmt.Errorf("parsing container system version: %w", err)
-	}
-	ver := ""
-	for _, v := range versions {
-		if v.AppName == "container" {
-			ver = v.Version
-		}
-	}
-	if ver == "" {
-		return errors.New("container system version did not report the container CLI version")
-	}
-	if !atLeast(ver, MinVersion) {
+	if !hostreq.ContainerOK(ver) {
 		return fmt.Errorf("container %s is too old; agent-sandbox needs %s or newer", ver, MinVersion)
 	}
-	out, err = c.R.Output(ctx, "system", "status", "--format", "json")
-	var status struct {
-		Status string `json:"status"`
+	st, err := c.status(ctx)
+	var perr statusParseError
+	if errors.As(err, &perr) {
+		return err
 	}
-	if err == nil {
-		if uerr := json.Unmarshal(out, &status); uerr != nil {
-			return fmt.Errorf("parsing container system status: %w", uerr)
-		}
-	}
-	if err != nil || status.Status != "running" {
+	if err != nil || st.Status != "running" {
 		return errors.New("the container service is not running; start it with 'container system start'")
 	}
 	return nil
-}
-
-// majorVersion parses "26.7.3" or "Version 26.7.3 (Build ...)".
-func majorVersion(v string) (int, bool) {
-	for _, f := range strings.Fields(v) {
-		if n, err := strconv.Atoi(strings.Split(f, ".")[0]); err == nil {
-			return n, true
-		}
-	}
-	return 0, false
-}
-
-// atLeast reports whether version v is >= want, comparing major.minor.
-func atLeast(v, want string) bool {
-	parse := func(s string) (int, int, bool) {
-		parts := strings.SplitN(s, ".", 3)
-		if len(parts) < 2 {
-			return 0, 0, false
-		}
-		maj, err1 := strconv.Atoi(parts[0])
-		min, err2 := strconv.Atoi(parts[1])
-		return maj, min, err1 == nil && err2 == nil
-	}
-	vmaj, vmin, ok := parse(v)
-	if !ok {
-		return false
-	}
-	wmaj, wmin, ok := parse(want)
-	if !ok {
-		return false
-	}
-	return vmaj > wmaj || (vmaj == wmaj && vmin >= wmin)
 }
 
 type imageJSON struct {

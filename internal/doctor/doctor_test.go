@@ -100,6 +100,14 @@ func TestRunProblems(t *testing.T) {
 			p.Project.HostsErr = errors.New("read failed")
 		}, "package hosts", Warn, "", "read failed"},
 		"no permissive": {func(p *Probes) { p.Seed.ClaudePermissive = false }, "home seed", Warn, "agent-sandbox setup", "permissive"},
+		// The engine check (applecontainer.Check) and doctor share one
+		// version parser: a version Check refuses must not show as OK here.
+		"unparsable container minor": {func(p *Probes) { p.Container.Version = "2.beta" }, "container", Fail, "1.7.0", "2.beta"},
+		"major-only container":       {func(p *Probes) { p.Container.Version = "2" }, "container", OK, "", "2"},
+		"sw_vers failed": {func(p *Probes) {
+			p.Platform.Version = ""
+			p.Platform.VersionErr = errors.New("reading the macOS version with sw_vers: boom")
+		}, "macOS", Fail, "macOS 26", "sw_vers: boom"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

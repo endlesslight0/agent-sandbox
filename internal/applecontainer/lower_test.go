@@ -1344,6 +1344,33 @@ func TestPrepareStagedRefusesSymlinkAndFIFO(t *testing.T) {
 	}
 }
 
+// A symlinked parent directory is refused on every host OS, not only where
+// open(2) has O_NOFOLLOW_ANY. macOS's temporary directory is below a symlink
+// (/var -> /private/var), so the test resolves it first; the source itself
+// then has a symlinked parent of its own making.
+func TestPrepareStagedRefusesSymlinkedParent(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "realdir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "realdir", "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "realdir"), filepath.Join(dir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := applecontainer.PrepareStaged(dir, "c", stagedFor(dir, filepath.Join(dir, "linkdir", "f"))); err == nil {
+		t.Error("source below a symlinked directory accepted")
+	}
+	// The resolved path works.
+	if err := applecontainer.PrepareStaged(dir, "c", stagedFor(dir, filepath.Join(dir, "realdir", "f"))); err != nil {
+		t.Errorf("resolved source refused: %v", err)
+	}
+}
+
 // Apple plans use HostVolume for home/cache state; a raw runtime named
 // volume mount is rejected fail-closed.
 func TestLowerRefusesNamedVolumeMount(t *testing.T) {

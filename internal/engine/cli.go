@@ -36,7 +36,7 @@ func (c CLI) command() string {
 // Output implements Runner.
 func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	killGroupOnCancel(cmd)
+	KillGroupOnCancel(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -52,7 +52,7 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 // command prints.
 func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	killGroupOnCancel(cmd)
+	KillGroupOnCancel(cmd)
 	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
@@ -66,14 +66,14 @@ func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, e
 	return stdout.Bytes(), nil
 }
 
-// killGroupOnCancel makes the context end cmd's whole process group. The
-// engine CLI can run the real work in a child of its own (a shell wrapper).
+// KillGroupOnCancel makes the context end cmd's whole process group. The
+// engine CLI (and setup's host probes) can run the real work in a child of its own (a shell wrapper).
 // exec kills only the direct child, and a grandchild holding stdout open
 // would keep Wait blocked past the context: run the CLI in its own process
 // group, kill the group, and bound the wait for I/O so an escaped process
 // cannot block it forever either. Not for Stream: an interactive session
 // must stay in the terminal's foreground process group to receive Ctrl-C.
-func killGroupOnCancel(cmd *exec.Cmd) {
+func KillGroupOnCancel(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return killGroup(cmd.Process) }
 	cmd.WaitDelay = time.Second

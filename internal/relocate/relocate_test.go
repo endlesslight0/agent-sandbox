@@ -6,7 +6,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"k8c.io/agent-sandbox/internal/treehash"
+	"k8c.io/agent-sandbox/internal/trust"
 )
 
 func isolateGit(t *testing.T) {
@@ -178,5 +182,52 @@ func TestCloneRefusesSymlinksInAgentSandbox(t *testing.T) {
 	}
 	if err := p.Clone(ctx); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("Clone = %v, want a symlink error", err)
+	}
+}
+
+// The copied .agent-sandbox/ keeps every file and directory mode, whatever
+// the umask, so its tree hash (spec 3.4: path, mode and content) matches the
+// source and the clone carries the approval.
+func TestCloneKeepsAgentSandboxModes(t *testing.T) {
+	old := syscall.Umask(0o022)
+	t.Cleanup(func() { syscall.Umask(old) })
+	ctx := context.Background()
+	src := newRepo(t, "proj")
+	cfgDir := filepath.Join(src, trust.DirName)
+	write(t, filepath.Join(cfgDir, "config.toml"), "network = \"restricted\"\n")
+	write(t, filepath.Join(cfgDir, "sub", "hook.sh"), "#!/bin/sh\n")
+	for path, mode := range map[string]os.FileMode{
+		filepath.Join(cfgDir, "config.toml"):    0o664,
+		filepath.Join(cfgDir, "sub", "hook.sh"): 0o775,
+		filepath.Join(cfgDir, "sub"):            0o775,
+	} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := Prepare(ctx, src, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Clone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want, err := treehash.Dir(cfgDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := treehash.Dir(filepath.Join(p.Dst, trust.DirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		for _, rel := range []string{"config.toml", "sub", "sub/hook.sh"} {
+			a, _ := os.Stat(filepath.Join(cfgDir, rel))
+			b, _ := os.Stat(filepath.Join(p.Dst, trust.DirName, rel))
+			if a != nil && b != nil && a.Mode() != b.Mode() {
+				t.Errorf("%s: mode %v, source %v", rel, b.Mode(), a.Mode())
+			}
+		}
+		t.Errorf("copied %s tree hash differs from the source's", trust.DirName)
 	}
 }

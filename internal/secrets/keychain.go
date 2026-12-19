@@ -126,11 +126,18 @@ func (s *KeychainStore) Get(ctx context.Context, name string) (string, error) {
 	value := strings.TrimSuffix(string(out), "\n")
 	value = strings.TrimSuffix(value, "\r")
 	if value == "" {
-		return "", fmt.Errorf("%s is empty in the Keychain", name)
+		return "", fmt.Errorf("%s is empty in the Keychain: %w", name, errEmptyItem)
 	}
 	return value, nil
 }
 
+// Set stores value under name and verifies it (spec 13.3). An existing item
+// is read first and deleted before the add, so the new item always gets the
+// ACL keychain_prompt selects (`-U` alone would keep the old item's ACL); if
+// the add or the read-back fails, the bad item is deleted and the previous
+// value, when there was one, is put back, so a failed replace never loses a
+// working key. An existing item that cannot be read (the user denied access)
+// is not replaced: it could not be restored.
 func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 	if err := checkKey(name); err != nil {
 		return err
@@ -141,19 +148,40 @@ func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 	if value == "" || strings.ContainsAny(value, "\r\n") {
 		return fmt.Errorf("%s: value is empty or contains a newline", name)
 	}
+	old, err := s.Get(ctx, name)
+	hadOld := err == nil
+	if err != nil && !isNotFound(err) && !errors.Is(err, errEmptyItem) {
+		return fmt.Errorf("reading the existing %s before replacing it (it is kept): %w; remove it first, or allow access", name, err)
+	}
+	if err := s.Remove(ctx, name); err != nil {
+		return err
+	}
+	err = s.addVerified(ctx, name, value)
+	if err == nil {
+		return nil
+	}
+	// A half-written item must not stay: the next run would read it without
+	// any read-back.
+	cleanup := s.Remove(ctx, name)
+	if !hadOld {
+		return errors.Join(fmt.Errorf("the Keychain did not store %s; removed it, run `agent-sandbox setup` again: %w", name, err), cleanup)
+	}
+	if rerr := s.addVerified(ctx, name, old); rerr != nil {
+		_ = s.Remove(ctx, name)
+		return errors.Join(fmt.Errorf("the Keychain did not store %s, and restoring its previous value failed too; run `agent-sandbox setup` again: %w", name, err), cleanup, rerr)
+	}
+	return errors.Join(fmt.Errorf("the Keychain did not store %s; kept its previous value, run `agent-sandbox setup` again: %w", name, err), cleanup)
+}
+
+// addVerified adds the item and reads it back, comparing sha256.
+func (s *KeychainStore) addVerified(ctx context.Context, name, value string) error {
 	// `security add-generic-password -w` asks for the value and a retype on
 	// stdin. Giving it once stores an empty item with exit 0 (verified), so
 	// always send it twice and read the item back.
 	stdin := []byte(value + "\n" + value + "\n")
-	if s.Prompt {
-		// `-U` updates the value but leaves an existing item's ACL in place.
-		// Delete first so the new item gets -T "" and asks on every read.
-		if err := s.Remove(ctx, name); err != nil {
-			return err
-		}
-	}
 	args := []string{"add-generic-password", "-U", "-s", s.Service, "-a", name, "-l", "agent-sandbox: " + name}
 	if s.Prompt {
+		// No trusted application: every read asks.
 		args = append(args, "-T", "")
 	}
 	args = append(args, "-w")
@@ -162,16 +190,20 @@ func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 	}
 	got, err := s.Get(ctx, name)
 	if err != nil {
-		// A half-written item must not stay: the next run would read it
-		// without any read-back (spec 13.3).
-		rerr := s.Remove(ctx, name)
-		return errors.Join(fmt.Errorf("the Keychain did not store %s; removed it, run `agent-sandbox setup` again: %w", name, err), rerr)
+		return err
 	}
 	if sha256.Sum256([]byte(got)) != sha256.Sum256([]byte(value)) {
-		rerr := s.Remove(ctx, name)
-		return errors.Join(fmt.Errorf("the Keychain stored %s incorrectly; removed it, run `agent-sandbox setup` again", name), rerr)
+		return errors.New("the Keychain stored it incorrectly")
 	}
 	return nil
+}
+
+// errEmptyItem is an item that exists with an empty value: nothing to keep.
+var errEmptyItem = errors.New("empty Keychain item")
+
+// isNotFound reports a `security` "item could not be found" failure.
+func isNotFound(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "could not be found")
 }
 
 func (s *KeychainStore) Remove(ctx context.Context, name string) error {
@@ -179,10 +211,7 @@ func (s *KeychainStore) Remove(ctx context.Context, name string) error {
 		return err
 	}
 	_, err := s.Runner.Output(ctx, SecurityPath, "delete-generic-password", "-s", s.Service, "-a", name)
-	if err == nil {
-		return nil
-	}
-	if strings.Contains(strings.ToLower(err.Error()), "could not be found") {
+	if err == nil || isNotFound(err) {
 		return nil
 	}
 	return err

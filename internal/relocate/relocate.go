@@ -15,13 +15,13 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/hostgit"
-
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/trust"
 )
 
-// agentSandboxDir is the project config directory (trust.DirName). An
-// untracked copy is carried into the clone, so the project keeps its config.
-const agentSandboxDir = ".agent-sandbox"
+// agentSandboxDir is the project config directory. An untracked copy is
+// carried into the clone, so the project keeps its config.
+const agentSandboxDir = trust.DirName
 
 // Plan is a prepared clone of Src into Dst.
 type Plan struct {
@@ -181,8 +181,17 @@ func rootCommits(ctx context.Context, dir string) ([]string, error) {
 }
 
 // copyTree copies regular files and directories, refusing anything else.
+// Modes are set explicitly after creation, so the umask cannot drop bits:
+// the copy's tree hash (path, mode and content; spec 3.4) matches the
+// source's and the clone keeps the approval. Directories get their mode last,
+// deepest first, so a read-only directory is still writable while it fills.
 func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	type dirMode struct {
+		path string
+		mode fs.FileMode
+	}
+	var dirs []dirMode
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -195,19 +204,36 @@ func copyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
+		mode := info.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
 		switch {
 		case d.IsDir():
-			return os.MkdirAll(target, info.Mode().Perm()|0o700)
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				return err
+			}
+			dirs = append(dirs, dirMode{target, mode})
+			return os.Chmod(target, 0o700)
 		case info.Mode().IsRegular():
 			b, err := os.ReadFile(path)
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(target, b, info.Mode().Perm())
+			if err := os.WriteFile(target, b, 0o600); err != nil {
+				return err
+			}
+			return os.Chmod(target, mode)
 		default:
 			return fmt.Errorf("%s is a symlink or special file; %s may contain only files and directories", path, agentSandboxDir)
 		}
 	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {

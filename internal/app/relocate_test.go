@@ -286,3 +286,38 @@ func TestCloneOfferCarriesTrustToCanonicalClonePath(t *testing.T) {
 		t.Errorf("symlinked spelling %s was approved", filepath.Join(link, "newjob"))
 	}
 }
+
+// An existing clone at another HEAD than the project would run older (or
+// different) code: without a terminal the run refuses, with one it asks
+// (default No), and only an explicit yes continues there.
+func TestCloneOfferStaleCloneNeedsConfirmation(t *testing.T) {
+	ctx := context.Background()
+	f := newCloneFixture(t)
+	cfg := config.Config{ProjectsDir: f.projects}
+	if _, err := f.offer(&answers{confirms: []bool{true}}, true, cfg).run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "cmd", "main.go"), []byte("package main // v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "cmd"}, {"commit", "-q", "-m", "second"}} {
+		if out, err := exec.Command("git", append([]string{"-C", f.root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	dst := filepath.Join(f.projects, "newjob")
+
+	if dir, err := f.offer(&answers{}, false, cfg).run(ctx); err == nil || dir != "" || !strings.Contains(err.Error(), dst) {
+		t.Errorf("stale clone without a terminal = %q, %v; want a refusal naming the clone", dir, err)
+	}
+	declined := &answers{confirms: []bool{false}}
+	if dir, err := f.offer(declined, true, cfg).run(ctx); err == nil || dir != "" {
+		t.Errorf("stale clone declined = %q, %v; want a refusal", dir, err)
+	}
+	if len(declined.asked) != 1 {
+		t.Errorf("asked %q, want one confirmation", declined.asked)
+	}
+	if dir, err := f.offer(&answers{confirms: []bool{true}}, true, cfg).run(ctx); err != nil || dir != filepath.Join(dst, "cmd") {
+		t.Errorf("stale clone accepted = %q, %v; want to continue in the clone", dir, err)
+	}
+}

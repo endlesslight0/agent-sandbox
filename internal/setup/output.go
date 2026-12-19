@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"os/exec"
+
+	"k8c.io/agent-sandbox/internal/engine"
 )
 
 // OutputRunner runs a host command and returns its stdout. It is for
@@ -19,6 +21,9 @@ type ExecOutput struct{}
 func (ExecOutput) Output(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = neutralDir
+	// The context bounds the whole command: its process group is killed and
+	// a leftover holder of its output cannot block the wait.
+	engine.KillGroupOnCancel(cmd)
 	return cmd.Output()
 }
 
@@ -35,6 +40,7 @@ type ExecCombined struct{}
 func (ExecCombined) CombinedOutput(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = neutralDir
+	engine.KillGroupOnCancel(cmd) // the 60 s verification timeout is a hard bound (spec 13.4)
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}

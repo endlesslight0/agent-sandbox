@@ -283,3 +283,26 @@ func mustRead(t *testing.T, path string) []byte {
 	}
 	return b
 }
+
+// `opencode debug paths` runs in / but setup resolves its answer in its own
+// cwd (normally the agent-writable project): a relative data or db path is
+// refused, never resolved there.
+func TestOpenCodePathsRefusesRelativePaths(t *testing.T) {
+	for name, printed := range map[string]string{
+		"relative data": "data .\n",
+		"relative db":   "db opencode.db\n",
+		"dot-dot data":  "data ../x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testPaths(t)
+			out := &fakeOutput{handler: func([]string) ([]byte, error) { return []byte(printed), nil }}
+			_, err := openCodePaths(context.Background(), Options{
+				Paths: p, Output: out,
+				LookPath: func(string) (string, error) { return "/opt/homebrew/bin/opencode", nil },
+			})
+			if err == nil || !strings.Contains(err.Error(), "absolute") {
+				t.Errorf("openCodePaths with %q = %v, want a refusal of the relative path", printed, err)
+			}
+		})
+	}
+}

@@ -41,7 +41,7 @@ type Options struct {
 	Network string
 	// Profile selects DNS handling: "" or "pasta" (Linux), "vmnet" (Apple
 	// container's shared network).
-	Profile      string
+	Profile      NetProfile
 	Idle         time.Duration
 	UID          int      // host uid the sessions run as
 	AllowCIDRs   []string // extra reachable CIDRs (restricted, allowlist)
@@ -92,9 +92,7 @@ func (o Options) Validate() error {
 	default:
 		return fmt.Errorf("unknown network mode %q", o.Network)
 	}
-	switch o.Profile {
-	case "", "pasta", "vmnet":
-	default:
+	if !o.Profile.Valid() {
 		return fmt.Errorf("unknown network profile %q", o.Profile)
 	}
 	if o.Idle <= 0 {
@@ -149,7 +147,7 @@ func (o Options) Validate() error {
 		}
 	}
 	switch {
-	case o.Profile == "vmnet":
+	case o.Profile == ProfileVmnet:
 		if a, err := netip.ParseAddr(o.VmnetGateway); err != nil || !a.Is4() {
 			return fmt.Errorf("--vmnet-gateway %q: the vmnet profile needs the network's IPv4 gateway", o.VmnetGateway)
 		}

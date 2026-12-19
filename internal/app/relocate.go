@@ -52,9 +52,23 @@ func (c cloneOffer) run(ctx context.Context) (string, error) {
 	}
 
 	if plan.Existing {
-		c.prompt.Printf("%s is on a case-insensitive disk; using its clone %s.", c.root, plan.Dst)
 		if plan.Stale != "" {
-			c.prompt.Printf("Warning: %s; update it there (git pull) or remove it to clone again.", plan.Stale)
+			// Continuing would run other code than the project's HEAD:
+			// never silently, and never without a terminal.
+			fix := fmt.Sprintf("run agent-sandbox in %s, update it there (git pull), or remove it to clone again", plan.Dst)
+			if !c.interactive {
+				return "", fmt.Errorf("%s is on a case-insensitive disk and its clone %s is at another commit (%s); %s", c.root, plan.Dst, plan.Stale, fix)
+			}
+			c.prompt.Printf("%s is on a case-insensitive disk; its clone %s is at another commit: %s.", c.root, plan.Dst, plan.Stale)
+			ok, err := c.prompt.Confirm(fmt.Sprintf("Continue in %s anyway?", plan.Dst), false)
+			if err != nil {
+				return "", err
+			}
+			if !ok {
+				return "", fmt.Errorf("not continuing in the clone %s at another commit; %s", plan.Dst, fix)
+			}
+		} else {
+			c.prompt.Printf("%s is on a case-insensitive disk; using its clone %s.", c.root, plan.Dst)
 		}
 	} else {
 		if !c.interactive {

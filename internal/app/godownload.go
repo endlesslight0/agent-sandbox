@@ -18,6 +18,7 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/sandbox"
@@ -103,12 +104,25 @@ func recordGoDownload(stamp, hash string) error {
 	return os.WriteFile(stamp, []byte(hash+"\n"), 0o600)
 }
 
+// goDownloadLockPath is the project-wide lock the download step holds: each
+// start holds only its own sandbox's lock, so two sandboxes of one project
+// can both plan a download.
+func (e *env) goDownloadLockPath() string {
+	return filepath.Join(e.paths.RuntimeDir, e.proj.ID+"-go-mod.lock")
+}
+
 // goDownload returns the step that downloads the project's Go modules into
 // its go-mod cache volume before the sandbox starts, or nil when none is
 // needed. It runs after the volumes exist and before the sandbox's own
-// container (sandbox.Sandbox.Stage). A failure is reported, not fatal: the
-// session starts and only builds that need the missing modules fail.
-func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image string, plan mounts.Plan, uid, gid int, network string) (func() error, error) {
+// container (sandbox.Sandbox.Stage). Every problem is reported, never fatal:
+// the session starts and only builds that need the missing modules fail.
+//
+// The step runs under the project's go-mod lock and decides again there: a
+// concurrent start of another sandbox of the project that finished the same
+// download (the record now matches) is not repeated, and on macOS the
+// running-sandbox check and the download cannot interleave with another
+// start's.
+func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image string, plan mounts.Plan, uid, gid int, network string) func() error {
 	volume := mounts.VolumeName(e.proj.ID, "go-mod")
 	volumeSource := volume
 	var exists bool
@@ -127,14 +141,14 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			if err != nil {
 				// Best effort: the session still starts (spec 4.5).
 				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
-				return nil, nil
+				return nil
 			}
 			volumeSource = m.Src
 		case m.Volume:
 			exists, err = e.pm.VolumeExists(ctx, volume)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
-				return nil, nil
+				return nil
 			}
 		}
 		break
@@ -143,10 +157,10 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 	hash, need, err := goDownloadNeeded(cfg, tree, stamp, exists)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
-		return nil, nil
+		return nil
 	}
 	if !need {
-		return nil, nil
+		return nil
 	}
 	in := sandbox.GoDownload{Image: image, Tree: tree, Volume: volumeSource, UID: uid, GID: gid, Network: network,
 		Labels: labels.VolumeInit(volume, labels.Volume(e.proj))}
@@ -156,6 +170,17 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 		}
 	}
 	return func() error {
+		unlock, err := flock.LockContext(ctx, e.goDownloadLockPath())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
+			return nil
+		}
+		defer unlock()
+		// Another start of this project may have finished this download
+		// while this one waited.
+		if b, err := os.ReadFile(stamp); err == nil && strings.TrimSpace(string(b)) == hash {
+			return nil
+		}
 		if runtime.GOOS == "darwin" {
 			// The go-mod cache is a host directory shared by the project's
 			// sandboxes: do not write it under a running session.
@@ -184,5 +209,5 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			fmt.Fprintf(os.Stderr, "agent-sandbox: recording the Go module download: %v\n", err)
 		}
 		return nil
-	}, nil
+	}
 }

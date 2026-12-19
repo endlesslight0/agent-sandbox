@@ -12,6 +12,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/paths"
 )
 
@@ -357,8 +358,13 @@ func writeGlobalConfig(p paths.Paths, text string) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// validationEnv is the host context config.Load needs for a global file.
-func validationEnv(p paths.Paths) config.Env {
+// hostMountPoint finds a path's volume; tests replace it.
+var hostMountPoint = hostfs.MountPoint
+
+// ConfigEnv is the host context for loading and validating config outside
+// a project: the one definition setup, doctor and a run (which adds
+// ProjectRoot) share, so one global file validates the same everywhere.
+func ConfigEnv(p paths.Paths) config.Env {
 	return config.Env{
 		Home:       p.Home,
 		ConfigHome: p.ConfigHome,
@@ -366,5 +372,11 @@ func validationEnv(p paths.Paths) config.Env {
 		XDGRuntime: p.XDGRuntime,
 		DataDir:    p.DataDir,
 		PathDirs:   filepath.SplitList(os.Getenv("PATH")),
+		MountPoint: hostMountPoint,
 	}
 }
+
+// validationEnv is the host context a candidate global config is validated
+// with. It has no ProjectRoot: the global file applies to every project, and
+// each run validates it again with its own project.
+func validationEnv(p paths.Paths) config.Env { return ConfigEnv(p) }

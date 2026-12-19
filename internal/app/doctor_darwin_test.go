@@ -79,3 +79,29 @@ func TestInspectSeedRequiresAllClaudeOnboardingKeys(t *testing.T) {
 		}
 	}
 }
+
+// Doctor resolves the project with the same canonical on-disk spelling as a
+// run (resolve), so a case-variant or firmlinked cwd probes the project a run
+// would use, not another spelling of it.
+func TestDoctorProjectUsesTheRunSpelling(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "Proj")
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	variant := filepath.Join(dir, "proj")
+	if _, err := os.Stat(variant); err != nil {
+		t.Skip("temp filesystem is case-sensitive")
+	}
+	got, err := doctorProject(variant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := resolveProject(canonicalHostPath(variant))
+	if got.Root != want.Root || got.ID != want.ID || want.Root != root {
+		t.Errorf("doctorProject(%q) = root %q id %q; want the run's root %q id %q (%q)", variant, got.Root, got.ID, want.Root, want.ID, root)
+	}
+}

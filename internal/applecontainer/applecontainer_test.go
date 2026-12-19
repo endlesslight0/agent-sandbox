@@ -3,9 +3,11 @@ package applecontainer_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -70,6 +72,15 @@ func TestCheck(t *testing.T) {
 		t.Error("missing version accepted")
 	}
 
+	// One version parser for Check and doctor (internal/hostreq): a
+	// major-only version is >= 1.7, an unparsable minor is refused.
+	if err := run(`[{"appName":"container","version":"2"}]`, okStatus, 0); err != nil {
+		t.Errorf("major-only version: %v", err)
+	}
+	if err := run(`[{"appName":"container","version":"2.beta"}]`, okStatus, 0); err == nil {
+		t.Error("unparsable minor version accepted")
+	}
+
 	c := client(&applecontainertest.Fake{})
 	c.HostVersion = "15.7"
 	if err := c.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "macOS 26") {
@@ -84,6 +95,24 @@ func TestCheck(t *testing.T) {
 	c.HostArch = "amd64"
 	if err := c.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "Apple silicon") {
 		t.Errorf("amd64: %v", err)
+	}
+}
+
+// sw_vers runs under the caller's context: a cancelled Check or Host does
+// not wait on it.
+func TestHostVersionHonoursContext(t *testing.T) {
+	if _, err := exec.LookPath("sw_vers"); err != nil {
+		t.Skip("no sw_vers on this host")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := client(&applecontainertest.Fake{})
+	c.HostVersion = ""
+	if err := c.Check(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Check with a cancelled context = %v, want context.Canceled from sw_vers", err)
+	}
+	if info := c.Host(ctx); !errors.Is(info.OSVersionErr, context.Canceled) {
+		t.Errorf("Host with a cancelled context: OSVersionErr = %v, want context.Canceled", info.OSVersionErr)
 	}
 }
 

@@ -38,11 +38,10 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	cwd, err = filepath.EvalSymlinks(cwd)
+	proj, err := doctorProject(cwd)
 	if err != nil {
 		return 1, err
 	}
-	proj := project.Resolve(cwd)
 	cfg, cfgErr := config.Load(p.GlobalConfig(), "", setupConfigEnv(p))
 	if cfgErr != nil {
 		cfg = config.Defaults()
@@ -103,6 +102,17 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 	return 0, nil
 }
 
+// doctorProject resolves the project for the working directory wd with the
+// canonical on-disk spelling resolve uses (spec 12.6), so doctor probes the
+// project root a run would use.
+func doctorProject(wd string) (project.Project, error) {
+	cwd, err := filepath.EvalSymlinks(wd)
+	if err != nil {
+		return project.Project{}, err
+	}
+	return resolveProject(canonicalHostPath(cwd)), nil
+}
+
 // runtimeProbes collects the host and runtime checks that both doctor and
 // setup need. It makes no writes and goes through the Apple container
 // wrapper, never a raw `container` command.
@@ -113,7 +123,7 @@ func runtimeProbes(ctx context.Context, p paths.Paths, e engine.Engine) doctor.P
 	}
 	info := client.Host(ctx)
 	pr := doctor.Probes{
-		Platform:       doctor.Platform{GOOS: info.OS, GOARCH: info.Arch, Version: info.OSVersion},
+		Platform:       doctor.Platform{GOOS: info.OS, GOARCH: info.Arch, Version: info.OSVersion, VersionErr: info.OSVersionErr},
 		Container:      doctor.Tool{Path: info.Path, Version: info.Version, Err: info.VersionErr},
 		ServiceRunning: info.ServiceRunning,
 	}
@@ -160,18 +170,8 @@ func setupProbes(ctx context.Context, p paths.Paths, e engine.Engine, cfgErr err
 }
 
 // setupConfigEnv is the host context for loading and validating the global
-// config outside a project.
-func setupConfigEnv(p paths.Paths) config.Env {
-	return config.Env{
-		Home:       p.Home,
-		ConfigHome: p.ConfigHome,
-		DataHome:   p.DataHome,
-		XDGRuntime: p.XDGRuntime,
-		DataDir:    p.DataDir,
-		PathDirs:   filepath.SplitList(os.Getenv("PATH")),
-		MountPoint: hostfs.MountPoint,
-	}
-}
+// config outside a project (setup.ConfigEnv, shared with setup's editor).
+func setupConfigEnv(p paths.Paths) config.Env { return setup.ConfigEnv(p) }
 
 func lookPath(name string) string {
 	p, err := exec.LookPath(name)

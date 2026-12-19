@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 )
 
 // neutralDir is the working directory of every host command setup and
@@ -35,39 +36,46 @@ type ExecCapture struct {
 	Out io.Writer
 }
 
+// captureWaitDelay bounds how long Capture waits for the output after the
+// command exits or its context ends (spec 13.3: the five-minute bound is
+// hard).
+const captureWaitDelay = time.Second
+
 func (c ExecCapture) Capture(ctx context.Context, name string, args ...string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = neutralDir
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, nil, err
-	}
 	cmd.Stdin = os.Stdin
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
-	}
+	// The command stays in the terminal's foreground process group, so a
+	// pasted sign-in code reaches it; the context therefore kills only the
+	// command. exec owns the pipes (cmd.Stdout is not an *os.File) and
+	// WaitDelay closes them, so a child the command left holding its output
+	// cannot block Wait past the timeout.
+	cmd.WaitDelay = captureWaitDelay
 	out := c.Out
 	if out == nil {
 		out = os.Stdout
 	}
 	links := &linkPrinter{out: out, seen: map[string]bool{}}
 	var rawOut, rawErr bytes.Buffer
+	outR, outW := io.Pipe()
+	errR, errW := io.Pipe()
+	cmd.Stdout, cmd.Stderr = outW, errW
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		links.scan(io.TeeReader(stdout, &rawOut))
+		links.scan(io.TeeReader(outR, &rawOut))
 	}()
 	go func() {
 		defer wg.Done()
-		links.scan(io.TeeReader(stderr, &rawErr))
+		links.scan(io.TeeReader(errR, &rawErr))
 	}()
+	err := cmd.Run()
+	// Wait has returned, so exec's copying into the pipe writers is done:
+	// end the scanners and wait for them before reading the buffers.
+	_ = outW.Close()
+	_ = errW.Close()
 	wg.Wait()
-	err = cmd.Wait()
 	return rawOut.Bytes(), rawErr.Bytes(), err
 }
 
