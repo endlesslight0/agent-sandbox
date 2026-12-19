@@ -1,0 +1,5 @@
+# my global config
+base = "debian:12"
+
+[resources]
+memory = "4g"

@@ -21,8 +21,10 @@ import (
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/pkghosts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/selfbin"
+	"k8c.io/agent-sandbox/internal/setup"
 	"k8c.io/agent-sandbox/internal/trust"
 	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
@@ -557,7 +559,12 @@ func Init(_ context.Context, o InitOptions, out io.Writer) error {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		return err
 	}
-	files := map[string]string{"config.toml": scaffoldConfig(base, caches), "Containerfile": scaffoldContainerfile(base)}
+	goProject := slices.Contains(detectCaches(e.proj.Root), "go")
+	domains, err := e.declaredHosts(caches, out)
+	if err != nil {
+		return err
+	}
+	files := map[string]string{"config.toml": scaffoldConfig(base, caches, domains), "Containerfile": scaffoldContainerfile(base, goProject)}
 	for name, content := range files {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
 			return err
@@ -580,8 +587,26 @@ func Init(_ context.Context, o InitOptions, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "caches: %s%s\n", strings.Join(caches, ", "), how)
 	}
+	if goProject {
+		fmt.Fprintf(out, "Containerfile: installs Go (go.mod or go.work found)\n")
+	}
 	fmt.Fprintf(out, "created %s/config.toml and %s/Containerfile (trusted); after editing them, run 'agent-sandbox trust'\n", dir, dir)
 	return nil
+}
+
+// declaredHosts scans the project for the hosts it fetches from and offers
+// to allow them (spec 4.5); it returns those to put into allow_domains.
+func (e *env) declaredHosts(caches []string, out io.Writer) ([]string, error) {
+	found, err := pkghosts.Scan(e.proj.Root)
+	if err != nil {
+		return nil, fmt.Errorf("scanning the project for package hosts: %w", err)
+	}
+	allowed := append(slices.Clone(config.DefaultAllowDomains), config.CacheDomains(caches)...)
+	if !interactive() {
+		return offerDeclaredHosts(found, allowed, false, nil, out)
+	}
+	term := setup.NewTerminal(os.Stdin, os.Stderr)
+	return offerDeclaredHosts(found, allowed, true, term.Confirm, os.Stderr)
 }
 
 // cachePresetNames returns the known cache presets, sorted.
@@ -599,6 +624,8 @@ func cachePresetNames() []string {
 const (
 	baseTemplateLine   = `# base          = "fedora:45"         # fedora:45 | debian:12 | ubuntu:26.04 | alpine:3`
 	cachesTemplateLine = `# caches        = ["go"]              # go | npm | pip`
+
+	allowDomainsTemplateLine = `# allow_domains = []                  # allowlist mode, on top of the agent API defaults`
 )
 
 const configTemplate = `# agent-sandbox project config. Changes need approval: 'agent-sandbox trust'.
@@ -609,7 +636,7 @@ const configTemplate = `# agent-sandbox project config. Changes need approval: '
 # command       = ["claude"]          # default command; bash -l if unset
 # network       = "restricted"        # restricted | open | allowlist
 # allow_cidrs   = []                  # extra reachable private addresses
-# allow_domains = []                  # allowlist mode, on top of the agent API defaults
+` + allowDomainsTemplateLine + `
 # git           = "ro"                # ro | worktree
 # idle_timeout  = "10m"
 # readonly      = []                  # extra read-only paths, project-relative
@@ -620,6 +647,9 @@ const configTemplate = `# agent-sandbox project config. Changes need approval: '
 # resources     = { memory = "8g", cpus = 4, pids = 4096 }
 # strict        = false               # refuse to start while scan findings are unresolved
 # allow_case_insensitive_fs is global only, in ~/.config/agent-sandbox/config.toml (macOS; see README)
+# secrets_store is global only: "file" (default) or "keychain" (macOS; see README)
+# keychain_prompt = true asks on every Keychain read (global only; see README)
+# projects_dir is global only: where to clone a project from a case-insensitive disk (macOS; setup sets it)
 # git_user_name  = ""                 # worktree mode commit identity, default "agent-sandbox (<name>)"
 # git_user_email = ""                 # default "agent-sandbox@localhost"
 `
@@ -630,24 +660,32 @@ const containerfileTemplate = `# Project image, built on the agent-sandbox base 
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
-# %s
+%s
 `
 
 // scaffoldConfig returns the config.toml init writes: configTemplate, with
-// the base and caches keys set if not empty.
-func scaffoldConfig(base string, caches []string) string {
+// the base, caches and allow_domains keys set if not empty.
+func scaffoldConfig(base string, caches, domains []string) string {
 	cfg := configTemplate
+	if len(domains) > 0 {
+		cfg = setTemplateLine(cfg, allowDomainsTemplateLine, "[]", quoteList(domains))
+	}
 	if base != "" {
 		cfg = setTemplateLine(cfg, baseTemplateLine, `"fedora:45"`, strconv.Quote(base))
 	}
 	if len(caches) > 0 {
-		quoted := make([]string, len(caches))
-		for i, c := range caches {
-			quoted[i] = strconv.Quote(c)
-		}
-		cfg = setTemplateLine(cfg, cachesTemplateLine, `["go"]`, "["+strings.Join(quoted, ", ")+"]")
+		cfg = setTemplateLine(cfg, cachesTemplateLine, `["go"]`, quoteList(caches))
 	}
 	return cfg
+}
+
+// quoteList renders a TOML list of strings.
+func quoteList(vs []string) string {
+	quoted := make([]string, len(vs))
+	for i, v := range vs {
+		quoted[i] = strconv.Quote(v)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // setTemplateLine uncomments line in cfg and replaces its example value,
@@ -660,7 +698,7 @@ func setTemplateLine(cfg, line, example, value string) string {
 
 // scaffoldContainerfile returns the Containerfile init writes, with an
 // example in the base's package manager. An empty base is the default.
-func scaffoldContainerfile(base string) string {
+func scaffoldContainerfile(base string, goProject bool) string {
 	if base == "" {
 		base = config.Bases[0]
 	}
@@ -668,9 +706,16 @@ func scaffoldContainerfile(base string) string {
 	switch image.Distro(base) {
 	case "debian", "ubuntu":
 		name = map[string]string{"debian": "Debian", "ubuntu": "Ubuntu"}[image.Distro(base)]
-		example = "RUN apt-get update && apt-get install -y --no-install-recommends golang && rm -rf /var/lib/apt/lists/*"
+		example = "RUN apt-get update && apt-get install -y --no-install-recommends golang-go && rm -rf /var/lib/apt/lists/*"
 	case "alpine":
 		name, example = "Alpine", "RUN apk add --no-cache go"
+	}
+	if goProject {
+		example = "# Go, because the project has go.mod or go.work. GOTOOLCHAIN=auto lets a newer go\n" +
+			"# directive there fetch that toolchain from proxy.golang.org (Fedora's default is local).\n" +
+			example + "\nENV GOTOOLCHAIN=auto"
+	} else {
+		example = "# " + example
 	}
 	return fmt.Sprintf(containerfileTemplate, name, example)
 }

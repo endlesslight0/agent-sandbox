@@ -18,7 +18,7 @@ func TestCheckCaseSensitive(t *testing.T) {
 	if err == nil {
 		t.Fatal("case-insensitive volume accepted without the opt-in")
 	}
-	for _, want := range []string{"/vol/ci/proj", "case-insensitive", ".ENVRC", "allow_case_insensitive_fs"} {
+	for _, want := range []string{"/vol/ci/proj", "case-insensitive", ".ENVRC", "allow_case_insensitive_fs", "agent-sandbox setup", "clone"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}

@@ -50,12 +50,7 @@ func (e *env) lockBinStage(ctx context.Context) (func(), error) {
 
 // buildRun builds the Apple container run and exec argv.
 func (e *env) buildRun(rs *runState) error {
-	if rs.hasSecrets {
-		for _, v := range rs.secretVars {
-			rs.sessionEnv = append(rs.sessionEnv, v.Name+"="+v.Value)
-			rs.execIn.SecretNames = append(rs.execIn.SecretNames, v.Name)
-		}
-	}
+
 	// The sandbox's own network outlives its container (a replaced
 	// container reuses it); stop and prune remove it. It is ensured before
 	// lowering, as spec 12.5 describes, so the gateway can enter the PID 1

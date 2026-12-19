@@ -73,17 +73,18 @@ strict = false
 		t.Fatal(err)
 	}
 	want := Config{
-		Base:        "debian:12",
-		Command:     []string{"opencode", "--x"},
-		Network:     "open",
-		AllowCIDRs:  []string{"10.0.0.1", "192.168.1.0/24", "10.0.0.2"},
-		Git:         "worktree",
-		IdleTimeout: 30 * time.Minute,
-		Env:         map[string]string{"A": "global", "B": "project", "C": "project"},
-		Caches:      []string{"go", "npm"},
-		Resources:   Resources{Memory: "4g", CPUs: 3, PIDs: 4096},
-		Strict:      false,
-		GitUserName: "Agent",
+		Base:         "debian:12",
+		Command:      []string{"opencode", "--x"},
+		Network:      "open",
+		AllowCIDRs:   []string{"10.0.0.1", "192.168.1.0/24", "10.0.0.2"},
+		Git:          "worktree",
+		IdleTimeout:  30 * time.Minute,
+		Env:          map[string]string{"A": "global", "B": "project", "C": "project"},
+		Caches:       []string{"go", "npm"},
+		Resources:    Resources{Memory: "4g", CPUs: 3, PIDs: 4096},
+		Strict:       false,
+		SecretsStore: "file",
+		GitUserName:  "Agent",
 	}
 	if diff := cmp.Diff(want, c); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)

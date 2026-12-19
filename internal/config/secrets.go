@@ -7,6 +7,17 @@ import (
 	"os"
 )
 
+// SecretsModeError reports an existing secrets.env with a mode other than
+// 0600, so doctor can show the chmod fix rather than a generic setup hint.
+type SecretsModeError struct {
+	Path string
+	Mode fs.FileMode
+}
+
+func (e *SecretsModeError) Error() string {
+	return fmt.Sprintf("%s: mode %04o, must be 0600; run: chmod 600 %s", e.Path, e.Mode, e.Path)
+}
+
 // CheckSecrets reports whether the secrets env file exists (spec 3.2). It
 // refuses a file that is not a regular file or whose mode is not exactly 0600.
 func CheckSecrets(path string) (bool, error) {
@@ -21,7 +32,7 @@ func CheckSecrets(path string) (bool, error) {
 		return false, fmt.Errorf("%s: not a regular file", path)
 	}
 	if perm := fi.Mode().Perm(); perm != 0o600 {
-		return false, fmt.Errorf("%s: mode %04o, must be 0600; run: chmod 600 %s", path, perm, path)
+		return false, &SecretsModeError{Path: path, Mode: perm}
 	}
 	return true, nil
 }

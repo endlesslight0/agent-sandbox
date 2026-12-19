@@ -24,7 +24,7 @@ func CheckCaseSensitive(dirs []string, allow bool, detect func(string) (bool, er
 		if cs || allow {
 			continue
 		}
-		return fmt.Errorf("%s is on a case-insensitive filesystem: writing .ENVRC can modify the read-only-protected .envrc on the host, and the agent can plant code the host later runs. Move the project to a case-sensitive volume (diskutil apfs addVolume <container-disk> \"Case-sensitive APFS\" Code) or set allow_case_insensitive_fs = true in the global config to detect such changes after each session instead of preventing them", dir)
+		return fmt.Errorf("%s is on a case-insensitive filesystem: writing .ENVRC can modify the read-only-protected .envrc on the host, and the agent can plant code the host later runs. Run 'agent-sandbox setup' to create a case-sensitive volume (agent-sandbox then offers to clone the project there), or set allow_case_insensitive_fs = true in the global config to detect such changes after each session instead of preventing them", dir)
 	}
 	return nil
 }

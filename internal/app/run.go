@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
+	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
@@ -53,10 +55,8 @@ type runState struct {
 	hostAddrs []netip.Prefix
 	// hasSecrets is true when secrets.env exists; secretVars are parsed on
 	// every OS so reserved names are validated.
-	hasSecrets bool
-	secretVars []config.EnvVar
-	binHash    string
-	execIn     sandbox.ExecInput
+	binHash string
+	execIn  sandbox.ExecInput
 	// networkCreated is set by buildRun (Apple) when this start created the
 	// sandbox network, or may have (an ambiguous create error); a failed
 	// start then removes it under the sandbox lock (withSandboxLock).
@@ -188,6 +188,18 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	// A project on a case-insensitive disk: offer to clone it to the
+	// case-sensitive projects_dir and continue there, before its trust check.
+	if dir, err := e.offerClone(ctx); err != nil {
+		return 1, err
+	} else if dir != "" {
+		if err := os.Chdir(dir); err != nil {
+			return 1, err
+		}
+		if e, err = resolve(); err != nil {
+			return 1, err
+		}
+	}
 	// Held from the trust check until the container runs: prune must not
 	// remove the trust record, an image or a volume while they are in use
 	// here. Released before the session, which may run for hours.
@@ -263,19 +275,27 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	hasSecrets, err := config.CheckSecrets(p.SecretsFile())
+	storeKind := cfg.SecretsStore
+	if storeKind == "" {
+		storeKind = "file"
+	}
+	store, err := secrets.Open(storeKind, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
 	if err != nil {
 		return 1, err
 	}
-	// Validate names and reserved keys on every OS, not only where the file is
-	// parsed into --env NAME argv: Linux passes the file to podman run, and a
-	// secret called HOME or HTTPS_PROXY would override the wrapper's values
-	// there too. Values are never printed.
-	var secretVars []config.EnvVar
-	if hasSecrets {
-		if secretVars, err = config.ReadEnvFile(p.SecretsFile()); err != nil {
+	if file, ok := store.(secrets.FileStore); ok {
+		if err := file.Validate(); err != nil {
 			return 1, err
 		}
+	}
+	keys, err := store.Keys(ctx)
+	if err != nil {
+		return 1, err
+	}
+	hasSecrets := len(keys) > 0
+	secretEnv, secretNames, err := sessionSecrets(runtime.GOOS, ctx, store, keys)
+	if err != nil {
+		return 1, err
 	}
 	im, err := e.ensureImages(ctx, state, cfg.Base, image.BuildOptions{}, false)
 	if err != nil {
@@ -354,7 +374,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	}
 	container := project.ContainerName(proj.ID, o.Name)
 	envFile := ""
-	if hasSecrets {
+	if hasSecrets && storeKind == "file" {
 		envFile = p.SecretsFile()
 	}
 	uid, gid := os.Getuid(), os.Getgid()
@@ -366,19 +386,20 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		command = []string{"bash", "-l"}
 	}
 	execIn := sandbox.ExecInput{
-		Container: container,
-		UID:       uid,
-		GID:       gid,
-		Workdir:   workdir(e.cwd, proj.Root, tree),
-		TTY:       term.IsTerminal(int(os.Stdin.Fd())),
-		Env:       sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
-		Cmd:       command,
+		Container:   container,
+		UID:         uid,
+		GID:         gid,
+		Workdir:     workdir(e.cwd, proj.Root, tree),
+		TTY:         term.IsTerminal(int(os.Stdin.Fd())),
+		Env:         sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
+		SecretNames: secretNames,
+		Cmd:         command,
 	}
 	rs := &runState{
 		ctx: ctx, o: o, cfg: cfg, plan: plan, proj: proj, im: im,
 		container: container, envFile: envFile, dataDir: p.DataDir,
-		uid: uid, hostAddrs: hostAddrs, hasSecrets: hasSecrets,
-		secretVars: secretVars, binHash: binHash, execIn: execIn,
+		uid: uid, hostAddrs: hostAddrs,
+		sessionEnv: secretEnv, binHash: binHash, execIn: execIn,
 	}
 	// The sandbox lock is held from the Apple network ensure in buildRun
 	// through the container start; a failed start removes a network it
@@ -388,6 +409,25 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		if err := e.buildRun(rs); err != nil {
 			return err
 		}
+
+		// Go modules for allowlist mode, after the volumes exist and before
+		// the sandbox starts (spec 4.5).
+		download, err := e.goDownload(ctx, cfg, tree, im.tag, plan, uid, gid, container)
+		if err != nil {
+			return err
+		}
+		if download != nil {
+			before := rs.stage
+			rs.stage = func() error {
+				if before != nil {
+					if err := before(); err != nil {
+						return err
+					}
+				}
+				return download()
+			}
+		}
+
 		sb = e.newSandbox(rs)
 		return sb.EnsureHeld(ctx)
 	}); err != nil {
@@ -1043,6 +1083,35 @@ func workdir(cwd, root, tree string) string {
 		return tree
 	}
 	return w
+}
+
+// sessionSecrets reads the values only on macOS. Linux keeps the podman
+// env-file path.
+func sessionSecrets(goos string, ctx context.Context, store secrets.Store, keys []string) ([]string, []string, error) {
+	if goos != "darwin" {
+		return nil, nil, nil
+	}
+	return readStoreEnv(ctx, store, keys)
+}
+
+// readStoreEnv reads each key exactly once and returns the K=V values for
+// the exec process and the names for argv. The caller reuses both on a retry.
+func readStoreEnv(ctx context.Context, store secrets.Store, keys []string) ([]string, []string, error) {
+	var env, names []string
+	for _, key := range keys {
+		value, err := store.Get(ctx, key)
+		// Store errors name keys and paths, never values, so the cause is
+		// shown: a symlinked or unreadable file is not fixed by setup alone.
+		if err != nil {
+			return nil, nil, fmt.Errorf("cannot read %s from the %s secrets store: %w; fix it or run `agent-sandbox setup`", key, store.Name(), err)
+		}
+		if value == "" {
+			return nil, nil, fmt.Errorf("%s is empty in the %s secrets store; run `agent-sandbox setup`", key, store.Name())
+		}
+		env = append(env, key+"="+value)
+		names = append(names, key)
+	}
+	return env, names, nil
 }
 
 // sessionEnv is the wrapper's own session env: cache presets, git settings

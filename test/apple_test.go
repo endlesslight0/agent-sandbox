@@ -157,6 +157,18 @@ func (e *appleEnv) run(dir, stdin string, args ...string) result {
 	return r
 }
 
+// cleanupProject removes the containers, volumes and project images of a
+// test project. Existing tests use appleEnv.cleanup; setup tests only have a
+// directory, so they call this with the same project-id lookup.
+func cleanupProject(t *testing.T, root string) {
+	t.Helper()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	e := &appleEnv{t: t, id: project.ComputeID(root)}
+	e.cleanup()
+}
+
 func (e *appleEnv) mustRun(dir, stdin string, args ...string) string {
 	e.t.Helper()
 	r := e.run(dir, stdin, args...)
