@@ -37,7 +37,7 @@ func TestResolveDeny(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := ResolveDeny(root, []string{".git", ".envrc", ".claude/settings.json", ".claude/hooks", ".vscode", ".idea", "notadir/x"})
+	got, err := ResolveDeny(root, []string{".git", ".envrc", ".claude/settings.json", ".claude/hooks", ".vscode", ".idea", "notadir/x"}, os.Lstat)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestResolveDeny(t *testing.T) {
 		t.Errorf("(-want +got):\n%s", diff)
 	}
 	for _, outside := range []string{"../outside", ".", "/etc/passwd"} {
-		if _, err := ResolveDeny(root, []string{outside}); err == nil {
+		if _, err := ResolveDeny(root, []string{outside}, os.Lstat); err == nil {
 			t.Errorf("ResolveDeny accepted %q outside the root", outside)
 		}
 	}
@@ -75,7 +75,7 @@ func TestResolveDenyRefusesSymlinks(t *testing.T) {
 		if err := setup(root); err != nil {
 			t.Fatal(err)
 		}
-		_, err = ResolveDeny(root, DenyList())
+		_, err = ResolveDeny(root, DenyList(), os.Lstat)
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Errorf("%s: err = %v", name, err)
 		}

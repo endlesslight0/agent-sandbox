@@ -1,10 +1,13 @@
 package mounts
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -335,13 +338,65 @@ func TestResolveDenySkipsMissingEntryThroughSymlink(t *testing.T) {
 	if err := os.Symlink(shared, filepath.Join(root, ".claude")); err != nil {
 		t.Skipf("cannot create a symlink here: %v", err)
 	}
-	if got, err := ResolveDeny(root, []string{".claude/commands/missing.md"}); err != nil || len(got) != 0 {
+	if got, err := ResolveDeny(root, []string{".claude/commands/missing.md"}, os.Lstat); err != nil || len(got) != 0 {
 		t.Errorf("missing entry through a symlink = %q, %v; want skipped", got, err)
 	}
 	if err := os.WriteFile(filepath.Join(shared, "commands", "present.md"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveDeny(root, []string{".claude/commands/present.md"}); err == nil {
+	if _, err := ResolveDeny(root, []string{".claude/commands/present.md"}, os.Lstat); err == nil {
 		t.Error("existing entry through a symlink accepted")
+	}
+}
+
+// fakeInfo is a FileInfo for the injected ResolveDeny probe.
+type fakeInfo struct{ mode fs.FileMode }
+
+func (f fakeInfo) Name() string       { return "x" }
+func (f fakeInfo) Size() int64        { return 0 }
+func (f fakeInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeInfo) Sys() any           { return nil }
+
+// ResolveDeny is pure: the host probe is injected. Under a symlinked
+// ancestor, only a genuinely missing entry (ErrNotExist/ENOTDIR) is skipped;
+// any other probe error, or an existing entry (including a dangling
+// symlink), refuses the start (spec 5.2).
+func TestResolveDenyInjectedProbeUnderSymlinkedAncestor(t *testing.T) {
+	const root = "/p"
+	for name, tc := range map[string]struct {
+		leaf     error
+		leafMode fs.FileMode
+		refuse   bool
+	}{
+		"missing":       {leaf: fs.ErrNotExist},
+		"parent file":   {leaf: syscall.ENOTDIR},
+		"permission":    {leaf: fs.ErrPermission, refuse: true},
+		"loop":          {leaf: syscall.ELOOP, refuse: true},
+		"io error":      {leaf: syscall.EIO, refuse: true},
+		"exists":        {refuse: true},
+		"dangling link": {leafMode: fs.ModeSymlink | 0o777, refuse: true},
+	} {
+		lstat := func(p string) (fs.FileInfo, error) {
+			switch p {
+			case "/p/.claude":
+				return fakeInfo{mode: fs.ModeSymlink | 0o777}, nil
+			case "/p/.claude/commands/x.md":
+				if tc.leaf != nil {
+					return nil, &fs.PathError{Op: "lstat", Path: p, Err: tc.leaf}
+				}
+				return fakeInfo{mode: tc.leafMode}, nil
+			}
+			t.Errorf("%s: unexpected probe of %s", name, p)
+			return nil, fs.ErrNotExist
+		}
+		got, err := ResolveDeny(root, []string{".claude/commands/x.md"}, lstat)
+		if tc.refuse && err == nil {
+			t.Errorf("%s: accepted (%q), want refusal", name, got)
+		}
+		if !tc.refuse && (err != nil || len(got) != 0) {
+			t.Errorf("%s: = %q, %v; want skipped", name, got, err)
+		}
 	}
 }

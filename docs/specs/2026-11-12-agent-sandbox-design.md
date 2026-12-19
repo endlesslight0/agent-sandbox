@@ -331,7 +331,9 @@ Validation:
   wrapper's pass-through and anti-telemetry key set is defined once and shared by session argv construction and
   this reserved-key check, so secrets and config env cannot shadow a wrapper value (section 3.2, 4.3).
 - `allow_case_insensitive_fs`, `secrets_store`, `keychain_prompt` and `projects_dir` are global only; setting one in
-  a project config is an error (macOS, sections 12 and 13).
+  a project config is an error (macOS, sections 12 and 13). Off macOS, `secrets_store = "keychain"` and
+  `keychain_prompt = true` are errors; `keychain_prompt = false` (the default) is accepted so a shared global config
+  loads on Linux.
 
 ### 3.2 Secrets
 
@@ -855,7 +857,10 @@ same reason.
 A deny-list path reached through a symlink (the path itself or a parent) is refused and the sandbox does not start:
 each path component is checked with `Lstat` relative to the canonical root. A bind mount follows symlinks, so
 overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside the sandbox, and the symlink itself could
-not be protected. On Apple containers, ancestor directories of nested overlays below a writable host-bind root or
+not be protected. The one exception is an entry under a symlinked parent that genuinely does not exist (`Lstat` of
+the full path reports "does not exist" or "not a directory"): it has nothing to protect and is skipped, as any
+missing entry is; a dangling entry symlink exists, and every other probe error refuses the start.
+`mounts.ResolveDeny` stays pure: the `Lstat` probe is injected (`hostfs.Lstat` on the host). On Apple containers, ancestor directories of nested overlays below a writable host-bind root or
 host-directory-backed volume are mountpoints (`_init --lock-ancestor`; spec 4.1, 12.3, 12.4), so a session cannot
 rename or unlink the parent directory to move the read-only overlay away and create a new writable file at the
 protected host path. Linux drops `CAP_SYS_ADMIN` and the podman plan adds no ancestor-lock mounts; Linux runtime
@@ -1205,6 +1210,7 @@ and `container system status` == running. agent-sandbox never starts the service
 | Case bypass | On default APFS, writing `.ENVRC` modifies the read-only-protected `.envrc` from the host or the guest; directories are safe. | The case gate and the opt-in (12.6). |
 | Network | vmnet `default` = 192.168.64.0/24, gateway/DNS 192.168.64.1; containers on one network reach each other. `network create` gives a /24 from 192.168.64.0/18 with its own bridge, gateway and DNS forwarder (`x.y.z.1`); separate networks cannot reach each other, even from a root guest that readdresses itself. | One network per sandbox; the `vmnet` nftables profile with that network's gateway. |
 | CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; the name is the default hostname. | `_init --hostname`; `nproc`; `_sessions`; client-side label filtering. |
+| Run identity | `container run --uid N --gid M` (like `exec --uid/--gid`) runs the container's process as N:M with only M as a group: `id -u`, `id -g`, `id -G` print N, M, M (verified 2026-12-19 on macOS 26.7.4, container CLI 1.8.0, with `--cap-drop ALL`). | The Go module download container (4.5, `applecontainer.GoDownloadArgs`) runs as the host uid:gid with `--uid/--gid`; `TestGoDownloadArgsApple` pins the argv. |
 | Builder | `container build` runs BuildKit in a separate builder VM (default 2 CPU / 2 GB). | The Fedora 45 base (node + agents) builds in ~150 s; no `-m` needed. |
 | Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listing reads it for stopped containers keeping only a bounded tail of the log (the marker is last, and a sandbox can flood its log), and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
 
@@ -1737,7 +1743,10 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    writes `secrets_store` with the editor in 13.5; `keychain_prompt = true` (global only) makes each Keychain read ask
    for Allow. Choosing the Keychain migrates every key already in `secrets.env`
    (Set and sha256 read-back, then remove the line; delete the file when no keys remain); choosing the file migrates
-   Keychain items back. The following steps use the selected Store.
+   Keychain items back. When the config already selects the file, setup still lists any Keychain items left in the
+   service (the stranded keys doctor warns about) and offers to move them (default yes: copy into `secrets.env`,
+   then delete the item); a key already in the file keeps the file's value and its Keychain item is named with the
+   delete command. The following steps use the selected Store.
 5. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
    stdout/stderr, extracts the token and writes it without displaying it; a hidden paste is the fallback when the host
    tool is missing or returns no token. A prefix check (`sk-ant-oat01-`) only warns.
@@ -1778,7 +1787,13 @@ write and read through the selected store, and the summary names the backend and
 undo.
 
 `claude setup-token` normally prints the token, so setup captures stdout/stderr instead of inheriting them, extracts
-the first `sk-ant-oat01-[A-Za-z0-9._-]+`, and passes it straight to `secrets.Set`. Only a success line is printed.
+the first `sk-ant-oat01-[A-Za-z0-9._-]+`, and passes it straight to `secrets.Set`. Nothing the tool prints is echoed:
+setup prints its own fixed instructions (sign in in the browser; if a code is shown, paste it and press Enter, stdin
+stays attached), the one exception is a sign-in link (an `https` URL on `claude.ai`, `claude.com` or `anthropic.com`
+or a subdomain, without user info or port, never one containing `sk-ant`) so a user whose browser did not open can
+still sign in, and then only a success line. The setup/doctor host-command runners (`claude setup-token`,
+`opencode debug paths`, sqlite3, diskutil and the verification `container` runs) use working directory `/`, never
+the process cwd, which is normally the agent-writable project.
 The capture is bounded at five minutes; the hidden paste remains for a host without `claude`, a timeout, or a failed
 capture.
 
@@ -1874,9 +1889,11 @@ verification outcome, the config goldens (create, append, replace, ambiguous), t
 the Keychain stdin/read-back/parse rules, the case-sensitivity choices (create/use/opt-in/skip, name checks and the
 exact command), the diskutil plist parser and the summary. Darwin integration tests run `setup` with fake tokens against
 an isolated `AGENT_SANDBOX_CONFIG_DIR`, then start a sandbox and assert the seeded Claude/OpenCode files. A darwin
-Keychain test uses a random `agent-sandbox-test-*` service, and an Apple integration test uses a dummy
-`ASB_TEST_KEY` in the real service, removes it, and asserts the session sees it and the container files do not
-persist it. The real interactive runs used the isolated `~/.asb-setup-demo` config.
+Keychain test uses a random `agent-sandbox-test-*` service, and an Apple integration test
+(`TestAppleSessionSecretsFromKeychain`) uses a dummy `ASB_TEST_KEY` in the real Keychain, under the service
+agent-sandbox derives for the test's isolated config dir (`agent-sandbox.<hash>`, never the user's default
+`agent-sandbox` service), asserts the session sees it, that the container files and the config dir do not persist
+it, and, after removing it, that the next session no longer sees it; cleanup removes it again. The real interactive runs used the isolated `~/.asb-setup-demo` config.
 
 Spikes on 2026-11-24 (macOS 26, Apple container 1.7.1, OpenCode v2.3.2, Claude Code 2.1.323):
 

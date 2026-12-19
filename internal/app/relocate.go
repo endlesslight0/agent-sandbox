@@ -5,11 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/hostfs"
-	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/relocate"
 	"k8c.io/agent-sandbox/internal/setup"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -84,9 +83,13 @@ func (c cloneOffer) run(ctx context.Context) (string, error) {
 		return "", err
 	}
 	next := plan.Dst
-	if rel, err := filepath.Rel(c.root, c.cwd); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		if fi, err := os.Stat(filepath.Join(plan.Dst, rel)); err == nil && fi.IsDir() {
-			next = filepath.Join(plan.Dst, rel)
+	// Compare path components, not a string prefix: "..foo" is a
+	// subdirectory, not a way out.
+	if c.cwd != c.root && fspath.Within(c.cwd, c.root) {
+		if rel, err := filepath.Rel(c.root, c.cwd); err == nil {
+			if fi, err := os.Stat(filepath.Join(plan.Dst, rel)); err == nil && fi.IsDir() {
+				next = filepath.Join(plan.Dst, rel)
+			}
 		}
 	}
 	c.prompt.Printf("From now on, run agent-sandbox in %s.", plan.Dst)
@@ -120,9 +123,12 @@ func (c cloneOffer) projectsDir() (string, error) {
 }
 
 // carryTrust approves the clone's .agent-sandbox/ only when it is identical
-// to what the user approved for the original.
+// to what the user approved for the original. Both projects are resolved
+// the way the next run resolves them (resolveProject: canonical root and
+// its ID), so a symlinked projects_dir cannot approve another project ID.
 func (c cloneOffer) carryTrust(dst string) error {
-	orig, err := trust.Evaluate(c.root, trust.NewStore(c.dataDir, project.Resolve(c.root).ID))
+	src := resolveProject(c.root)
+	orig, err := trust.Evaluate(src.Root, trust.NewStore(c.dataDir, src.ID))
 	if err != nil {
 		return err
 	}
@@ -130,7 +136,11 @@ func (c cloneOffer) carryTrust(dst string) error {
 	if orig.State != trust.Trusted {
 		return nil
 	}
-	clone, err := trust.Evaluate(dst, trust.NewStore(c.dataDir, project.Resolve(dst).ID))
+	cp := resolveProject(dst)
+	if cp.Root != canonicalHostPath(dst) {
+		return nil // dst is not the clone's git root; nothing to carry
+	}
+	clone, err := trust.Evaluate(cp.Root, trust.NewStore(c.dataDir, cp.ID))
 	if err != nil {
 		return err
 	}

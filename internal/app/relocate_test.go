@@ -237,3 +237,52 @@ func TestCloneOfferRefusesAnInsensitiveProjectsDir(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// A subdirectory whose name starts with ".." (here "..foo") is inside the
+// project: the run continues in the same subdirectory of the clone.
+func TestCloneOfferContinuesInDotDotPrefixedSubdir(t *testing.T) {
+	f := newCloneFixture(t)
+	sub := filepath.Join(f.root, "..foo")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "x"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "--", "..foo"}, {"commit", "-q", "-m", "dotdot"}} {
+		if out, err := exec.Command("git", append([]string{"-C", f.root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	o := f.offer(&answers{confirms: []bool{true}}, true, config.Config{ProjectsDir: f.projects})
+	o.cwd = sub
+	dir, err := o.run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(f.projects, "newjob", "..foo"); dir != want {
+		t.Errorf("continue in %q, want %q", dir, want)
+	}
+}
+
+// projects_dir reached through a symlink: the approval is carried to the
+// canonical clone path the next run resolves, not the symlinked spelling
+// (whose project ID differs).
+func TestCloneOfferCarriesTrustToCanonicalClonePath(t *testing.T) {
+	f := newCloneFixture(t)
+	f.approveOriginal(t)
+	link := filepath.Join(t.TempDir(), "projects-link")
+	if err := os.Symlink(f.projects, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.offer(&answers{confirms: []bool{true}}, true, config.Config{ProjectsDir: link}).run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	real := canonicalHostPath(filepath.Join(f.projects, "newjob"))
+	if got := trustState(t, f.data, real); got != trust.Trusted {
+		t.Errorf("canonical clone trust = %v, want the approval carried over", got)
+	}
+	if got := trustState(t, f.data, filepath.Join(link, "newjob")); got == trust.Trusted && project.Resolve(filepath.Join(link, "newjob")).ID != project.Resolve(real).ID {
+		t.Errorf("symlinked spelling %s was approved", filepath.Join(link, "newjob"))
+	}
+}

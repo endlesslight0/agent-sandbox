@@ -61,6 +61,8 @@ func ClaudeStep(ctx context.Context, o Options) error {
 	if look := o.LookPath; look != nil {
 		if _, err := look("claude"); err == nil {
 			o.Prompter.Printf("  Opening the browser for claude setup-token...")
+			o.Prompter.Printf("  Sign in there. If a code is shown, paste it here and press Enter.")
+			o.Prompter.Printf("  The tool's output is captured, not shown; only a sign-in link is printed.")
 			captureCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			stdout, stderr, err := o.Capture.Capture(captureCtx, "claude", "setup-token")
 			cancel()

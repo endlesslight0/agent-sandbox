@@ -220,7 +220,7 @@ OPENAI_API_KEY=sk-...
 - The file is optional. If it exists it must be a regular (not symlinked) file with mode exactly `0600`;
   otherwise agent-sandbox refuses to start and prints the `chmod` to run.
 - `secrets_store = "keychain"` (macOS only) keeps the same keys as Keychain generic-password items instead of the
-  file; `keychain_prompt = true` asks before every read. `agent-sandbox setup` imports keys from the other agent
+  file; `keychain_prompt = true` asks before every read (an error off macOS; `false` is accepted everywhere). `agent-sandbox setup` imports keys from the other agent
   CLIs into the selected store, and `doctor` shows what each store holds without printing values.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.

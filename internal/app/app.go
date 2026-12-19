@@ -66,6 +66,16 @@ func hostPaths(getenv func(string) string) (paths.Paths, error) {
 	return canonicalPaths(p), nil
 }
 
+// resolveProject is the project containing dir with its root in the one
+// canonical on-disk spelling and the ID computed from that root. Every
+// caller that keys trust or volumes by project ID uses it, so the IDs agree.
+func resolveProject(dir string) project.Project {
+	proj := project.Resolve(canonicalHostPath(dir))
+	proj.Root = canonicalHostPath(proj.Root)
+	proj.ID = project.ComputeID(proj.Root)
+	return proj
+}
+
 // resolve finds the paths and the project for the current directory.
 func resolve() (*env, error) {
 	p, err := hostPaths(os.Getenv)
@@ -81,9 +91,7 @@ func resolve() (*env, error) {
 		return nil, err
 	}
 	cwd = canonicalHostPath(cwd)
-	proj := project.Resolve(cwd)
-	proj.Root = canonicalHostPath(proj.Root)
-	proj.ID = project.ComputeID(proj.Root)
+	proj := resolveProject(cwd)
 	resolvedHome := canonicalHostPath(p.Home)
 	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(resolvedHome, ".ssh"), filepath.Join(resolvedHome, ".gnupg")}
 	protected = append(protected, hostProtectedPaths()...)

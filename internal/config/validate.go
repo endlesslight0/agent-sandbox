@@ -206,8 +206,10 @@ func (f *file) validate(path string, env Env, project bool) error {
 			bad("secrets_store", "keychain is macOS only")
 		}
 	}
-	if f.KeychainPrompt != nil && hostOS() != "darwin" {
-		bad("keychain_prompt", "is macOS only")
+	// Only the Keychain is macOS only: false (the default) is accepted
+	// everywhere so a shared global config loads on Linux.
+	if f.KeychainPrompt != nil && *f.KeychainPrompt && hostOS() != "darwin" {
+		bad("keychain_prompt", "true is macOS only (the Keychain store)")
 	}
 	if f.ProjectsDir != nil {
 		if d := *f.ProjectsDir; !filepath.IsAbs(d) || filepath.Clean(d) != d {

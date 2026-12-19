@@ -261,3 +261,22 @@ func TestValidateSecretsStoreAndProjectsDir(t *testing.T) {
 		}
 	}
 }
+
+// keychain_prompt only matters with the macOS Keychain: a shared global
+// config with keychain_prompt = false loads on Linux; only true is refused
+// off macOS (spec 13.3).
+func TestValidateKeychainPrompt(t *testing.T) {
+	if _, err := load(t, `keychain_prompt = false`, ""); err != nil {
+		t.Errorf("keychain_prompt = false: %v", err)
+	}
+	_, err := load(t, `keychain_prompt = true`, "")
+	if hostOS() == "darwin" && err != nil {
+		t.Errorf("keychain_prompt = true on macOS: %v", err)
+	}
+	if hostOS() != "darwin" && (err == nil || !strings.Contains(err.Error(), "keychain_prompt")) {
+		t.Errorf("keychain_prompt = true off macOS = %v, want refusal", err)
+	}
+	if _, err := load(t, "", `keychain_prompt = false`); err == nil || !strings.Contains(err.Error(), "global only") {
+		t.Errorf("keychain_prompt in a project config = %v, want global only", err)
+	}
+}

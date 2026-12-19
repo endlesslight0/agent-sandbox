@@ -15,7 +15,6 @@ import (
 	"k8c.io/agent-sandbox/internal/doctor"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/image"
-	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/setup"
 )
@@ -26,7 +25,7 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
 		return 1, errors.New("run `agent-sandbox setup` in a terminal")
 	}
-	p, err := paths.FromEnv(os.Getenv)
+	p, err := hostPaths(os.Getenv)
 	if err != nil {
 		return 1, err
 	}
@@ -48,7 +47,7 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 		Paths:           p,
 		Prompter:        setup.NewTerminal(os.Stdin, out),
 		Output:          setup.ExecOutput{},
-		Capture:         setup.ExecCapture{Out: out, Err: os.Stderr},
+		Capture:         setup.ExecCapture{Out: out},
 		RuntimeFailures: failures,
 		ServiceStopped:  serviceStopped,
 		StartService: func(ctx context.Context) error {

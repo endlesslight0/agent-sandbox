@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"k8c.io/agent-sandbox/internal/doctor"
+	"k8c.io/agent-sandbox/internal/setup"
 )
 
 func TestInspectSecretsKeepsModeForTheDoctorRow(t *testing.T) {
@@ -51,6 +52,30 @@ func TestInspectSecretsReadsNamesOnly(t *testing.T) {
 	for _, k := range s.Keys {
 		if strings.Contains(k, "secret-value") {
 			t.Error("inspectSecrets returned a value")
+		}
+	}
+}
+
+// Spec 13.1/13.6: the onboarding row needs every key SeedClaude writes, not
+// just hasCompletedOnboarding.
+func TestInspectSeedRequiresAllClaudeOnboardingKeys(t *testing.T) {
+	dir := t.TempDir()
+	if err := setup.SeedClaude(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if s := inspectSeed(dir); !s.ClaudeOnboarding || !s.ClaudePermissive {
+		t.Fatalf("seeded dir: %+v", s)
+	}
+	for _, partial := range []string{
+		`{"hasCompletedOnboarding": true}`,
+		`{"hasCompletedOnboarding": true, "hasSeenAutoDefaultNotice": true, "hasSeenAutoDefaultNudge": true, "hasResetAutoModeOptInForDefaultOffer": false}`,
+		`{"hasCompletedOnboarding": true, "hasSeenAutoDefaultNotice": true, "hasSeenAutoDefaultNudge": "yes", "hasResetAutoModeOptInForDefaultOffer": true}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, ".claude.json"), []byte(partial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if s := inspectSeed(dir); s.ClaudeOnboarding {
+			t.Errorf("%s: ClaudeOnboarding = true", partial)
 		}
 	}
 }

@@ -1,8 +1,10 @@
 package initd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -68,5 +70,57 @@ func TestAddSessionUser(t *testing.T) {
 				t.Errorf("passwd mode = %v, %v", fi.Mode(), err)
 			}
 		})
+	}
+}
+
+// Naming the session user is best effort: a symlinked or missing
+// /etc/passwd or /etc/group is skipped on the read as on the write, and the
+// symlink target is never touched.
+func TestAddSessionUserSkipsSymlinkedOrMissingFiles(t *testing.T) {
+	const root = "root:x:0:0:root:/root:/bin/bash\n"
+	for _, which := range []string{"passwd", "group"} {
+		t.Run("symlinked "+which, func(t *testing.T) {
+			p, g := writeEtc(t, root, "root:x:0:\n")
+			target := filepath.Join(t.TempDir(), "target")
+			if err := os.WriteFile(target, []byte("keep\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			link := p
+			if which == "group" {
+				link = g
+			}
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			if err := addSessionUser(p, g, 502, testUser, "/bin/bash"); err != nil {
+				t.Fatalf("addSessionUser = %v, want skip", err)
+			}
+			if got := readEtc(t, target); got != "keep\n" {
+				t.Errorf("symlink target changed: %q", got)
+			}
+		})
+	}
+	t.Run("missing", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := addSessionUser(filepath.Join(dir, "passwd"), filepath.Join(dir, "group"), 502, testUser, "/bin/bash"); err != nil {
+			t.Fatalf("addSessionUser = %v, want skip", err)
+		}
+	})
+}
+
+func TestSkipEtcError(t *testing.T) {
+	for _, err := range []error{syscall.ELOOP, syscall.ENOENT, syscall.EACCES, syscall.EROFS,
+		&os.PathError{Op: "open", Path: "/etc/passwd", Err: syscall.ELOOP}} {
+		if !skipEtcError(err) {
+			t.Errorf("skipEtcError(%v) = false", err)
+		}
+	}
+	for _, err := range []error{syscall.EIO, syscall.EISDIR, errors.New("x")} {
+		if skipEtcError(err) {
+			t.Errorf("skipEtcError(%v) = true", err)
+		}
 	}
 }

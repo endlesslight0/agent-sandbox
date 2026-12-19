@@ -29,8 +29,10 @@ import (
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/scan"
+	"k8c.io/agent-sandbox/internal/secrets"
 	"k8c.io/agent-sandbox/internal/trust"
 	"k8c.io/agent-sandbox/internal/volstore"
 )
@@ -2039,9 +2041,15 @@ func TestAppleSessionSecretsArePerExec(t *testing.T) {
 		t.Fatalf("second session secret = %q", got)
 	}
 
-	// The container's config and logs must not hold either value. These are
-	// the paths container 1.7.1 actually persists (the top-level logs/ and
-	// runtime-configuration.json of older assumptions do not exist).
+	assertSecretsNotPersisted(t, e, first, second)
+}
+
+// assertSecretsNotPersisted checks that the container's config and logs do
+// not hold any of values. These are the paths container 1.7.1 actually
+// persists (the top-level logs/ and runtime-configuration.json of older
+// assumptions do not exist).
+func assertSecretsNotPersisted(t *testing.T, e *appleEnv, values ...string) {
+	t.Helper()
 	name := project.ContainerName(e.id, "default")
 	root := filepath.Join(os.Getenv("HOME"), "Library", "Application Support", "com.apple.container")
 	containerDir := filepath.Join(root, "containers", name)
@@ -2057,11 +2065,64 @@ func TestAppleSessionSecretsArePerExec(t *testing.T) {
 		}
 	}
 	for _, path := range []string{containerDir, stateFile} {
-		for _, value := range []string{first, second} {
+		for _, value := range values {
 			for _, found := range filesContaining(path, value) {
 				t.Errorf("secret persisted in %s", found)
 			}
 		}
+	}
+}
+
+// Spec 13.7: with secrets_store = "keychain", a dummy ASB_TEST_KEY in the
+// real Keychain (the service agent-sandbox derives for this isolated config
+// dir, never the user's default one) reaches the session through the exec
+// environment, is not persisted in the container's files or a secrets.env,
+// and a removed item is gone from the next session.
+func TestAppleSessionSecretsFromKeychain(t *testing.T) {
+	if _, err := os.Stat(secrets.SecurityPath); err != nil {
+		t.Skip(secrets.SecurityPath + " is not available")
+	}
+	root, err := os.MkdirTemp(os.Getenv("HOME"), ".asb-it-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root, err = filepath.EvalSymlinks(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	e := newAppleProjectAt(t, root, openAppleConfig+"secrets_store = \"keychain\"\n")
+	cfgDir := filepath.Join(e.cfgHome, "agent-sandbox")
+	service := secrets.ServiceFor(paths.Paths{ConfigDir: cfgDir, Home: os.Getenv("HOME")})
+	if service == "agent-sandbox" {
+		t.Fatalf("isolated config dir %s maps to the default Keychain service", cfgDir)
+	}
+	store := secrets.NewKeychainStore(secrets.ExecRunner{}, service)
+	const key = "ASB_TEST_KEY"
+	value := fmt.Sprintf("asb-keychain-dummy-%d", time.Now().UnixNano())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = store.Remove(c, key)
+	})
+	if err := store.Set(ctx, key, value); err != nil {
+		t.Fatalf("setting the dummy Keychain item: %v", err)
+	}
+
+	if got := e.mustRun(e.root, "", "--", "sh", "-c", `printf %s "$`+key+`"`); got != value {
+		t.Fatalf("session %s = %q, want the Keychain value", key, got)
+	}
+	if _, err := os.Lstat(filepath.Join(cfgDir, "secrets.env")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("secrets.env exists with the Keychain store: %v", err)
+	}
+	assertSecretsNotPersisted(t, e, value)
+
+	if err := store.Remove(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.mustRun(e.root, "", "--", "sh", "-c", `printf %s "${`+key+`-unset}"`); got != "unset" {
+		t.Errorf("removed Keychain item still in the next session: %q", got)
 	}
 }
 

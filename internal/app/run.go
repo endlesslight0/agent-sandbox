@@ -271,7 +271,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	denyPresent, err := mounts.ResolveDeny(tree, deny)
+	denyPresent, err := mounts.ResolveDeny(tree, deny, hostfs.Lstat)
 	if err != nil {
 		return 1, err
 	}

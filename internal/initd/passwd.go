@@ -59,10 +59,24 @@ func addSessionUser(passwd, group string, uid int, u SessionUser, shell string) 
 	return nil
 }
 
+// skipEtcError reports whether err from reading or writing /etc/passwd or
+// /etc/group means "leave the file alone": a symlink (ELOOP from
+// O_NOFOLLOW), a missing file, or one that cannot be read or written.
+// Naming the user is best effort and must not fail a start that worked
+// before; any other error still fails _init.
+func skipEtcError(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EROFS)
+}
+
 // freeName returns name if id has no entry yet and no other id owns the name,
-// name-<id> if another id does, and "" when id is already listed.
+// name-<id> if another id does, and "" when id is already listed or the file
+// is skipped (skipEtcError).
 func freeName(path, name string, id int) (string, error) {
 	b, err := readNoFollow(path)
+	if skipEtcError(err) {
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -100,11 +114,13 @@ func readNoFollow(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// appendEntry appends line to an /etc/passwd-style file. A symlinked or
-// read-only file is skipped: naming the user is best effort and must not
-// fail a start that worked before.
+// appendEntry appends line to an /etc/passwd-style file. A symlinked,
+// missing, unreadable or read-only file is skipped (skipEtcError).
 func appendEntry(path, line string) error {
 	b, err := readNoFollow(path)
+	if skipEtcError(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -112,7 +128,7 @@ func appendEntry(path, line string) error {
 		line = "\n" + line
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
-	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) {
+	if skipEtcError(err) {
 		return nil
 	}
 	if err != nil {

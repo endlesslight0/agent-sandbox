@@ -2,6 +2,9 @@ package setup
 
 import (
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 
 	"k8c.io/agent-sandbox/internal/secrets"
 )
@@ -71,6 +74,8 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 					return nil, "", err
 				}
 			}
+		} else if err := migrateStrandedKeychain(ctx, o, file); err != nil {
+			return nil, "", err
 		}
 		o.Summary.Add("Secrets backend: file ("+o.Paths.SecretsFile()+")",
 			"edit secrets.env, or run setup and choose the Keychain")
@@ -117,4 +122,70 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	o.Summary.Add("Secrets backend: macOS Keychain (service "+o.KeychainService+")",
 		"run `security delete-generic-password -s "+o.KeychainService+" -a <NAME>` for each key, or choose the file store")
 	return keychain, "keychain", nil
+}
+
+// migrateStrandedKeychain runs when the file store is chosen and the config
+// already selects it: Keychain items left in the service (the state doctor
+// warns about) are offered for a move into secrets.env, copied first and
+// removed from the Keychain only after the file write. A key already in the
+// file keeps the file's value; its Keychain item is named with the delete
+// command and left alone. Values are never printed.
+func migrateStrandedKeychain(ctx context.Context, o Options, file secrets.FileStore) error {
+	if o.Keychain == nil {
+		return nil
+	}
+	kc, err := o.Keychain(o.KeychainPrompt)
+	if err != nil {
+		// Optional migration: a locked or unavailable Keychain must not fail
+		// choosing the file store.
+		o.Prompter.Printf("  ! could not open the macOS Keychain: %v", err)
+		return nil
+	}
+	keys, err := kc.Keys(ctx)
+	if err != nil {
+		o.Prompter.Printf("  ! could not list Keychain items (service %s): %v", o.KeychainService, err)
+		return nil
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	fileKeys, err := file.Keys(ctx)
+	if err != nil {
+		return err
+	}
+	var move, both []string
+	for _, key := range keys {
+		if slices.Contains(fileKeys, key) {
+			both = append(both, key)
+		} else {
+			move = append(move, key)
+		}
+	}
+	o.Prompter.Printf("  the macOS Keychain (service %s) still has: %s", o.KeychainService, strings.Join(keys, ", "))
+	for _, key := range both {
+		o.Prompter.Printf("  %s is also in secrets.env; keeping the file's value. Remove the Keychain copy with `security delete-generic-password -s %s -a %s`",
+			key, o.KeychainService, key)
+	}
+	if len(move) == 0 {
+		return nil
+	}
+	ok, err := o.Prompter.Confirm(fmt.Sprintf("Move %s from the Keychain to secrets.env?", strings.Join(move, ", ")), true)
+	if err != nil || !ok {
+		return err
+	}
+	for _, key := range move {
+		value, err := kc.Get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if err := file.Set(ctx, key, value); err != nil {
+			return err
+		}
+		if err := kc.Remove(ctx, key); err != nil {
+			return err
+		}
+		o.Prompter.Printf("  moved %s to %s (mode 0600)", key, o.Paths.SecretsFile())
+		o.Summary.Add("Moved "+key+" from the Keychain to "+o.Paths.SecretsFile(), keyUndo(o, key))
+	}
+	return nil
 }

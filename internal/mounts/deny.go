@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -54,12 +53,25 @@ func DenyList(extra ...[]string) []string {
 	return out
 }
 
+// LstatFunc is the host probe ResolveDeny uses: os.Lstat semantics (the
+// final component is not followed). The package stays pure; callers inject
+// hostfs.Lstat, tests a fake.
+type LstatFunc func(path string) (fs.FileInfo, error)
+
+// missing reports whether err from an Lstat means the path genuinely does
+// not exist (absent, or a parent is not a directory). Every other error is
+// not proof of absence.
+func missing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
 // ResolveDeny returns the entries of deny that exist under root. It refuses
 // entries reached through a symlink: a bind mount follows symlinks, so
 // overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside
-// the sandbox, and the symlink itself could not be protected. Each component
-// is checked with Lstat; callers pass the canonical real project tree.
-func ResolveDeny(root string, deny []string) ([]string, error) {
+// the sandbox, and the symlink itself could not be protected (spec 5.2).
+// Each component is checked with lstat; callers pass the canonical real
+// project tree.
+func ResolveDeny(root string, deny []string, lstat LstatFunc) ([]string, error) {
 	root = filepath.Clean(root)
 	var present []string
 	for _, rel := range deny {
@@ -75,13 +87,13 @@ func ResolveDeny(root string, deny []string) ([]string, error) {
 				continue
 			}
 			next := filepath.Join(cur, comp)
-			fi, err := os.Lstat(next)
+			fi, err := lstat(next)
 			switch {
-			case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			case missing(err):
 				presentEntry = false
 			case err != nil:
 				return nil, err
-			case fi.Mode()&os.ModeSymlink != 0:
+			case fi.Mode()&fs.ModeSymlink != 0:
 				viaSymlink = next
 				presentEntry = false
 			}
@@ -91,12 +103,14 @@ func ResolveDeny(root string, deny []string) ([]string, error) {
 			cur = next
 		}
 		if viaSymlink != "" {
-			// The entry itself being a symlink is always refused. For a
-			// symlinked ancestor, only an entry that is actually there is:
-			// a missing deny entry has nothing to protect, as before this
-			// walk (a shared .claude/.vscode may lack some).
+			// The entry itself being a symlink is always refused. Under a
+			// symlinked ancestor only a genuinely missing entry is skipped
+			// (a shared .claude/.vscode may lack some): lstat of the full
+			// path follows the ancestor but not the entry, so a dangling
+			// entry symlink is present, and any error other than "does not
+			// exist" is not proof of absence and refuses the start.
 			if viaSymlink != filepath.Join(root, clean) {
-				if _, err := os.Stat(filepath.Join(root, clean)); err != nil {
+				if _, err := lstat(filepath.Join(root, clean)); missing(err) {
 					continue
 				}
 			}

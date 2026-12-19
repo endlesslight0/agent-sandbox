@@ -30,7 +30,7 @@ import (
 // Doctor runs the read-only first-time setup checks and prints the table.
 // It returns the exit code: 0 when no check fails, 1 when one does.
 func Doctor(ctx context.Context, out io.Writer) (int, error) {
-	p, err := paths.FromEnv(os.Getenv)
+	p, err := hostPaths(os.Getenv)
 	if err != nil {
 		return 1, err
 	}
@@ -244,8 +244,11 @@ func inspectSeed(dir string) doctor.Seed {
 	if b, err := os.ReadFile(filepath.Join(dir, ".claude.json")); err == nil {
 		_ = json.Unmarshal(b, &claude)
 	}
-	if v, _ := claude["hasCompletedOnboarding"].(bool); v {
-		s.ClaudeOnboarding = true
+	s.ClaudeOnboarding = claude != nil
+	for _, k := range setup.ClaudeOnboardingKeys {
+		if v, _ := claude[k].(bool); !v {
+			s.ClaudeOnboarding = false
+		}
 	}
 	var settings struct {
 		Permissions struct {

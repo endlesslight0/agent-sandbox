@@ -152,3 +152,63 @@ func TestStoreStepKeychainDeclinedKeepsFile(t *testing.T) {
 		t.Errorf("file keys = %q", keys)
 	}
 }
+
+// Choosing the file store while the config already says file still offers
+// to move stranded Keychain items (the state doctor warns about) into
+// secrets.env. A key already in the file keeps the file's value and its
+// Keychain item is left for the user.
+func TestStoreStepFileMigratesStrandedKeychainKeys(t *testing.T) {
+	for _, accept := range []bool{true, false} {
+		p := testPaths(t)
+		if err := secrets.Set(p.SecretsFile(), "OPENCODE_API_KEY", "oc-file-value"); err != nil {
+			t.Fatal(err)
+		}
+		kc := &fakeStore{name: "keychain"}
+		ctx := context.Background()
+		_ = kc.Set(ctx, "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-stranded")
+		_ = kc.Set(ctx, "OPENCODE_API_KEY", "oc-keychain-value")
+		pr := &fakePrompter{choices: []int{1}, confirms: []bool{accept}}
+		s := &Summary{}
+		store, kind, err := StoreStep(ctx, Options{
+			Paths: p, Prompter: pr, Summary: s,
+			Keychain: func(bool) (secrets.Store, error) { return kc, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind != "file" || store.Name() != "file" {
+			t.Errorf("accept=%v: store = %v %q", accept, store, kind)
+		}
+		if len(pr.confirmQuestions) != 1 || !strings.Contains(pr.confirmQuestions[0], "Keychain") {
+			t.Errorf("accept=%v: confirms = %q", accept, pr.confirmQuestions)
+		}
+		file := secrets.FileStore{Path: p.SecretsFile()}
+		claude, _ := file.Get(ctx, "CLAUDE_CODE_OAUTH_TOKEN")
+		oc, _ := file.Get(ctx, "OPENCODE_API_KEY")
+		if oc != "oc-file-value" {
+			t.Errorf("accept=%v: file value replaced: %q", accept, oc)
+		}
+		if accept {
+			if claude != "sk-ant-oat01-stranded" {
+				t.Errorf("stranded key not migrated: %q", claude)
+			}
+			if _, ok := kc.values["CLAUDE_CODE_OAUTH_TOKEN"]; ok {
+				t.Error("migrated Keychain item not removed")
+			}
+			if kc.values["OPENCODE_API_KEY"] != "oc-keychain-value" {
+				t.Error("conflicting Keychain item removed")
+			}
+			if !strings.Contains(pr.out.String(), "OPENCODE_API_KEY") {
+				t.Errorf("conflict not named: %q", pr.out.String())
+			}
+		} else if claude != "" || kc.sets != 2 || kc.removes != 0 {
+			t.Errorf("declined migration changed stores: file=%q kc=%+v", claude, kc)
+		}
+		if strings.Contains(pr.out.String(), "stranded") || strings.Contains(s.Render(), "stranded") {
+			t.Error("a value was printed")
+		}
+		if b, _ := os.ReadFile(p.GlobalConfig()); strings.Contains(string(b), "secrets_store") {
+			t.Errorf("accept=%v: config written: %s", accept, b)
+		}
+	}
+}
