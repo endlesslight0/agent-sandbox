@@ -156,8 +156,8 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 		}
 		attempt++
 		switch {
-		case strings.HasPrefix(name, "."):
-			o.Prompter.Printf("  A volume name cannot start with '.'; try again.")
+		case strings.HasPrefix(name, "."), strings.HasPrefix(name, "-"):
+			o.Prompter.Printf("  A volume name cannot start with '.' or '-'; try again.")
 			continue
 		case strings.ContainsAny(name, "/:\n"):
 			o.Prompter.Printf("  A volume name cannot contain '/', ':' or a newline; try again.")

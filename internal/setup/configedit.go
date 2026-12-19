@@ -238,9 +238,15 @@ func singleLineValue(v string) bool {
 	}
 	depth := 0
 	var quote rune
-	for i, r := range v {
+	escaped := false
+	for _, r := range v {
 		if quote != 0 {
-			if quote == '"' && r == '\\' && i+1 < len(v) {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if quote == '"' && r == '\\' {
+				escaped = true
 				continue
 			}
 			if r == quote {

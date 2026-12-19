@@ -1,6 +1,8 @@
 package mounts
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -317,5 +319,29 @@ func TestOverlayAncestorsSkipsNamedVolume(t *testing.T) {
 	}
 	if got := OverlayAncestors(p.Mounts); len(got) != 0 {
 		t.Errorf("OverlayAncestors = %q, want none for runtime named-volume provider", got)
+	}
+}
+
+// A deny entry that does not exist through a symlinked ancestor is skipped
+// like any missing entry; an existing one is still refused.
+func TestResolveDenySkipsMissingEntryThroughSymlink(t *testing.T) {
+	base := t.TempDir()
+	root, shared := filepath.Join(base, "proj"), filepath.Join(base, "shared")
+	for _, d := range []string{root, filepath.Join(shared, "commands")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(shared, filepath.Join(root, ".claude")); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+	if got, err := ResolveDeny(root, []string{".claude/commands/missing.md"}); err != nil || len(got) != 0 {
+		t.Errorf("missing entry through a symlink = %q, %v; want skipped", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(shared, "commands", "present.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveDeny(root, []string{".claude/commands/present.md"}); err == nil {
+		t.Error("existing entry through a symlink accepted")
 	}
 }

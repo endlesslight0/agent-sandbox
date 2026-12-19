@@ -69,6 +69,7 @@ func ResolveDeny(root string, deny []string) ([]string, error) {
 		}
 		cur := root
 		presentEntry := true
+		viaSymlink := ""
 		for _, comp := range strings.Split(filepath.ToSlash(clean), "/") {
 			if comp == "" || comp == "." {
 				continue
@@ -81,12 +82,25 @@ func ResolveDeny(root string, deny []string) ([]string, error) {
 			case err != nil:
 				return nil, err
 			case fi.Mode()&os.ModeSymlink != 0:
-				return nil, fmt.Errorf("%s is a symlink or lies under one; agent-sandbox cannot protect it read-only. Replace the symlink with a regular file or directory", next)
+				viaSymlink = next
+				presentEntry = false
 			}
 			if !presentEntry {
 				break
 			}
 			cur = next
+		}
+		if viaSymlink != "" {
+			// The entry itself being a symlink is always refused. For a
+			// symlinked ancestor, only an entry that is actually there is:
+			// a missing deny entry has nothing to protect, as before this
+			// walk (a shared .claude/.vscode may lack some).
+			if viaSymlink != filepath.Join(root, clean) {
+				if _, err := os.Stat(filepath.Join(root, clean)); err != nil {
+					continue
+				}
+			}
+			return nil, fmt.Errorf("%s is a symlink or lies under one; agent-sandbox cannot protect it read-only. Replace the symlink with a regular file or directory", viaSymlink)
 		}
 		if presentEntry {
 			present = append(present, clean)

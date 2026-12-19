@@ -6,6 +6,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 // VolumeLister lists the runtime's volumes. engine.Engine implements it.
@@ -14,24 +15,37 @@ type VolumeLister interface {
 }
 
 // ExistingProjectVolumes returns the project roots that already have a home
-// volume, sorted. Only labels are read.
-func ExistingProjectVolumes(ctx context.Context, l VolumeLister) ([]string, error) {
-	if l == nil {
-		return nil, nil
-	}
-	vols, err := l.ListVolumes(ctx, labels.Owned())
-	if err != nil {
-		return nil, err
-	}
+// volume, sorted: runtime named volumes (podman) plus host-directory-backed
+// ones (Apple container, spec 3.5). Only labels and metadata are read.
+func ExistingProjectVolumes(ctx context.Context, l VolumeLister, dataDir string) ([]string, error) {
 	seen := map[string]bool{}
 	var roots []string
-	for _, v := range vols {
-		root := v.Labels[labels.Project]
+	add := func(root string) {
 		if root == "" || seen[root] {
-			continue
+			return
 		}
 		seen[root] = true
 		roots = append(roots, root)
+	}
+	if l != nil {
+		vols, err := l.ListVolumes(ctx, labels.Owned())
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range vols {
+			add(v.Labels[labels.Project])
+		}
+	}
+	if dataDir != "" {
+		entries, err := volstore.List(volstore.Root(dataDir))
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range entries {
+			if v.Home {
+				add(v.Project)
+			}
+		}
 	}
 	sort.Strings(roots)
 	return roots, nil
@@ -40,7 +54,7 @@ func ExistingProjectVolumes(ctx context.Context, l VolumeLister) ([]string, erro
 // VolumesStep is setup step 9 (spec 13.2): warn that the new home seed reaches only new
 // volumes, and print the prune command. It never prunes anything itself.
 func VolumesStep(ctx context.Context, o Options) error {
-	roots, err := ExistingProjectVolumes(ctx, o.Volumes)
+	roots, err := ExistingProjectVolumes(ctx, o.Volumes, o.Paths.DataDir)
 	if err != nil {
 		o.Prompter.Printf("  ! couldn't list existing sandbox volumes: %v", err)
 		return nil

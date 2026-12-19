@@ -3,6 +3,7 @@ package setup
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -28,7 +29,7 @@ func TestExistingProjectVolumes(t *testing.T) {
 		{Name: "asb-a-cache", Labels: map[string]string{labels.Project: "/a"}},
 		{Name: "asb-x-home", Labels: map[string]string{}},
 	}}
-	roots, err := ExistingProjectVolumes(context.Background(), v)
+	roots, err := ExistingProjectVolumes(context.Background(), v, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,6 +43,10 @@ func TestExistingProjectVolumes(t *testing.T) {
 
 func TestVolumesStepWarnsOnlyForExistingHomes(t *testing.T) {
 	p := testPaths(t)
+	// Production paths are canonical; the volume store refuses a symlinked ancestor.
+	if real, err := filepath.EvalSymlinks(filepath.Dir(p.DataDir)); err == nil {
+		p.DataDir = filepath.Join(real, filepath.Base(p.DataDir))
+	}
 	pr := &fakePrompter{}
 	v := &fakeVolumes{vols: []engine.Volume{
 		{Name: "asb-a-home", Labels: map[string]string{labels.Project: "/Users/me/work/a"}},

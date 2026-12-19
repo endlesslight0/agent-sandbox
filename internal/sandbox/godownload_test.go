@@ -1,6 +1,9 @@
 package sandbox
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -47,5 +50,28 @@ func TestGoDownloadArgsPodman(t *testing.T) {
 		if strings.Contains(strings.ReplaceAll(got, "/home/me/proj", ""), bad) {
 			t.Errorf("args contain %q:\n%s", bad, got)
 		}
+	}
+}
+
+// A workspace is downloaded from a writable copy with absolute use paths:
+// go writes go.work.sum next to go.work, and the tree is read-only.
+func TestGoDownloadWorkspaceUsesWritableCopy(t *testing.T) {
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, "go.work"), []byte("go 1.27\n\nuse ./m\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte("#!/bin/sh\ncat \"$GOWORK\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", GoDownloadCommand[2])
+	cmd.Dir = tree
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("workspace prefetch: %v: %s", err, out)
+	}
+	if !strings.Contains(string(out), filepath.Join(tree, "m")) {
+		t.Errorf("GOWORK copy = %q, want the absolute use path under %s", out, tree)
 	}
 }

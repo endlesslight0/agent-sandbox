@@ -223,7 +223,8 @@ func Run(_ context.Context, p Probes) []Check {
 		missing = append(missing, "opencode (see opencode.ai)")
 	}
 	if len(missing) > 0 {
-		add("host agents", Warn, "missing: "+strings.Join(missing, ", "), "install the missing host agents (`brew install claude-code`, see opencode.ai)")
+		// Informational: a host agent is convenient, not required.
+		add("host agents", OK, "missing (optional): "+strings.Join(missing, ", "), "")
 	} else {
 		add("host agents", OK, "claude and opencode found", "")
 	}

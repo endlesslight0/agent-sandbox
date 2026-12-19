@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -161,10 +162,14 @@ func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 	}
 	got, err := s.Get(ctx, name)
 	if err != nil {
-		return fmt.Errorf("the Keychain did not store %s; the item may now be wrong; run `agent-sandbox setup` again: %w", name, err)
+		// A half-written item must not stay: the next run would read it
+		// without any read-back (spec 13.3).
+		rerr := s.Remove(ctx, name)
+		return errors.Join(fmt.Errorf("the Keychain did not store %s; removed it, run `agent-sandbox setup` again: %w", name, err), rerr)
 	}
 	if sha256.Sum256([]byte(got)) != sha256.Sum256([]byte(value)) {
-		return fmt.Errorf("the Keychain stored %s incorrectly; the item is wrong; run `agent-sandbox setup` again", name)
+		rerr := s.Remove(ctx, name)
+		return errors.Join(fmt.Errorf("the Keychain stored %s incorrectly; removed it, run `agent-sandbox setup` again", name), rerr)
 	}
 	return nil
 }

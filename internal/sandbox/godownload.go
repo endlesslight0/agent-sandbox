@@ -57,8 +57,12 @@ func GoDownloadEnv() []string {
 // for a module it works on copies in /tmp (-modfile also moves go.sum there);
 // relative replace paths still resolve against the tree. A go.work
 // workspace is downloaded as it is.
+// In workspace mode go writes go.work.sum next to go.work, which the
+// read-only tree refuses: it gets a writable copy with absolute use paths.
 var GoDownloadCommand = []string{"sh", "-c",
-	`if [ -f go.mod ] && [ ! -f go.work ]; then cp go.mod /tmp/asb.mod && { [ ! -f go.sum ] || cp go.sum /tmp/asb.sum; } && exec go mod download -modfile=/tmp/asb.mod; fi; exec go mod download`}
+	`if [ -f go.mod ] && [ ! -f go.work ]; then cp go.mod /tmp/asb.mod && { [ ! -f go.sum ] || cp go.sum /tmp/asb.sum; } && exec go mod download -modfile=/tmp/asb.mod; fi
+if [ -f go.work ]; then w=$(mktemp); sed -e "s#^\([[:space:]]*use[[:space:]]*\)\./#\1$PWD/#" -e "s#^\([[:space:]]*\)\./#\1$PWD/#" go.work > "$w"; { [ ! -f go.work.sum ] || cp go.work.sum "$w.sum"; }; export GOWORK="$w"; fi
+exec go mod download`}
 
 // GoDownloadArgs is the podman argv for the download container.
 func GoDownloadArgs(in GoDownload) []string {

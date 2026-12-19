@@ -71,7 +71,7 @@ func TestRunProblems(t *testing.T) {
 		"no secrets":        {func(p *Probes) { p.Secrets = Secrets{} }, "secrets.env", Warn, "agent-sandbox setup", "not found"},
 		"bad secrets mode":  {func(p *Probes) { p.Secrets.Present = true; p.Secrets.Mode = 0o644 }, "secrets.env", Warn, "chmod 600", "0644"},
 		"no credentials":    {func(p *Probes) { p.Secrets.Keys = []string{"OTHER"} }, "agent credentials", Warn, "agent-sandbox setup", "none"},
-		"no host claude":    {func(p *Probes) { p.HostClaude = "" }, "host agents", Warn, "claude-code", "claude"},
+		"no host claude":    {func(p *Probes) { p.HostClaude = "" }, "host agents", OK, "", "claude"},
 		"no base image":     {func(p *Probes) { p.BaseImage = false }, "base image", Warn, "agent-sandbox build", "not built"},
 		"case-insensitive":  {func(p *Probes) { p.Project.CaseSensitive = false; p.CaseSensitiveVolumes = nil }, "project filesystem", Warn, "agent-sandbox setup", "case-insensitive"},
 		"case-insensitive, projects_dir": {func(p *Probes) { p.Project.CaseSensitive = false; p.Project.ProjectsDir = "/Volumes/Code" }, "project filesystem", Warn,

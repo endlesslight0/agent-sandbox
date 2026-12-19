@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
@@ -84,16 +83,14 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 		pr.Project.CaseErr = err
 	}
 
-	if ims, err := e.ListImages(ctx); err == nil {
-		for _, im := range ims {
-			for _, tag := range im.RepoTags {
-				if strings.HasPrefix(tag, image.BaseRepo+":") {
-					pr.BaseImage = true
-				}
-			}
-		}
-	} else {
+	// The current tag only: an old tag left by an upgrade is not the image a
+	// run would use (setup checks the same one).
+	if tag, err := image.BaseTagFor(cfg.Base, p.BaseOverrideDir()); err != nil {
 		pr.BaseImageErr = err
+	} else if ok, err := e.ImageExists(ctx, tag); err != nil {
+		pr.BaseImageErr = err
+	} else {
+		pr.BaseImage = ok
 	}
 
 	checks := doctor.Run(ctx, pr)

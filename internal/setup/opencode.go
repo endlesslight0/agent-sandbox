@@ -218,15 +218,16 @@ func openCodePaths(ctx context.Context, o Options) (openCodeStorePaths, error) {
 func parseOpenCodePaths(out []byte) openCodeStorePaths {
 	var p openCodeStorePaths
 	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
 			continue
 		}
-		switch f[0] {
+		value = strings.TrimSpace(value)
+		switch key {
 		case "data":
-			p.data = f[1]
+			p.data = value
 		case "db":
-			p.db = f[1]
+			p.db = value
 		}
 	}
 	return p

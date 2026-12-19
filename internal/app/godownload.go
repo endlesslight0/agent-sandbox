@@ -125,7 +125,9 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			projectDir := filepath.Join(volstore.Root(e.paths.DataDir), e.proj.ID)
 			exists, err = volstore.Complete(projectDir, "go-mod")
 			if err != nil {
-				return nil, err
+				// Best effort: the session still starts (spec 4.5).
+				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
+				return nil, nil
 			}
 			volumeSource = m.Src
 		case m.Volume:
@@ -154,7 +156,8 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			// sandboxes: do not write it under a running session.
 			cs, err := e.pm.ListContainers(ctx, map[string]string{labels.ProjectID: e.proj.ID})
 			if err != nil {
-				return err
+				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
+				return nil
 			}
 			for _, c := range cs {
 				if c.State == "running" {
@@ -172,6 +175,9 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			fmt.Fprintf(os.Stderr, "agent-sandbox: downloading Go modules failed; the session starts anyway, and builds that need them will fail: %v\n", err)
 			return nil
 		}
-		return recordGoDownload(stamp, hash)
+		if err := recordGoDownload(stamp, hash); err != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: recording the Go module download: %v\n", err)
+		}
+		return nil
 	}, nil
 }

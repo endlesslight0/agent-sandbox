@@ -98,6 +98,24 @@ func BaseTag(contextDir string) (string, error) {
 	return BaseRepo + ":" + h[:16], nil
 }
 
+// BaseTagFor returns the tag EnsureBase would build for base, without
+// staging the context: the override directory's hash when it exists, else the
+// embedded Containerfile's. Read-only callers (doctor) use it.
+func BaseTagFor(base, overrideRoot string) (string, error) {
+	overrideDir := filepath.Join(overrideRoot, Distro(base))
+	if _, err := os.Stat(filepath.Join(overrideDir, "Containerfile")); err == nil {
+		return BaseTag(overrideDir)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	embedded, err := EmbeddedContainerfile(base)
+	if err != nil {
+		return "", err
+	}
+	h := treehash.File("Containerfile", embedded, 0o644)
+	return BaseRepo + ":" + h[:16], nil
+}
+
 // EnsureBase returns the tag of the base image base (config key base),
 // building the image if it is missing or force is set. Builds run under a lock in workDir, so parallel
 // invocations build once. Build output goes to out.

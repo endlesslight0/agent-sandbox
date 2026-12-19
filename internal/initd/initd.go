@@ -143,15 +143,15 @@ func (o Options) Validate() error {
 			return fmt.Errorf("--ro-runtime %q: want a clean absolute directory path other than /", p)
 		}
 	}
+	if o.User != (SessionUser{}) {
+		if err := o.User.Validate(); err != nil {
+			return err
+		}
+	}
 	switch {
 	case o.Profile == "vmnet":
 		if a, err := netip.ParseAddr(o.VmnetGateway); err != nil || !a.Is4() {
 			return fmt.Errorf("--vmnet-gateway %q: the vmnet profile needs the network's IPv4 gateway", o.VmnetGateway)
-		}
-		if o.User != (SessionUser{}) {
-			if err := o.User.Validate(); err != nil {
-				return err
-			}
 		}
 	case o.VmnetGateway != "":
 		return fmt.Errorf("--vmnet-gateway is only for the vmnet profile")

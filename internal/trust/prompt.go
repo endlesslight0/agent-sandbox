@@ -72,6 +72,7 @@ func (c *Check) Summary() string {
 			}
 			if ds := config.CacheDomains(names); len(ds) > 0 {
 				fmt.Fprintf(&b, "  caches = [%s]: allowlist mode also allows %s\n", quoteJoin(names), strings.Join(ds, ", "))
+				shown = true
 			}
 		}
 		if !shown {

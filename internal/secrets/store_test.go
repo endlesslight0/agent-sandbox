@@ -78,20 +78,24 @@ func TestKeychainSetSendsValueTwiceAndHidesIt(t *testing.T) {
 	}
 }
 
-func TestKeychainSetMismatchLeavesItemAndReports(t *testing.T) {
+func TestKeychainSetMismatchRemovesItemAndReports(t *testing.T) {
 	f := &fakeKeychain{value: "different"}
 	s := NewKeychainStore(f, defaultKeychainService)
 	err := s.Set(context.Background(), "A", "sekret-value")
-	if err == nil || !strings.Contains(err.Error(), "wrong") || !strings.Contains(err.Error(), "setup") {
+	if err == nil || !strings.Contains(err.Error(), "incorrectly") || !strings.Contains(err.Error(), "setup") {
 		t.Fatalf("err = %v", err)
 	}
 	if strings.Contains(err.Error(), "sekret-value") {
 		t.Error("error contains the value")
 	}
+	deleted := false
 	for _, call := range f.calls {
 		if len(call) > 1 && call[1] == "delete-generic-password" {
-			t.Errorf("mismatch deleted the item: %q", f.calls)
+			deleted = true
 		}
+	}
+	if !deleted {
+		t.Errorf("mismatch kept the corrupt item: %q", f.calls)
 	}
 }
 

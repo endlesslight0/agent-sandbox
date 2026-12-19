@@ -59,3 +59,13 @@ func Dir(root string) (string, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
+
+// File returns the hash Dir would return for a directory holding one regular
+// file called name, so callers can hash an in-memory tree.
+func File(name string, content []byte, mode fs.FileMode) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%o\x00", name, uint32(mode))
+	fmt.Fprintf(h, "%d\x00", len(content))
+	h.Write(content)
+	return hex.EncodeToString(h.Sum(nil))
+}
