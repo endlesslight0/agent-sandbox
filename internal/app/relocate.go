@@ -120,7 +120,11 @@ func (c cloneOffer) projectsDir() (string, error) {
 		return "", nil
 	}
 	vols, err := c.volumes()
-	if err != nil || len(vols) == 0 {
+	if err != nil {
+		// The case gate would refuse anyway; say why no clone is offered.
+		return "", fmt.Errorf("%s is on a case-insensitive filesystem, and looking for a case-sensitive volume to clone it to failed: %w (set projects_dir, or allow_case_insensitive_fs = true, in the global config)", c.root, err)
+	}
+	if len(vols) == 0 {
 		return "", nil
 	}
 	if len(vols) == 1 {

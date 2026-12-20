@@ -125,7 +125,11 @@ type ExecSpec struct {
 	Args []string
 }
 
-// Engine is the container runtime agent-sandbox drives (spec 3.1).
+// Engine is the container runtime agent-sandbox drives (spec 3.1): what
+// every backend implements. A capability only one backend has is an
+// optional interface the caller asserts (VolumeInitializer for podman's
+// runtime named volumes; Networker and VolumeMigrator for Apple container),
+// so neither backend carries a refusing or no-op stub for the other's.
 type Engine interface {
 	Name() string
 	// RetriesExecOn125 reports whether container exec exit code 125 means the
@@ -151,47 +155,10 @@ type Engine interface {
 	Build(ctx context.Context, stdio Stdio, spec BuildSpec) error
 
 	VolumeExists(ctx context.Context, name string) (bool, error)
-	// InitVolume makes sure a volume is initialized for the session user:
-	// the marker is written last, after the seed (if seedDir is not "") is
-	// copied and ownership fixed. An already-initialized volume (marker
-	// present) is left untouched: podman checks the marker on the host
-	// mountpoint and starts no container. Apple container has no runtime named
-	// volumes (home and cache state are host directories), so it refuses. existing reports that the
-	// volume already existed before this start, so its seed is not copied and
-	// the initializer only restores the marker without recursively changing
-	// ownership of existing files; any non-regular marker entry (including
-	// non-empty read-only marker directories) is removed/replaced without
-	// following symlinks before the regular marker is written last. Any
-	// one-shot init container gets labels,
-	// so leftovers from an interrupted init can be found and removed (spec
-	// 2.1, 3.5, 12.3).
-	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string, existing bool) error
-	// CopyVolumeToDir copies an initialized named volume's contents into the
-	// host directory dir (bind-mounted read-write by the one-shot helper) so
-	// an old named volume can be migrated to host-directory-backed state
-	// (Apple container; spec 3.5, 12.3). An uninitialized volume is not copied.
-	// labels label the one-shot container so leftovers can be found/pruned.
-	CopyVolumeToDir(ctx context.Context, volume, dir, image string, labels map[string]string) error
 	VolumeCreate(ctx context.Context, name string, labels map[string]string) error
 	VolumeRemove(ctx context.Context, name string) error
 	VolumeRemoveUnused(ctx context.Context, name string) error
 	ListVolumes(ctx context.Context, labels map[string]string) ([]Volume, error)
-
-	// EnsureNetwork creates the sandbox's own network if it is missing and
-	// returns its IPv4 gateway and whether this call created it. Apple
-	// container needs one network per sandbox for the isolation pasta gives
-	// each Linux sandbox; podman returns "" and false and creates nothing.
-	// With an error, created reports a network this call may have created
-	// and did not remove (an ambiguous create error with the labelled
-	// network present); the caller removes it under the sandbox lock only
-	// when no container of the sandbox remains. Callers hold the sandbox
-	// lock through the container start.
-	EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, bool, error)
-	// NetworkRemove removes a sandbox network carrying every expected label.
-	// A same-named network with missing or foreign labels is refused; a
-	// missing network is not an error.
-	NetworkRemove(ctx context.Context, name string, labels map[string]string) error
-	ListNetworks(ctx context.Context, labels map[string]string) ([]Network, error)
 
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
 	// StoppedExitCode returns a listed stopped container's exit code,
@@ -215,4 +182,56 @@ type Engine interface {
 	// and the allowlist proxy. podman uses top; Apple container execs
 	// `agent-sandbox _sessions`.
 	SessionCount(ctx context.Context, nameOrID string) (int, error)
+}
+
+// VolumeInitializer is an engine with runtime named volumes (podman). Apple
+// container has none: home and cache state are host directories (spec 3.5,
+// 12.3), so it does not implement it.
+type VolumeInitializer interface {
+	// InitVolume makes sure a volume is initialized for the session user:
+	// the marker is written last, after the seed (if seedDir is not "") is
+	// copied and ownership fixed. An already-initialized volume (marker
+	// present) is left untouched: podman checks the marker on the host
+	// mountpoint and starts no container. existing reports that the
+	// volume already existed before this start, so its seed is not copied and
+	// the initializer only restores the marker without recursively changing
+	// ownership of existing files; any non-regular marker entry (including
+	// non-empty read-only marker directories) is removed/replaced without
+	// following symlinks before the regular marker is written last. Any
+	// one-shot init container gets labels,
+	// so leftovers from an interrupted init can be found and removed (spec
+	// 2.1, 3.5, 12.3).
+	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string, existing bool) error
+}
+
+// VolumeMigrator is an engine whose volumes are host directories and that
+// can copy an old named volume into one (Apple container).
+type VolumeMigrator interface {
+	// CopyVolumeToDir copies an initialized named volume's contents into the
+	// host directory dir (bind-mounted read-write by the one-shot helper) so
+	// an old named volume can be migrated to host-directory-backed state
+	// (Apple container; spec 3.5, 12.3). An uninitialized volume is not copied.
+	// labels label the one-shot container so leftovers can be found/pruned.
+	CopyVolumeToDir(ctx context.Context, volume, dir, image string, labels map[string]string) error
+}
+
+// Networker is an engine with one network per sandbox (Apple container).
+// Podman gives each container its own network namespace with pasta, so it
+// has no sandbox network and does not implement it.
+type Networker interface {
+	// EnsureNetwork creates the sandbox's own network if it is missing and
+	// returns its IPv4 gateway and whether this call created it. Apple
+	// container needs one network per sandbox for the isolation pasta gives
+	// each Linux sandbox.
+	// With an error, created reports a network this call may have created
+	// and did not remove (an ambiguous create error with the labelled
+	// network present); the caller removes it under the sandbox lock only
+	// when no container of the sandbox remains. Callers hold the sandbox
+	// lock through the container start.
+	EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, bool, error)
+	// NetworkRemove removes a sandbox network carrying every expected label.
+	// A same-named network with missing or foreign labels is refused; a
+	// missing network is not an error.
+	NetworkRemove(ctx context.Context, name string, labels map[string]string) error
+	ListNetworks(ctx context.Context, labels map[string]string) ([]Network, error)
 }

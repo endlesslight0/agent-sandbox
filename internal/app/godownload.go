@@ -199,7 +199,11 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			return nil
 		}
 		fmt.Fprintln(os.Stderr, "agent-sandbox: downloading Go modules for allowlist mode (go mod download, proxy.golang.org only)")
-		if err := e.pm.Run(ctx, engine.RunSpec{Args: goDownloadArgs(in)}); err != nil {
+		args, err := goDownloadArgs(in)
+		if err == nil {
+			err = e.pm.Run(ctx, engine.RunSpec{Args: args})
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "agent-sandbox: downloading Go modules failed; the session starts anyway, and builds that need them will fail: %v\n", err)
 			return nil
 		}

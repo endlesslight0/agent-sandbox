@@ -1419,6 +1419,38 @@ func (e *cancelInitEngine) VolumeRemoveUnused(ctx context.Context, name string) 
 	return nil
 }
 
+// noInitEngine has no runtime named volumes (like Apple container): it
+// implements no engine.VolumeInitializer.
+type noInitEngine struct {
+	engine.Engine // embedded nil: unused methods would panic loudly
+	removed       bool
+}
+
+func (e *noInitEngine) Name() string { return "noinit" }
+func (e *noInitEngine) VolumeExists(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (e *noInitEngine) VolumeCreate(context.Context, string, map[string]string) error { return nil }
+func (e *noInitEngine) ListContainers(context.Context, map[string]string) ([]engine.Container, error) {
+	return nil, nil
+}
+func (e *noInitEngine) VolumeRemoveUnused(context.Context, string) error {
+	e.removed = true
+	return nil
+}
+
+// A runtime named volume on an engine without them is refused, never left
+// uninitialized.
+func TestRuntimeVolumeNeedsAVolumeInitializer(t *testing.T) {
+	e := &noInitEngine{}
+	s := &Sandbox{Engine: e, Log: io.Discard, LockDir: t.TempDir(), VolumeImage: "img", UID: 1000, GID: 1000, TmpDir: t.TempDir(),
+		VolumeLabels: labels.Volume(project.Project{Root: "/src/x", ID: "x"})}
+	err := s.ensureRuntimeVolume(context.Background(), mounts.Volume{Name: "asb-x-cache"})
+	if err == nil || !strings.Contains(err.Error(), "host directories") {
+		t.Errorf("ensureRuntimeVolume = %v, want the host-directory refusal", err)
+	}
+}
+
 func TestCancelledVolumeInitCleanupUsesLiveContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &cancelInitEngine{cancel: cancel}

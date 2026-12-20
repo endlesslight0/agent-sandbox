@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"k8c.io/agent-sandbox/internal/treehash"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -340,5 +341,65 @@ func TestCopyTreeRefusesASymlinkSwappedInAfterTheCheck(t *testing.T) {
 			}
 			return nil
 		})
+	}
+}
+
+// TestPrepareRunsNoRepoFilter: the clone offer runs before the trust check,
+// so the left-behind git status must not execute a filter driver the
+// (untrusted) repository configures.
+func TestPrepareRunsNoRepoFilter(t *testing.T) {
+	src := newRepo(t, "proj")
+	marker := filepath.Join(t.TempDir(), "pwned")
+	write(t, filepath.Join(src, ".gitattributes"), "*.go filter=evil\n")
+	git(t, src, "add", ".gitattributes")
+	git(t, src, "commit", "-q", "-m", "attrs")
+	git(t, src, "config", "filter.evil.clean", "touch "+marker+"; cat")
+	git(t, src, "config", "filter.evil.process", "touch "+marker)
+	git(t, src, "config", "filter.evil.required", "true")
+	// A newer mtime makes git status re-read the file through the filter.
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(filepath.Join(src, "main.go"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Prepare(context.Background(), src, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("git status ran the repository's filter driver on the host")
+	}
+	if strings.Contains(strings.Join(p.LeftBehind, "\n"), "main.go") {
+		t.Errorf("an unmodified file is listed as left behind: %q", p.LeftBehind)
+	}
+}
+
+// TestPrepareRunsNoSubmoduleFilter: a submodule's own config is not covered
+// by the superproject's filter overrides, so status must not run git inside
+// it.
+func TestPrepareRunsNoSubmoduleFilter(t *testing.T) {
+	sub := newRepo(t, "sub")
+	src := newRepo(t, "proj")
+	marker := filepath.Join(t.TempDir(), "pwned")
+	git(t, src, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sub")
+	git(t, src, "commit", "-q", "-m", "sub")
+	subDir := filepath.Join(src, "sub")
+	write(t, filepath.Join(subDir, ".gitattributes"), "*.go filter=evil\n")
+	git(t, subDir, "add", ".gitattributes")
+	git(t, subDir, "commit", "-q", "-m", "attrs")
+	git(t, subDir, "config", "filter.evil.clean", "touch "+marker+"; cat")
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(filepath.Join(subDir, "main.go"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Prepare(context.Background(), src, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("git status ran a submodule's filter driver on the host")
+	}
+	// The submodule now points at another commit: still reported.
+	if !strings.Contains(strings.Join(p.LeftBehind, "\n"), "uncommitted: sub") {
+		t.Errorf("a submodule at another commit is not listed: %q", p.LeftBehind)
 	}
 }

@@ -120,3 +120,30 @@ func TestKeychainSetNewItem(t *testing.T) {
 		t.Errorf("a corrupt new item stayed: %+v", k.items)
 	}
 }
+
+// An empty value is a value (spec 13.3: an empty item is an empty value), so
+// migrating `KEY=` from secrets.env into the Keychain stores an empty item
+// instead of aborting; a value with a newline is still refused.
+func TestKeychainSetEmptyValue(t *testing.T) {
+	k := &itemKeychain{items: map[string]keychainItem{"A": {value: "old"}}}
+	if err := NewKeychainStore(k, defaultKeychainService).Set(context.Background(), "A", ""); err != nil {
+		t.Fatalf("Set(empty) = %v", err)
+	}
+	if it, ok := k.items["A"]; !ok || it.value != "" {
+		t.Errorf("item = %+v, %v; want an empty item", it, ok)
+	}
+	for _, bad := range []string{"a\nb", "a\r"} {
+		if err := NewKeychainStore(k, defaultKeychainService).Set(context.Background(), "A", bad); err == nil {
+			t.Errorf("Set(%q) succeeded", bad)
+		}
+	}
+}
+
+// Get trims exactly one trailing newline (spec 13.3); a carriage return is
+// part of the value.
+func TestKeychainGetKeepsCarriageReturn(t *testing.T) {
+	k := &itemKeychain{items: map[string]keychainItem{"A": {value: "v\r"}}}
+	if got, err := NewKeychainStore(k, defaultKeychainService).Get(context.Background(), "A"); err != nil || got != "v\r" {
+		t.Errorf("Get = %q, %v; want %q", got, err, "v\r")
+	}
+}

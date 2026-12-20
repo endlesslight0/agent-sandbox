@@ -53,29 +53,25 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 
 	if choice == 1 {
 		if o.StoreKind == config.SecretsStoreKeychain {
-			// Copy into the file store first and switch the config only
-			// after: a failure never leaves the config pointing at an empty
-			// store. A declined edit keeps both copies, which is harmless.
-			keys, err := o.Store.Keys(ctx)
-			if err != nil {
-				return nil, "", err
-			}
-			for _, key := range keys {
-				value, err := o.Store.Get(ctx, key)
-				if err != nil {
-					return nil, "", err
-				}
-				if err := file.Set(ctx, key, value); err != nil {
-					return nil, "", err
-				}
-			}
-			applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"file"`}}, o.Prompter)
+			// Ask for the switch first, but write the config only after
+			// the copy into the file store: a declined switch copies
+			// nothing (spec 13.2 ties the migration to the choice), and a
+			// failed copy never leaves the config pointing at an empty
+			// store.
+			applied, writeConfig, err := planGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"file"`}}, o.Prompter)
 			if err != nil {
 				return nil, "", err
 			}
 			if !hasKey(applied, "secrets_store") {
 				o.Prompter.Printf("  kept the macOS Keychain")
 				return o.Store, o.StoreKind, nil
+			}
+			keys, err := copyKeys(ctx, o.Store, file)
+			if err != nil {
+				return nil, "", err
+			}
+			if err := writeConfig(); err != nil {
+				return nil, "", err
 			}
 			for _, key := range keys {
 				if err := o.Store.Remove(ctx, key); err != nil {
@@ -94,23 +90,12 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	// Same order as above: copy into the Keychain, switch the config, then
-	// drop the file's keys.
-	keys, err := file.Keys(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-	for _, key := range keys {
-		value, err := file.Get(ctx, key)
-		if err != nil {
-			return nil, "", err
-		}
-		if err := keychain.Set(ctx, key, value); err != nil {
-			return nil, "", err
-		}
-	}
+	// Same order as above: ask, copy into the Keychain, switch the config,
+	// then drop the file's keys.
+	writeConfig := func() error { return nil }
 	if o.StoreKind != config.SecretsStoreKeychain {
-		applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
+		var applied []string
+		applied, writeConfig, err = planGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
 		if err != nil {
 			return nil, "", err
 		}
@@ -118,6 +103,13 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 			o.Prompter.Printf("  kept the secrets.env file")
 			return o.Store, o.StoreKind, nil
 		}
+	}
+	keys, err := copyKeys(ctx, file, keychain)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := writeConfig(); err != nil {
+		return nil, "", err
 	}
 	for _, key := range keys {
 		if err := file.Remove(ctx, key); err != nil {
@@ -135,6 +127,24 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	o.Summary.Add("Secrets backend: macOS Keychain (service "+o.KeychainService+")",
 		"run `security delete-generic-password -s "+shellquote.Quote(o.KeychainService)+" -a <NAME>` for each key, or choose the file store")
 	return keychain, config.SecretsStoreKeychain, nil
+}
+
+// copyKeys copies every key of from into to and returns the keys.
+func copyKeys(ctx context.Context, from, to secrets.Store) ([]string, error) {
+	keys, err := from.Keys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		value, err := from.Get(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if err := to.Set(ctx, key, value); err != nil {
+			return nil, err
+		}
+	}
+	return keys, nil
 }
 
 // reapplyKeychainPrompt offers to re-add the Keychain items this step did not

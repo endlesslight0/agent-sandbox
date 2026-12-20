@@ -60,7 +60,11 @@ func (e *env) buildRun(rs *runState) error {
 	// here through the container start (withSandboxLock), which removes a
 	// network this start created, or may have created (created is also set
 	// with an ambiguous create error), if the start fails.
-	gateway, created, err := e.pm.EnsureNetwork(rs.ctx, rs.container, labels.Network(rs.proj, rs.o.Name))
+	nw, ok := e.pm.(engine.Networker)
+	if !ok {
+		return fmt.Errorf("%s has no sandbox networks; Apple container needs one per sandbox", e.pm.Name())
+	}
+	gateway, created, err := nw.EnsureNetwork(rs.ctx, rs.container, labels.Network(rs.proj, rs.o.Name))
 	rs.networkCreated = created
 	if err != nil {
 		return err
@@ -153,4 +157,6 @@ func (e *env) goDownloadBusy(ctx context.Context) (string, error) {
 }
 
 // goDownloadArgs is the Apple container run of the Go module download.
-func goDownloadArgs(in sandbox.GoDownload) []string { return applecontainer.GoDownloadArgs(in) }
+func goDownloadArgs(in sandbox.GoDownload) ([]string, error) {
+	return applecontainer.GoDownloadArgs(in)
+}

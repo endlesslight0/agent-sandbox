@@ -213,48 +213,46 @@ func EnsureProject(volumesRoot, projectID, projectRoot string) (string, error) {
 // non-regular marker is an error. Checks are fd-relative to the pinned
 // project directory.
 func Complete(projectDir, suffix string) (bool, error) {
-	if !validComponent(suffix) {
-		return false, fmt.Errorf("unsafe volume suffix %q", suffix)
-	}
-	project, err := openPinnedDir(projectDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	defer func() { _ = project.Close() }()
-	return completeAt(project, suffix)
+	var done bool
+	err := withProjectDir(projectDir, suffix, true, func(project *hostfs.Dir) (err error) {
+		done, err = completeAt(project, suffix)
+		return err
+	})
+	return done, err
 }
 
 // MarkReady atomically writes the completion marker for suffix.
 func MarkReady(projectDir, suffix string) error {
-	if !validComponent(suffix) {
-		return fmt.Errorf("unsafe volume suffix %q", suffix)
-	}
-	project, err := openPinnedDir(projectDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = project.Close() }()
-	return markReadyAt(project, suffix)
+	return withProjectDir(projectDir, suffix, false, func(project *hostfs.Dir) error {
+		return markReadyAt(project, suffix)
+	})
 }
 
 // ResetIncomplete removes a volume directory and ready marker that are not a
 // complete volume. It refuses symlinks and never removes anything else.
 func ResetIncomplete(projectDir, suffix string) error {
+	return withProjectDir(projectDir, suffix, true, func(project *hostfs.Dir) error {
+		return resetIncompleteAt(project, suffix)
+	})
+}
+
+// withProjectDir checks that suffix is one safe path component, pins
+// projectDir (no-follow, from "/") and runs fn on it. With missingOK a
+// missing projectDir runs nothing and is not an error; an ErrNotExist from
+// fn itself is always returned.
+func withProjectDir(projectDir, suffix string, missingOK bool, fn func(*hostfs.Dir) error) error {
 	if !validComponent(suffix) {
 		return fmt.Errorf("unsafe volume suffix %q", suffix)
 	}
 	project, err := openPinnedDir(projectDir)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		if missingOK && errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
 	defer func() { _ = project.Close() }()
-	return resetIncompleteAt(project, suffix)
+	return fn(project)
 }
 
 func resetIncompleteAt(project *hostfs.Dir, suffix string) error {
@@ -339,18 +337,9 @@ func readyMarkerSuffix(name string, suffixes []string) (string, bool) {
 // (a symlink at a staging or ready-temp name is unlinked itself). Every check
 // and removal is fd-relative to the pinned project directory.
 func CleanStaging(projectDir, suffix string) error {
-	if !validComponent(suffix) {
-		return fmt.Errorf("unsafe volume suffix %q", suffix)
-	}
-	project, err := openPinnedDir(projectDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = project.Close() }()
-	return cleanStagingAt(project, suffix)
+	return withProjectDir(projectDir, suffix, true, func(project *hostfs.Dir) error {
+		return cleanStagingAt(project, suffix)
+	})
 }
 
 func cleanStagingAt(project *hostfs.Dir, suffix string) error {

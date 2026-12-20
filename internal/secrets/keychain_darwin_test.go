@@ -44,6 +44,14 @@ func TestKeychainStoreReal(t *testing.T) {
 	if !strings.Contains(strings.Join(keys, ","), key) {
 		t.Errorf("Keys = %q", keys)
 	}
+	// An empty value (a migrated `KEY=` line) is stored and read back as
+	// empty: `security` is given an empty value twice.
+	if err := store.Set(ctx, key, ""); err != nil {
+		t.Fatalf("Set(empty) = %v", err)
+	}
+	if got, err := store.Get(ctx, key); err != nil || got != "" {
+		t.Fatalf("Get(empty) = %q, %v", got, err)
+	}
 	if err := store.Remove(ctx, key); err != nil {
 		t.Fatal(err)
 	}

@@ -1228,7 +1228,9 @@ macOS 26+ on Apple silicon drives Apple's `container` CLI (one lightweight VM pe
 podman/Podman-Desktop path: podman machine is one shared VM that mounts all of `/Users`, so per-project isolation would
 be weaker. The engine is chosen at build time for the host OS (the darwin build selects Apple container, other builds
 podman; `internal/app/host_darwin.go` / `host_other.go` isolate the platform wiring); `internal/engine.Engine` is the
-seam, with `internal/podman` and `internal/applecontainer` as the only implementations. The podman mount plan itself
+seam, with `internal/podman` and `internal/applecontainer` as the only implementations. A capability only one backend
+has is an optional interface the caller asserts: `engine.VolumeInitializer` (podman's runtime named volumes),
+`engine.Networker` (Apple's per-sandbox networks) and `engine.VolumeMigrator` (Apple's named-volume migration). The podman mount plan itself
 is unchanged; Linux has no ancestor-lock mounts or `_init --lock-ancestor`/`--ro-runtime` flags (its containers drop
 `CAP_SYS_ADMIN` and it lowers no Apple runtime directory mounts), and the Linux golden changes are only the
 `agent-sandbox.config` policy-hash labels (the hash no longer includes the staged binary path). The Apple
@@ -1422,8 +1424,8 @@ copy leaves the old volume intact and the staging directory is discarded/cleaned
 without following symlinks) and retried. Helper containers
 carry the volume's project labels plus `agent-sandbox.volume=<old-volume>`, so leftovers are found by the next start
 and `prune containers` (section 3.5). Runtime named volumes are never used on Apple container: every plan volume
-carries its host directory, and `applecontainer.InitVolume` refuses, so the host-directory path and the migration
-helper above are the only volume helpers.
+carries its host directory, and Apple container implements no `engine.VolumeInitializer` (the sandbox refuses a
+runtime named volume), so the host-directory path and the migration helper above are the only volume helpers.
 
 The policy hash (`ConfigHash`) is the sha256 of the lowered argv without labels, image, the content-addressed path
 of the staged agent-sandbox binary and `--host-addr`, plus the host `Src` of every staged read-only file in mount
@@ -1607,8 +1609,12 @@ worktrees of a project on a case-sensitive volume go to that volume instead (sec
 case-insensitive volume (without `allow_case_insensitive_fs`) looks for a case-sensitive target: the global-only
 `projects_dir`, else the only case-sensitive APFS volume under `/Volumes`, else (in a terminal) the one the user
 picks. With none, the case gate refuses as above. The target must be case-sensitive. The project must be the top of
-a git work tree with commits; root discovery is pure Go and every `git` call goes through `hostgit.Runner`. The clone
-is `projects_dir/<base name>`:
+a git work tree with commits; root discovery is pure Go and every `git` call goes through `hostgit.Runner`. The
+source is not trusted yet, so the `git status` that lists what is left behind uses `RunWithoutFilters` (every
+`filter.<name>` driver from the repository, worktree, global or included config is overridden with empty
+`clean`/`smudge`/`process` and `required=false`; a driver name containing `=` or a newline cannot be overridden and
+fails the offer) and `--ignore-submodules=dirty` (a submodule's own config is not covered, so git is not run inside
+one; a submodule at another commit is still listed). The clone is `projects_dir/<base name>`:
 
 - a new clone needs a terminal and a yes (default yes); it lists what is not carried over (uncommitted, untracked and
   ignored files, stash entries, linked worktrees; nothing under a `.agent-sandbox/` that `HEAD` does not track, since
@@ -1762,7 +1768,8 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
   and mode 0600 when the file store is selected, and at least one agent credential is present
   (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `OPENCODE_API_KEY`); a wrong mode warns with
   `chmod 600 <the actual path>`, including under `AGENT_SANDBOX_CONFIG_DIR`; each listed key is read (length only)
-  and a key that cannot be read is named; keys in the unselected store trigger a warning, and so does an error
+  and a key that cannot be read is named; an empty value is read fine (13.3), but a credential with an empty value
+  does not count, and with no other credential the row names it as empty; keys in the unselected store trigger a warning, and so does an error
   listing the unselected store (for example a locked Keychain), since stranded keys could not be checked;
 - host `claude` / `opencode` on PATH (informational);
 - the base image is built;
@@ -1771,6 +1778,7 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
   A set `projects_dir` is probed too: a run refuses to clone into one that is not case-sensitive and never falls
   back to a volume, so such a `projects_dir`, or one that cannot be checked (not mounted), is named as the problem
   instead of a clone;
+- in allowlist mode, the package hosts the project declares that `allow_domains` does not cover (section 4.5);
 - case-sensitive APFS volumes mounted under `/Volumes`; none is OK when the home volume is case-sensitive or
   `allow_case_insensitive_fs` is set, and a warning otherwise (a volume-scan error is also a warning);
 - the home seed has the Claude onboarding keys and, unless permission defaults were declined, the agents' permissive
@@ -1816,8 +1824,10 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    for Allow. An item gets its ACL when it is written, so with `keychain_prompt = true` choosing the Keychain also
    offers (default yes) to re-add, through Set, every item this step did not just write: items added before the
    setting otherwise keep reading silently. Choosing the Keychain migrates every key already in `secrets.env`
-   (Set and sha256 read-back, then remove the line; delete the file when no keys remain); choosing the file migrates
-   Keychain items back. When the config already selects the file, setup still lists any Keychain items left in the
+   (Set and sha256 read-back, then remove the line; delete the file when no keys remain; an empty `KEY=` value becomes
+   an empty item); choosing the file migrates Keychain items back. A migration runs only once the `secrets_store`
+   switch is confirmed, and the config is written after the copy and before the source keys are removed: a declined
+   switch copies nothing, and a failed copy leaves the config on the old store. When the config already selects the file, setup still lists any Keychain items left in the
    service (the stranded keys doctor warns about) and offers to move them (default yes: copy into `secrets.env`,
    then delete the item); a key already in the file keeps the file's value and its Keychain item is named with the
    delete command. The following steps use the selected Store.
@@ -1830,7 +1840,8 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
 8. **Base image.** An existing base image is reported. Otherwise setup offers `agent-sandbox build` (about 3
    minutes), and the returned tag is used for verification.
 9. **Existing projects.** `ListVolumes` with the managed label groups project roots. If any exist, setup warns that
-   the home seed reaches only new home volumes and prints `cd <project> && agent-sandbox prune volumes` for each.
+   the home seed reaches only new home volumes and prints `cd <project> && agent-sandbox prune volumes` for each, with
+   the project shell-quoted as in step 2.
    It never prunes.
 10. **Verify keys.** 13.4, then the summary: every path, backend and key name written, how to undo it, a note that
    Claude project trust is not seeded (the first interactive `claude` asks once), and `cd <project> && agent-sandbox`.
@@ -1853,8 +1864,10 @@ ACL `keychain_prompt` selects (`-U` keeps an existing item's ACL), then runs
 `add-generic-password -U -s agent-sandbox -a NAME -l LABEL [-T ""] -w` with the value on stdin twice (`v\nv\n`),
 reads it back and compares sha256. A failed add or a mismatch deletes the item, puts the previous value back the
 same way when there was one, and fails, so a failed replace never loses a working key. (Given the value once,
-`security` stores an empty item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline; an empty item is an empty value,
-like an empty `secrets.env` value (Linux passes those through `--env-file`), and Set treats it as nothing to restore. Keys
+`security` stores an empty item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims exactly one trailing newline (a carriage return stays
+part of the value); an empty item is an empty value, like an empty `secrets.env` value (Linux passes those through
+`--env-file`), and Set treats it as nothing to restore. Set stores an empty value as an empty item (`\n\n` on stdin,
+verified), so a `KEY=` line migrates like any other; a value containing a newline or carriage return is refused. Keys
 parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values; an item
 whose name is invalid or reserved is refused like a `secrets.env` line (section 3.2), naming the item and the
 `security delete-generic-password` command, never silently skipped. Remove runs

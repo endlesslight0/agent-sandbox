@@ -70,3 +70,51 @@ func TestRunnerIgnoresRepoHooksAndFsmonitor(t *testing.T) {
 		t.Errorf("want ExitError, got %v", err)
 	}
 }
+
+func TestFilterOverrides(t *testing.T) {
+	got, err := filterOverrides([]byte("filter.lfs.clean\x00filter.lfs.process\x00filter.a.b.smudge\x00filter.clean\x00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"-c", "filter.lfs.clean=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false",
+		"-c", "filter.a.b.clean=", "-c", "filter.a.b.smudge=", "-c", "filter.a.b.process=", "-c", "filter.a.b.required=false",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("filterOverrides = %q", got)
+	}
+	// -c splits at the first '=': such a driver cannot be overridden.
+	if _, err := filterOverrides([]byte("filter.a=b.clean\x00")); err == nil {
+		t.Error("a driver name containing '=' is not refused")
+	}
+}
+
+// TestRunWithoutFiltersRunsNoDriver uses real git: a configured clean
+// filter must not run during status, and a required one must not fail it.
+func TestRunWithoutFiltersRunsNoDriver(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "pwned")
+	r := Runner{}
+	ctx := context.Background()
+	if _, err := r.RunWithoutFilters(ctx, dir, "init", "-q"); err != nil {
+		t.Skipf("git unavailable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("*.txt filter=Evil\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"config", "filter.Evil.clean", "touch " + marker + "; cat"},
+		{"config", "filter.Evil.required", "true"},
+		{"add", "f.txt"},
+	} {
+		if _, err := r.RunWithoutFilters(ctx, dir, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("RunWithoutFilters ran a filter driver")
+	}
+}

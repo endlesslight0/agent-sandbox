@@ -46,6 +46,58 @@ func CommandEnv(env []string) []string {
 	return append(out, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
 }
 
+// RunWithoutFilters is Run with every filter driver configured for dir
+// (repository, worktree, global and included config) disabled, for commands
+// that read work-tree content, such as status, on a repository that is not
+// trusted yet: a driver's clean, smudge or process command would run on the
+// host. A driver name that cannot be overridden on the command line fails
+// closed.
+func (r Runner) RunWithoutFilters(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	out, err := r.Run(ctx, dir, "config", "--null", "--name-only", "--get-regexp", `^filter\.`)
+	var ee *ExitError
+	if errors.As(err, &ee) && ee.Code == 1 {
+		out, err = nil, nil // no filter configured
+	}
+	if err != nil {
+		return nil, err
+	}
+	overrides, err := filterOverrides(out)
+	if err != nil {
+		return nil, err
+	}
+	return r.Run(ctx, dir, append(overrides, args...)...)
+}
+
+// filterOverrides turns NUL-separated filter.<name>.<key> config names into
+// -c arguments that empty each driver's commands and clear required (an
+// empty command is no filter; required would make it fatal).
+func filterOverrides(names []byte) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for key := range strings.SplitSeq(string(names), "\x00") {
+		if key == "" {
+			continue
+		}
+		sub, ok := strings.CutPrefix(key, "filter.")
+		i := strings.LastIndexByte(sub, '.')
+		if !ok || i < 0 {
+			continue // [filter] without a driver name configures nothing
+		}
+		name := sub[:i]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		if strings.ContainsAny(name, "=\n") {
+			return nil, fmt.Errorf("git filter driver %q cannot be disabled on the command line; remove it from the git config", name)
+		}
+		for _, k := range []string{"clean=", "smudge=", "process=", "required=false"} {
+			out = append(out, "-c", "filter."+name+"."+k)
+		}
+	}
+	return out, nil
+}
+
 // Run runs git args in dir and returns stdout. A non-zero exit is *ExitError.
 func (r Runner) Run(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	bin := r.Bin

@@ -631,7 +631,13 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume, created bool)
 		defer cleanup()
 		seed = dir
 	}
-	return s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels), !created)
+	vi, ok := s.Engine.(engine.VolumeInitializer)
+	if !ok {
+		// Apple container: every plan volume carries its host directory, so
+		// this is unreachable there; refuse rather than skip the init.
+		return fmt.Errorf("volume %s: %s has no runtime named volumes; home and cache state are host directories", v.Name, s.Engine.Name())
+	}
+	return vi.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels), !created)
 }
 
 // stageSeed copies the home seed into a private temp dir, which the init

@@ -164,6 +164,39 @@ func TestCaseSensitivityCreateDeclinedRunsNothing(t *testing.T) {
 	}
 }
 
+// The same flow through the real Terminal, which answers an empty line
+// with the question's default: after the default was rejected the retry
+// must not offer it again, or Enter repeats the rejected name forever and
+// the empty-name refusal is unreachable.
+func TestCaseSensitivityEmptyRetryWithTerminal(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	// Choice 1 (create), Enter (default Code, exists), Enter (empty: refused),
+	// Other, decline the create.
+	if _, err := w.WriteString("1\n\n\nOther\nn\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	var out strings.Builder
+	cp := &fakeCaseProbes{container: "disk6", exists: map[string]bool{"Code": true}}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: NewTerminal(r, &out), Summary: &Summary{}, CaseProbes: cp,
+	}); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	for _, want := range []string{"Volume name [Code]: ", "already exists", "cannot be empty", "\"Case-sensitive APFS\" Other", "Nothing changed"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Count(out.String(), "[Code]") != 1 {
+		t.Errorf("the rejected default was offered again:\n%s", out.String())
+	}
+}
+
 // An empty name after a rejected one is refused with a reason and asked
 // again (spec 13.2); only the first empty answer takes the default.
 func TestCaseSensitivityNameCollisionThenEmptyAsksAgain(t *testing.T) {

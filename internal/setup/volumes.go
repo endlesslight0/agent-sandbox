@@ -6,6 +6,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/shellquote"
 	"k8c.io/agent-sandbox/internal/volstore"
 )
 
@@ -69,7 +70,8 @@ func VolumesStep(ctx context.Context, o Options) error {
 	o.Prompter.Printf("The new settings in the home seed apply only to new home volumes.")
 	o.Prompter.Printf("To apply them to an existing project, remove its volumes and start it again:")
 	for _, root := range roots {
-		o.Prompter.Printf("  cd %s && agent-sandbox prune volumes", root)
+		// Pasted into a shell: one quoted word, whatever the root holds.
+		o.Prompter.Printf("  cd %s && agent-sandbox prune volumes", shellquote.Quote(root))
 	}
 	return nil
 }

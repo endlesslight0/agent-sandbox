@@ -40,7 +40,10 @@ type Client struct {
 	R Runner
 }
 
-var _ engine.Engine = Client{}
+var (
+	_ engine.Engine            = Client{}
+	_ engine.VolumeInitializer = Client{}
+)
 
 // Name implements engine.Engine.
 func (c Client) Name() string { return "podman" }
@@ -102,11 +105,6 @@ func (c Client) ImageID(ctx context.Context, ref string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// CopyVolumeToDir is unused on podman: it keeps named volumes (spec 3.5).
-func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
-	return errors.New("podman uses named volumes, not host-directory volume migration")
-}
-
 // VolumeExists reports whether the named volume exists.
 func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {
 	return c.exists(ctx, "volume", "exists", name)
@@ -122,7 +120,8 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 	return err
 }
 
-// InitVolume implements engine.Engine with the podman one-shot volume init.
+// InitVolume implements engine.VolumeInitializer with the podman one-shot
+// volume init.
 // A volume whose marker exists is already initialized and is left alone;
 // this also covers interrupted starts from before the marker was checked.
 func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string, existing bool) error {
@@ -471,18 +470,4 @@ func ReadyArgs(container string) []string {
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 	_, err := c.R.Output(ctx, ReadyArgs(container)...)
 	return engine.ReadyExitCode(ctx, err)
-}
-
-// EnsureNetwork implements engine.Engine. pasta gives every container its
-// own network namespace, so there is nothing to create.
-func (c Client) EnsureNetwork(context.Context, string, map[string]string) (string, bool, error) {
-	return "", false, nil
-}
-
-// NetworkRemove implements engine.Engine; podman sandboxes have no network.
-func (c Client) NetworkRemove(context.Context, string, map[string]string) error { return nil }
-
-// ListNetworks implements engine.Engine; podman sandboxes have no network.
-func (c Client) ListNetworks(context.Context, map[string]string) ([]engine.Network, error) {
-	return nil, nil
 }

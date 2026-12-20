@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -210,6 +211,19 @@ func TestCloneOfferFindsTheVolume(t *testing.T) {
 	o.volumes = func() ([]string, error) { return []string{other, f.projects}, nil }
 	dir, err := o.run(context.Background())
 	if err != nil || !strings.HasPrefix(dir, filepath.Join(f.projects, "newjob")) {
+		t.Errorf("run = %q, %v", dir, err)
+	}
+}
+
+// A failed volume scan is reported, not taken for "no volume": the run is
+// refused either way, and the user learns why no clone was offered.
+func TestCloneOfferReportsAVolumeScanError(t *testing.T) {
+	f := newCloneFixture(t)
+	o := f.offer(&answers{}, true, config.Config{})
+	o.volumes = func() ([]string, error) { return nil, errors.New("reading /Volumes: permission denied") }
+	dir, err := o.run(context.Background())
+	if err == nil || dir != "" || !strings.Contains(err.Error(), "reading /Volumes: permission denied") ||
+		!strings.Contains(err.Error(), "allow_case_insensitive_fs") {
 		t.Errorf("run = %q, %v", dir, err)
 	}
 }

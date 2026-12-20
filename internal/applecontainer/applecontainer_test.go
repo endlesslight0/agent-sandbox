@@ -1558,12 +1558,11 @@ func TestImageRemoveRefusesForeignContainerAnotherTag(t *testing.T) {
 }
 
 // Runtime named volumes are never used on Apple container (home and cache
-// state are host directories), so InitVolume refuses instead of lowering a
-// dead path (spec 3.5, 12.3).
-func TestInitVolumeRefuses(t *testing.T) {
-	c := applecontainer.Client{}
-	err := c.InitVolume(context.Background(), "vol", 502, 20, "img", "", nil, false)
-	if err == nil || !strings.Contains(err.Error(), "host directories") {
-		t.Errorf("InitVolume = %v, want the host-directory refusal", err)
+// state are host directories), so the client is no VolumeInitializer and the
+// sandbox refuses such a volume instead of lowering a dead path (spec 3.5,
+// 12.3; sandbox.TestRuntimeVolumeNeedsAVolumeInitializer).
+func TestNoRuntimeNamedVolumes(t *testing.T) {
+	if _, ok := any(applecontainer.Client{}).(engine.VolumeInitializer); ok {
+		t.Error("Apple container implements engine.VolumeInitializer")
 	}
 }

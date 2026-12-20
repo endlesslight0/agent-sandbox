@@ -83,7 +83,7 @@ func TestProcStatusVerifierTable(t *testing.T) {
 		{
 			name:    "seccomp off",
 			session: []byte(strings.Replace(goodSessionStatus, "Seccomp:\t2", "Seccomp:\t0", 1)), sessionUID: 502, sessionGID: 20,
-			sessionErr: "seccomp",
+			sessionErr: "Seccomp",
 			proxy:      []byte(strings.Replace(goodProxyStatus, "Seccomp:\t2", "Seccomp:\t0", 1)), proxyUID: ProxyID, proxyGID: ProxyID,
 			proxyErr: "Seccomp",
 		},
@@ -111,7 +111,7 @@ func TestProcStatusVerifierTable(t *testing.T) {
 		{
 			name:    "uid mismatch",
 			session: []byte(strings.Replace(goodSessionStatus, "Uid:\t502\t502\t502\t502", "Uid:\t502\t502\t0\t502", 1)), sessionUID: 502, sessionGID: 20,
-			sessionErr: "uid field",
+			sessionErr: "Uid field",
 			proxy:      []byte(strings.Replace(goodProxyStatus, "Uid:\t65533\t65533\t65533\t65533", "Uid:\t65533\t65533\t0\t65533", 1)), proxyUID: ProxyID, proxyGID: ProxyID,
 			proxyErr: "Uid",
 		},
@@ -125,7 +125,7 @@ func TestProcStatusVerifierTable(t *testing.T) {
 		{
 			name:    "gid mismatch",
 			session: []byte(strings.Replace(goodSessionStatus, "Gid:\t20\t20\t20\t20", "Gid:\t20\t20\t0\t20", 1)), sessionUID: 502, sessionGID: 20,
-			sessionErr: "gid field",
+			sessionErr: "Gid field",
 			proxy:      []byte(strings.Replace(goodProxyStatus, "Gid:\t65533\t65533\t65533\t65533", "Gid:\t65533\t65533\t0\t65533", 1)), proxyUID: ProxyID, proxyGID: ProxyID,
 			proxyErr: "Gid",
 		},

@@ -3,7 +3,6 @@ package initd
 import (
 	"bufio"
 	"bytes"
-	"fmt"
 	"strings"
 )
 
@@ -38,34 +37,14 @@ func (s procStatus) value(key string) (string, bool) {
 // started for the vmnet profile: all four Uid fields are uid and all four Gid
 // fields gid, no supplementary groups (startProxy sets an empty list), no
 // capabilities in the inheritable, permitted, effective or ambient sets,
-// no_new_privs set and the seccomp filter in force (mode 2), as strict as
-// _session's CheckSessionStatus. The bounding set is not checked: the
+// no_new_privs set and the seccomp filter in force (mode 2). It runs the
+// same checks as _session's CheckSessionStatus (checkDropped); only the
+// allowed supplementary groups differ. The bounding set is not checked: the
 // container cannot lower it. A missing field is a failure.
 func CheckUnprivileged(status []byte, uid, gid int) error {
 	fields, err := parseProcStatus(status)
 	if err != nil {
 		return err
 	}
-	ids := func(id int) string { return fmt.Sprintf("%d\t%d\t%d\t%d", id, id, id, id) }
-	want := []struct{ key, val string }{
-		{"Uid", ids(uid)},
-		{"Gid", ids(gid)},
-		{"Groups", ""},
-		{"CapInh", "0000000000000000"},
-		{"CapPrm", "0000000000000000"},
-		{"CapEff", "0000000000000000"},
-		{"CapAmb", "0000000000000000"},
-		{"NoNewPrivs", "1"},
-		{"Seccomp", "2"},
-	}
-	for _, f := range want {
-		got, ok := fields.value(f.key)
-		if !ok {
-			return fmt.Errorf("%s missing from the status", f.key)
-		}
-		if got != f.val {
-			return fmt.Errorf("%s is %q, want %q", f.key, got, f.val)
-		}
-	}
-	return nil
+	return checkDropped(fields, uid, gid)
 }

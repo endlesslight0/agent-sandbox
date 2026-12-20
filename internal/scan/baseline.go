@@ -82,20 +82,13 @@ func LockStateContext(ctx context.Context, statePath string) (func(), error) {
 // while it runs: a lock held by a suspended or hung session must not hang it
 // forever. On timeout it returns an error and no unlock function.
 func LockStateWithin(statePath string, timeout time.Duration) (func(), error) {
-	deadline := time.Now().Add(timeout)
-	for {
-		unlock, ok, err := flock.TryLock(statePath + ".lock")
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return unlock, nil
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out after %v waiting for the state lock", timeout)
-		}
-		time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	unlock, err := LockStateContext(ctx, statePath)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("timed out after %v waiting for the state lock", timeout)
 	}
+	return unlock, err
 }
 
 // LoadBaseline reads a persisted baseline; a missing file has none. The

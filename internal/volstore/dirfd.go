@@ -82,47 +82,36 @@ func writeMetadataAt(dir *hostfs.Dir, projectRoot string) error {
 	if err != nil {
 		return err
 	}
-	name, err := randomTempName(".project-")
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir.Path(), name)
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return &os.PathError{Op: "openat", Path: tmp, Err: err}
-	}
-	f := os.NewFile(uintptr(fd), tmp)
-	defer func() { _ = unlinkName(dir, name, tmp) }()
-	if _, err := f.Write(append(b, '\n')); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := unix.Renameat(int(dir.Fd()), name, int(dir.Fd()), metaFile); err != nil {
-		return &os.PathError{Op: "renameat", Path: MetaPath(dir.Path()), Err: err}
-	}
-	return nil
+	return writeFileAtomicAt(dir, ".project-", metaFile, append(b, '\n'))
 }
 
 func markReadyAt(dir *hostfs.Dir, suffix string) error {
-	readyName := "." + suffix + readyTail
-	name, err := randomTempName("." + suffix + readyTail + "-")
+	return writeFileAtomicAt(dir, readyTempPrefix(suffix), "."+suffix+readyTail, nil)
+}
+
+// writeFileAtomicAt replaces name in dir with a mode 0600 file holding data,
+// fd-relative: a new O_EXCL|O_NOFOLLOW temp file (tmpPrefix plus random
+// hex, which classifyTemp recognizes as a stale temp) is written, chmodded
+// (the umask may have narrowed it), closed and renamed over name. The temp
+// file is unlinked on any failure.
+func writeFileAtomicAt(dir *hostfs.Dir, tmpPrefix, name string, data []byte) error {
+	tmpName, err := randomTempName(tmpPrefix)
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir.Path(), name)
-	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	tmp := filepath.Join(dir.Path(), tmpName)
+	fd, err := unix.Openat(int(dir.Fd()), tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return &os.PathError{Op: "openat", Path: tmp, Err: err}
 	}
 	f := os.NewFile(uintptr(fd), tmp)
-	defer func() { _ = unlinkName(dir, name, tmp) }()
+	defer func() { _ = unlinkName(dir, tmpName, tmp) }()
+	if len(data) > 0 {
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
 	if err := f.Chmod(0o600); err != nil {
 		_ = f.Close()
 		return err
@@ -130,8 +119,8 @@ func markReadyAt(dir *hostfs.Dir, suffix string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := unix.Renameat(int(dir.Fd()), name, int(dir.Fd()), readyName); err != nil {
-		return &os.PathError{Op: "renameat", Path: ReadyPath(dir.Path(), suffix), Err: err}
+	if err := unix.Renameat(int(dir.Fd()), tmpName, int(dir.Fd()), name); err != nil {
+		return &os.PathError{Op: "renameat", Path: filepath.Join(dir.Path(), name), Err: err}
 	}
 	return nil
 }

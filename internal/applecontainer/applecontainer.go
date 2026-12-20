@@ -1,7 +1,8 @@
 // Package applecontainer is a thin wrapper around Apple's `container` CLI
 // (macOS 26+, Apple silicon, one lightweight VM per container; spec 12.1,
 // 12.3, 12.5). It implements engine.Engine; the argv builders and mount
-// lowering live in lower.go so they stay pure and golden-testable.
+// lowering live in lower.go so they stay pure and golden-testable, and
+// writing Lower's staged copies (PrepareStaged) lives in stage.go.
 package applecontainer
 
 import (
@@ -44,7 +45,11 @@ type Client struct {
 	HostVersion string
 }
 
-var _ engine.Engine = Client{}
+var (
+	_ engine.Engine         = Client{}
+	_ engine.Networker      = Client{}
+	_ engine.VolumeMigrator = Client{}
+)
 
 // Name implements engine.Engine.
 func (c Client) Name() string { return "container" }
@@ -549,17 +554,7 @@ func (c Client) Build(ctx context.Context, stdio engine.Stdio, spec engine.Build
 	return nil
 }
 
-// InitVolume implements engine.Engine. Runtime named volumes are never used
-// on Apple container: home and cache state are host directories (spec 3.5,
-// 12.3), so a plan has no volume without a Dir and this is unreachable in
-// production. It refuses instead of silently doing nothing, and the
-// host-directory path (ensureHostVolume) and old-volume migration
-// (CopyVolumeToDir) stay the only volume helpers.
-func (c Client) InitVolume(context.Context, string, int, int, string, string, map[string]string, bool) error {
-	return errors.New("apple container: runtime named volumes are not used; home and cache state are host directories")
-}
-
-// CopyVolumeToDir implements engine.Engine with the labelled one-shot helper
+// CopyVolumeToDir implements engine.VolumeMigrator with the labelled one-shot helper
 // that copies an old named volume into a host staging directory (spec 3.5, 12.3).
 func (c Client) CopyVolumeToDir(ctx context.Context, volume, dir, image string, l map[string]string) error {
 	args, err := CopyVolumeArgs(volume, dir, image, l)
@@ -967,7 +962,7 @@ func parallelCreateError(err error) (pending, parallel bool) {
 	return false, false
 }
 
-// EnsureNetwork implements engine.Engine.
+// EnsureNetwork implements engine.Networker.
 func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]string) (string, bool, error) {
 	if err := requireCompleteNetworkLabels(want); err != nil {
 		return "", false, fmt.Errorf("network %s: refusing to ensure a network: %w", name, err)
@@ -1063,7 +1058,7 @@ func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]
 	return gw.String(), created, nil
 }
 
-// NetworkRemove implements engine.Engine. Apple's delete exits 1 both for a
+// NetworkRemove implements engine.Networker. Apple's delete exits 1 both for a
 // missing network and one still in use, so expected labels, existence and
 // full ownership are checked first; an unlabelled network or one with another
 // sandbox's labels is never deleted. The expected labels are validated as the
@@ -1084,7 +1079,7 @@ func (c Client) NetworkRemove(ctx context.Context, name string, want map[string]
 	return ignoreNotFound(err, "network")
 }
 
-// ListNetworks implements engine.Engine. Apple's list has no --filter.
+// ListNetworks implements engine.Networker. Apple's list has no --filter.
 func (c Client) ListNetworks(ctx context.Context, want map[string]string) ([]engine.Network, error) {
 	all, err := c.listNetworks(ctx)
 	if err != nil {

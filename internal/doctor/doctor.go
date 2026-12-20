@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -64,7 +65,10 @@ type Secrets struct {
 	FileKeys     []string
 	KeychainKeys []string
 	Unreadable   []string
-	Err          error
+	// Empty lists the keys read with an empty value: readable (spec 13.3),
+	// but an empty credential is no credential.
+	Empty []string
+	Err   error
 	// UnselectedErr is why the unselected store could not be listed, so
 	// keys stranded there could not be checked.
 	UnselectedErr error
@@ -122,7 +126,7 @@ type Probes struct {
 	Seed                 Seed
 }
 
-// checks is the display order. Each function looks at the probes and
+// checks is the display order, spec 13.1's. Each function looks at the probes and
 // returns its rows (usually one; none when the check does not apply).
 var checks = []func(Probes) []Check{
 	checkPlatform,
@@ -136,9 +140,9 @@ var checks = []func(Probes) []Check{
 	checkCredentials,
 	checkHostAgents,
 	checkBaseImage,
-	checkCaseVolumes,
 	checkProjectFS,
 	checkPackageHosts,
+	checkCaseVolumes,
 	checkHomeSeed,
 }
 
@@ -274,11 +278,20 @@ func checkSecretsFile(p Probes) []Check {
 }
 
 func checkCredentials(p Probes) []Check {
-	creds := presentCredentials(p.Secrets.Keys)
+	var creds, empty []string
+	for _, c := range presentCredentials(p.Secrets.Keys) {
+		if slices.Contains(p.Secrets.Empty, c) {
+			empty = append(empty, c)
+		} else {
+			creds = append(creds, c)
+		}
+	}
 	switch {
 	case len(p.Secrets.Unreadable) > 0:
 		return row("agent credentials", Warn, "unreadable: "+strings.Join(p.Secrets.Unreadable, ", "),
 			"run `agent-sandbox setup`")
+	case len(creds) == 0 && len(empty) > 0:
+		return row("agent credentials", Warn, "empty: "+strings.Join(empty, ", "), "agent-sandbox setup")
 	case len(creds) == 0:
 		return row("agent credentials", Warn, "none of CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY, OPENCODE_API_KEY",
 			"agent-sandbox setup")

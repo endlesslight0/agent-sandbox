@@ -2,6 +2,7 @@ package initd
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -77,7 +78,7 @@ func checkSeccomp(fields procStatus) error {
 	case "2": // SECCOMP_MODE_FILTER
 		return nil
 	default:
-		return fmt.Errorf("seccomp mode is %s, want 2 (filter)", val)
+		return fmt.Errorf("seccomp filter not in force: Seccomp is %s, want 2", val)
 	}
 }
 
@@ -104,23 +105,20 @@ func CheckSessionStatus(status []byte, uid, gid int) error {
 	if gid <= 0 {
 		return fmt.Errorf("the requested session gid %d is not a valid gid", gid)
 	}
-	uids, err := parseIDLine(fields, "Uid")
-	if err != nil {
+	// The session's own gid may also be its one supplementary group.
+	return checkDropped(fields, uid, gid, gid)
+}
+
+// checkDropped is the privilege state both verifiers require: all four Uid
+// fields uid and all four Gid fields gid, no supplementary group outside
+// groups, no inheritable/permitted/effective/ambient capabilities,
+// no_new_privs set and a seccomp filter. A missing or malformed field fails.
+func checkDropped(fields procStatus, uid, gid int, groups ...int) error {
+	if err := checkIDLine(fields, "Uid", uid); err != nil {
 		return err
 	}
-	for i, got := range uids {
-		if got != uid {
-			return fmt.Errorf("uid field %d is %d, want %d", i, got, uid)
-		}
-	}
-	gids, err := parseIDLine(fields, "Gid")
-	if err != nil {
+	if err := checkIDLine(fields, "Gid", gid); err != nil {
 		return err
-	}
-	for i, got := range gids {
-		if got != gid {
-			return fmt.Errorf("gid field %d is %d, want %d", i, got, gid)
-		}
 	}
 	groupsVal, err := fields.require("Groups")
 	if err != nil {
@@ -131,11 +129,10 @@ func CheckSessionStatus(status []byte, uid, gid int) error {
 		if err != nil {
 			return fmt.Errorf("parsing Groups %q: %w", groupsVal, err)
 		}
-		if g != gid {
-			return fmt.Errorf("supplementary group %d is not the session gid %d", g, gid)
+		if !slices.Contains(groups, g) {
+			return fmt.Errorf("supplementary group %d in Groups is not allowed (allowed: %v)", g, groups)
 		}
 	}
-
 	if err := checkZeroCapabilities(fields, "CapInh", "CapPrm", "CapEff", "CapAmb"); err != nil {
 		return err
 	}
@@ -143,4 +140,18 @@ func CheckSessionStatus(status []byte, uid, gid int) error {
 		return err
 	}
 	return checkSeccomp(fields)
+}
+
+// checkIDLine requires all four ids of a Uid or Gid line to be want.
+func checkIDLine(fields procStatus, key string, want int) error {
+	ids, err := parseIDLine(fields, key)
+	if err != nil {
+		return err
+	}
+	for i, got := range ids {
+		if got != want {
+			return fmt.Errorf("%s field %d is %d, want %d", key, i, got, want)
+		}
+	}
+	return nil
 }

@@ -173,8 +173,10 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 	if inv.StaleDirs, err = volstore.ListStale(volstore.Root(e.paths.DataDir)); err != nil {
 		return inv, err
 	}
-	if inv.Networks, err = e.pm.ListNetworks(ctx, labels.Owned()); err != nil {
-		return inv, err
+	if nw, ok := e.pm.(engine.Networker); ok {
+		if inv.Networks, err = nw.ListNetworks(ctx, labels.Owned()); err != nil {
+			return inv, err
+		}
 	}
 	if inv.Images, err = e.pm.ListImages(ctx); err != nil {
 		return inv, err
@@ -283,7 +285,11 @@ func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 		}
 		return errors.Join(errs...)
 	case prune.Network:
-		return e.pm.NetworkRemove(ctx, it.Ref, it.NetworkLabels)
+		nw, ok := e.pm.(engine.Networker)
+		if !ok {
+			return fmt.Errorf("network %s: %s has no sandbox networks", it.Ref, e.pm.Name())
+		}
+		return nw.NetworkRemove(ctx, it.Ref, it.NetworkLabels)
 	case prune.Staged:
 		return engine.RemoveStaged(e.paths.DataDir, it.Ref)
 	case prune.Volume:

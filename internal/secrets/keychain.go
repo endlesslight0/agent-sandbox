@@ -131,8 +131,9 @@ func (s *KeychainStore) Get(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	value := strings.TrimSuffix(string(out), "\n")
-	return strings.TrimSuffix(value, "\r"), nil
+	// Exactly one trailing newline (spec 13.3); Set never stores a CR, so
+	// one there was written outside agent-sandbox and is part of the value.
+	return strings.TrimSuffix(string(out), "\n"), nil
 }
 
 // Set stores value under name and verifies it (spec 13.3). An existing item
@@ -149,8 +150,11 @@ func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 	if config.ReservedEnv(name) {
 		return fmt.Errorf("%s is reserved; agent-sandbox sets it", name)
 	}
-	if value == "" || strings.ContainsAny(value, "\r\n") {
-		return fmt.Errorf("%s: value is empty or contains a newline", name)
+	// An empty value is stored as an empty item (spec 13.3), so a `KEY=`
+	// line migrates like any other; `security` reads the value from stdin
+	// lines, so a newline or CR cannot be stored.
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("%s: value contains a newline", name)
 	}
 	old, err := s.Get(ctx, name)
 	// An empty existing item is nothing to keep.

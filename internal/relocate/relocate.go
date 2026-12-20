@@ -126,10 +126,15 @@ func (p Plan) Clone(ctx context.Context) error {
 
 func leftBehind(ctx context.Context, src string) ([]string, error) {
 	var out []string
-	status, err := gitRaw(ctx, src, "status", "--porcelain=v1", "--ignored")
+	// This runs before the trust check, so status must execute nothing the
+	// repository configures: filter drivers are disabled, and dirty
+	// submodules are not inspected (that runs git, with the submodule's own
+	// config, inside each one); a submodule at another commit is still listed.
+	raw, err := (hostgit.Runner{}).RunWithoutFilters(ctx, src, "status", "--porcelain=v1", "--ignored", "--ignore-submodules=dirty")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("git status: %w", err)
 	}
+	status := strings.TrimRight(string(raw), "\n")
 	// Clone copies .agent-sandbox whole (untracked and ignored files alike)
 	// exactly when HEAD tracks nothing in it; a tracked one comes from the
 	// clone, and none of its other files are carried over.

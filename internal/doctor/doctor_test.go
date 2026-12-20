@@ -3,6 +3,7 @@ package doctor
 import (
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -33,6 +34,22 @@ func find(t *testing.T, checks []Check, name string) Check {
 	}
 	t.Fatalf("no check %q in %+v", name, checks)
 	return Check{}
+}
+
+// The rows follow spec 13.1's order: the project before the volumes.
+func TestRunOrder(t *testing.T) {
+	p := okProbes()
+	p.Project.Allowlist = true
+	var names []string
+	for _, c := range Run(p) {
+		names = append(names, c.Name)
+	}
+	want := []string{"macOS", "container", "container service", "kernel", "guest binary", "global config",
+		"secrets store", "secrets.env", "agent credentials", "host agents", "base image",
+		"project filesystem", "package hosts", "case-sensitive volumes", "home seed"}
+	if !slices.Equal(names, want) {
+		t.Errorf("order = %q\nwant    %q", names, want)
+	}
 }
 
 func TestRunAllOK(t *testing.T) {
@@ -112,7 +129,21 @@ func TestRunProblems(t *testing.T) {
 			p.Secrets.UnselectedErr = errors.New("secrets.env: permission denied")
 		}, "secrets store", Warn, "", "couldn't check secrets.env: secrets.env: permission denied"},
 		"unreadable key": {func(p *Probes) { p.Secrets.Unreadable = []string{"CLAUDE_CODE_OAUTH_TOKEN"} }, "agent credentials", Warn, "agent-sandbox setup", ""},
-		"no seed":        {func(p *Probes) { p.Seed = Seed{} }, "home seed", Warn, "agent-sandbox setup", "onboarding"},
+		// An empty value is read fine (spec 13.3): not unreadable, but an
+		// empty credential is no credential.
+		"only an empty credential": {func(p *Probes) {
+			p.Secrets.Keys = []string{"CLAUDE_CODE_OAUTH_TOKEN", "OTHER"}
+			p.Secrets.Empty = []string{"CLAUDE_CODE_OAUTH_TOKEN"}
+		}, "agent credentials", Warn, "agent-sandbox setup", "empty: CLAUDE_CODE_OAUTH_TOKEN"},
+		"an empty non-credential": {func(p *Probes) {
+			p.Secrets.Keys = []string{"CLAUDE_CODE_OAUTH_TOKEN", "OTHER"}
+			p.Secrets.Empty = []string{"OTHER"}
+		}, "agent credentials", OK, "", "CLAUDE_CODE_OAUTH_TOKEN"},
+		"an empty credential next to a set one": {func(p *Probes) {
+			p.Secrets.Keys = []string{"CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY"}
+			p.Secrets.Empty = []string{"OPENCODE_API_KEY"}
+		}, "agent credentials", OK, "", "CLAUDE_CODE_OAUTH_TOKEN"},
+		"no seed": {func(p *Probes) { p.Seed = Seed{} }, "home seed", Warn, "agent-sandbox setup", "onboarding"},
 		"allowlist misses hosts": {func(p *Probes) {
 			p.Project.Allowlist = true
 			p.Project.UnallowedHosts = []string{"npm.corp.example", "git.example.com"}

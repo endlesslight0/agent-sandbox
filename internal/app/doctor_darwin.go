@@ -152,14 +152,10 @@ func kernelInstalled(appRoot, arch string) bool {
 }
 
 // baseImageTag returns the current base image tag, or "" when it is not
-// built. It computes the same tag image.EnsureBase uses.
+// built. It uses image.BaseTagFor, the tag Doctor checks, so doctor and
+// setup cannot disagree about whether the base image is built.
 func baseImageTag(ctx context.Context, e engine.Engine, p paths.Paths, base string) string {
-	dir, cleanup, err := image.BaseContext(base, p.BaseOverrideDir(), p.RuntimeDir)
-	if err != nil {
-		return ""
-	}
-	defer cleanup()
-	tag, err := image.BaseTag(dir)
+	tag, err := image.BaseTagFor(base, p.BaseOverrideDir())
 	if err != nil {
 		return ""
 	}
@@ -239,9 +235,12 @@ func inspectSecrets(ctx context.Context, path, storeKind, keychainService string
 	}
 	if selected != nil {
 		for _, key := range s.Keys {
-			value, err := selected.Get(ctx, key)
-			if err != nil || value == "" {
+			// Length only (spec 13.1); an empty value is read fine.
+			switch value, err := selected.Get(ctx, key); {
+			case err != nil:
 				s.Unreadable = append(s.Unreadable, key)
+			case value == "":
+				s.Empty = append(s.Empty, key)
 			}
 		}
 	}

@@ -1575,3 +1575,15 @@ func TestResolveRunContinuesInTheOfferedClone(t *testing.T) {
 		t.Errorf("offer error = %v", err)
 	}
 }
+
+func TestSessionCommand(t *testing.T) {
+	for _, tc := range []struct{ cmdline, configured, want []string }{
+		{[]string{"claude"}, []string{"opencode"}, []string{"claude"}},
+		{nil, []string{"opencode"}, []string{"opencode"}},
+		{nil, nil, []string{"bash", "-l"}},
+	} {
+		if got := sessionCommand(tc.cmdline, tc.configured); !slices.Equal(got, tc.want) {
+			t.Errorf("sessionCommand(%q, %q) = %q, want %q", tc.cmdline, tc.configured, got, tc.want)
+		}
+	}
+}

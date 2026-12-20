@@ -38,20 +38,32 @@ type ConfigEdit struct {
 // lines. The result must parse and validate as a global config before it is
 // written atomically. It returns the keys it applied.
 func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string, error) {
+	applied, write, err := planGlobalConfig(p, edits, pr)
+	if err != nil || len(applied) == 0 {
+		return nil, err
+	}
+	return applied, write()
+}
+
+// planGlobalConfig is EditGlobalConfig without the write: it asks every
+// question and returns the keys that will be applied and the function that
+// validates and writes them. A caller that must do work only once the user
+// has agreed (StoreStep's migration) asks first and writes after.
+func planGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string, func() error, error) {
 	path := p.GlobalConfig()
 	lines, _, err := readConfigLines(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var applied []string
 	for _, edit := range edits {
 		if edit.Key == "" || strings.ContainsAny(edit.Key, "=\"' \t\r\n") {
-			return nil, fmt.Errorf("invalid config key %q", edit.Key)
+			return nil, nil, fmt.Errorf("invalid config key %q", edit.Key)
 		}
 		text := joinConfigLines(lines)
 		current, err := decodeConfigMap(text)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, nil, fmt.Errorf("%s: %w", path, err)
 		}
 		cur, present := current[edit.Key]
 		if edit.Remove {
@@ -60,11 +72,11 @@ func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string,
 			}
 		} else {
 			if edit.Value == "" {
-				return nil, fmt.Errorf("empty value for %q", edit.Key)
+				return nil, nil, fmt.Errorf("empty value for %q", edit.Key)
 			}
 			want, err := decodeConfigValue(edit.Key, edit.Value)
 			if err != nil {
-				return nil, fmt.Errorf("value for %q: %w", edit.Key, err)
+				return nil, nil, fmt.Errorf("value for %q: %w", edit.Key, err)
 			}
 			if present && reflect.DeepEqual(cur, want) {
 				continue
@@ -73,10 +85,10 @@ func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string,
 
 		idx, lineErr := findTopLevelLine(lines, edit.Key, present)
 		if lineErr != nil {
-			return nil, fmt.Errorf("%s: %w; edit the line by hand", path, lineErr)
+			return nil, nil, fmt.Errorf("%s: %w; edit the line by hand", path, lineErr)
 		}
 		if present && idx < 0 {
-			return nil, fmt.Errorf("%s: %q is set but has no single top-level line; edit it by hand", path, edit.Key)
+			return nil, nil, fmt.Errorf("%s: %q is set but has no single top-level line; edit it by hand", path, edit.Key)
 		}
 		if idx < 0 {
 			lines = appendConfigLine(lines, edit.Key, edit.Value)
@@ -88,7 +100,7 @@ func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string,
 		if edit.Remove {
 			ok, err := pr.Confirm(fmt.Sprintf("Remove the line %s from %s?", oldLine, path), edit.RemoveDefaultYes)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !ok {
 				continue
@@ -103,7 +115,7 @@ func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string,
 		}
 		ok, err := pr.Confirm(fmt.Sprintf("Replace the line %s with %s in %s?", oldLine, newLine, path), false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !ok {
 			continue
@@ -112,9 +124,10 @@ func EditGlobalConfig(p paths.Paths, edits []ConfigEdit, pr Prompter) ([]string,
 		applied = append(applied, edit.Key)
 	}
 	if len(applied) == 0 {
-		return nil, nil
+		return nil, func() error { return nil }, nil
 	}
-	return applied, writeGlobalConfig(p, joinConfigLines(lines))
+	text := joinConfigLines(lines)
+	return applied, func() error { return writeGlobalConfig(p, text) }, nil
 }
 
 func readConfigLines(path string) ([]string, bool, error) {

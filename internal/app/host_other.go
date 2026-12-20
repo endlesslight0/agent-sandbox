@@ -55,4 +55,4 @@ func (e *env) buildRun(rs *runState) error {
 func (e *env) goDownloadBusy(context.Context) (string, error) { return "", nil }
 
 // goDownloadArgs is the podman run of the Go module download.
-func goDownloadArgs(in sandbox.GoDownload) []string { return sandbox.GoDownloadArgs(in) }
+func goDownloadArgs(in sandbox.GoDownload) ([]string, error) { return sandbox.GoDownloadArgs(in), nil }

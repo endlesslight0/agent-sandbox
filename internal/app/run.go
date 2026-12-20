@@ -26,6 +26,7 @@ import (
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
@@ -137,7 +138,8 @@ func (e *env) withSandboxLock(ctx context.Context, rs *runState, start func() er
 // (for example a Lower error) the container check finds none and the created
 // network is removed.
 func (e *env) removeSandboxNetworkLocked(ctx context.Context, proj project.Project, sandboxName, container string, created bool) {
-	if !created {
+	nw, ok := e.pm.(engine.Networker)
+	if !created || !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), networkCleanupTimeout)
@@ -150,7 +152,7 @@ func (e *env) removeSandboxNetworkLocked(ctx context.Context, proj project.Proje
 	if len(cs) > 0 {
 		return
 	}
-	if rmErr := e.pm.NetworkRemove(ctx, container, labels.Network(proj, sandboxName)); rmErr != nil {
+	if rmErr := nw.NetworkRemove(ctx, container, labels.Network(proj, sandboxName)); rmErr != nil {
 		fmt.Fprintf(os.Stderr, "agent-sandbox: removing the sandbox network: %v\n", rmErr)
 	}
 }
@@ -241,13 +243,8 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	}
 	statePath := scan.StatePath(e.paths.DataDir, e.proj.ID)
 	if o.Strict || cfg.Strict {
-		recorded, err := scan.Load(statePath)
-		if err != nil {
+		if err := checkStrict(statePath); err != nil {
 			return 1, err
-		}
-		if open := scan.StillPresent(recorded); len(open) > 0 {
-			fmt.Fprint(os.Stderr, scan.Warning(open, statePath))
-			return 1, fmt.Errorf("refusing to start (strict): %d earlier finding(s) not resolved", len(open))
 		}
 	}
 	if err := e.prepare(ctx); err != nil {
@@ -281,21 +278,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	store, err := secrets.Open(cfg.SecretsStore, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
-	if err != nil {
-		return 1, err
-	}
-	if file, ok := store.(secrets.FileStore); ok {
-		if err := file.Validate(); err != nil {
-			return 1, err
-		}
-	}
-	keys, err := store.Keys(ctx)
-	if err != nil {
-		return 1, err
-	}
-	hasSecrets := len(keys) > 0
-	secretEnv, secretNames, err := sessionSecrets(runtime.GOOS, ctx, store, keys)
+	hasSecrets, secretEnv, secretNames, err := runSecrets(ctx, p, cfg)
 	if err != nil {
 		return 1, err
 	}
@@ -342,17 +325,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	// an external read-write directory mount. On a case-insensitive volume
 	// the file's dentry can be written through another casing, so these files
 	// belong in the baseline and the post-session scan too (spec 12.6).
-	externalFiles := protectedFileBinds(tree, plan.Mounts)
-	if gitMount != nil {
-		for _, name := range []string{"commondir", "gitdir", "config.worktree"} {
-			path := filepath.Join(gitMount.AdminDir, name)
-			externalFiles = appendExternal(externalFiles, scan.ExternalFile{Path: path, Guest: path})
-		}
-	}
-	externalPaths := make([]string, len(externalFiles))
-	for i, ex := range externalFiles {
-		externalPaths[i] = ex.Path
-	}
+	externalFiles, externalPaths := externalProtectedFiles(tree, plan, gitMount)
 	// With the opt-in on a case-insensitive volume, compare the protected
 	// files against the baseline the user accepted, not against the start of
 	// this session: a background or concurrent session must not become the
@@ -380,13 +353,6 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		envFile = p.SecretsFile()
 	}
 	uid, gid := os.Getuid(), os.Getgid()
-	command := o.Cmd
-	if len(command) == 0 {
-		command = cfg.Command
-	}
-	if len(command) == 0 {
-		command = []string{"bash", "-l"}
-	}
 	execIn := sandbox.ExecInput{
 		Container:   container,
 		UID:         uid,
@@ -395,7 +361,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		TTY:         term.IsTerminal(int(os.Stdin.Fd())),
 		Env:         sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
 		SecretNames: secretNames,
-		Cmd:         command,
+		Cmd:         sessionCommand(o.Cmd, cfg.Command),
 	}
 	rs := &runState{
 		ctx: ctx, o: o, cfg: cfg, plan: plan, proj: proj, im: im,
@@ -462,6 +428,74 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			},
 		})
 	})
+}
+
+// checkStrict refuses a strict start while an earlier finding is still
+// present (spec 7), printing the findings.
+func checkStrict(statePath string) error {
+	recorded, err := scan.Load(statePath)
+	if err != nil {
+		return err
+	}
+	if open := scan.StillPresent(recorded); len(open) > 0 {
+		fmt.Fprint(os.Stderr, scan.Warning(open, statePath))
+		return fmt.Errorf("refusing to start (strict): %d earlier finding(s) not resolved", len(open))
+	}
+	return nil
+}
+
+// runSecrets opens the selected secrets store (a file store is validated
+// first) and returns whether it holds keys plus the session's secret
+// environment and names (sessionSecrets; spec 3.2, 13.3).
+func runSecrets(ctx context.Context, p paths.Paths, cfg config.Config) (bool, []string, []string, error) {
+	store, err := secrets.Open(cfg.SecretsStore, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	if file, ok := store.(secrets.FileStore); ok {
+		if err := file.Validate(); err != nil {
+			return false, nil, nil, err
+		}
+	}
+	keys, err := store.Keys(ctx)
+	if err != nil {
+		return false, nil, nil, err
+	}
+	env, names, err := sessionSecrets(runtime.GOOS, ctx, store, keys)
+	return len(keys) > 0, env, names, err
+}
+
+// externalProtectedFiles lists the protected files outside the mounted tree
+// that are exposed as guest read-only file binds: worktree admin files and a
+// read-only file inside an external read-write directory mount. On a
+// case-insensitive volume the file's dentry can be written through another
+// casing, so these files belong in the baseline and the post-session scan
+// too (spec 12.6). It returns the files and their host paths.
+func externalProtectedFiles(tree string, plan mounts.Plan, gitMount *mounts.GitMount) ([]scan.ExternalFile, []string) {
+	files := protectedFileBinds(tree, plan.Mounts)
+	if gitMount != nil {
+		for _, name := range []string{"commondir", "gitdir", "config.worktree"} {
+			path := filepath.Join(gitMount.AdminDir, name)
+			files = appendExternal(files, scan.ExternalFile{Path: path, Guest: path})
+		}
+	}
+	paths := make([]string, len(files))
+	for i, ex := range files {
+		paths[i] = ex.Path
+	}
+	return files, paths
+}
+
+// sessionCommand is the session's command: the command line's, else the
+// config's, else a login shell.
+func sessionCommand(cmdline, configured []string) []string {
+	switch {
+	case len(cmdline) > 0:
+		return cmdline
+	case len(configured) > 0:
+		return configured
+	}
+	return []string{"bash", "-l"}
 }
 
 // runSession runs the session and then the post-session scan (spec 7). A
@@ -895,6 +929,26 @@ type caseScan struct {
 	snap          treeSnapshot
 }
 
+// snapshotCompare snapshots the protected files after the session and
+// compares them with the startup baseline (case-insensitive trees only). It
+// returns the snapshot, nil when it failed (reported; no new baseline is
+// accepted then), and the changed files as findings. Without a snapshot to
+// take it keeps cs.after.
+func (cs caseScan) snapshotCompare() (map[string]scan.FileState, []scan.Finding) {
+	if !cs.snap.enabled {
+		return cs.after, nil
+	}
+	after, err := scan.Snapshot(cs.snap.tree, cs.snap.deny, cs.snap.extra...)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: recording protected files after the session: %v\n", err)
+		return nil, nil
+	}
+	if cs.baseline == nil {
+		return after, nil
+	}
+	return after, scan.Compare(cs.baseline.Files, after)
+}
+
 // postScan runs the post-session scan (spec 7) and records and prints its
 // findings. Failures are warnings: the session has already run. The
 // protected-file snapshot/compare and all findings/baseline updates happen
@@ -919,37 +973,22 @@ func (e *env) postScan(ctx context.Context, container string, cs caseScan) {
 	// Serialize with other sessions of the project: a clean scan must never
 	// load or replace a baseline another session just marked, or delete a
 	// finding it wrote.
-	unlock, err := scan.LockStateWithin(cs.statePath, postScanLockTimeout)
-	if err != nil {
-		current := append([]scan.Finding{}, scanned...)
-		current = append(current, cs.extra...)
-		if cs.snap.enabled {
-			if after, serr := scan.Snapshot(cs.snap.tree, cs.snap.deny, cs.snap.extra...); serr != nil {
-				fmt.Fprintf(os.Stderr, "agent-sandbox: recording protected files after the session: %v\n", serr)
-			} else if cs.baseline != nil {
-				current = append(current, scan.Compare(cs.baseline.Files, after)...)
-			}
-		}
-		fmt.Fprintf(os.Stderr, "agent-sandbox: locking %s: %v\n", cs.statePath, err)
+	unlock, lockErr := scan.LockStateWithin(cs.statePath, postScanLockTimeout)
+	if lockErr == nil {
+		defer unlock()
+	}
+	// Without the lock the findings are still detected and printed, but
+	// nothing is recorded.
+	var changed []scan.Finding
+	cs.after, changed = cs.snapshotCompare()
+	current := append(append(append([]scan.Finding{}, scanned...), cs.extra...), changed...)
+	if lockErr != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: locking %s: %v\n", cs.statePath, lockErr)
 		if len(current) > 0 {
 			fmt.Fprint(os.Stderr, scan.Warning(current, cs.statePath))
 		}
 		return
 	}
-	defer unlock()
-	if cs.snap.enabled {
-		after, serr := scan.Snapshot(cs.snap.tree, cs.snap.deny, cs.snap.extra...)
-		if serr != nil {
-			fmt.Fprintf(os.Stderr, "agent-sandbox: recording protected files after the session: %v\n", serr)
-			cs.after = nil
-		} else {
-			cs.after = after
-			if cs.baseline != nil {
-				cs.extra = append(cs.extra, scan.Compare(cs.baseline.Files, after)...)
-			}
-		}
-	}
-	current := append(scanned, cs.extra...)
 	recorded, err := scan.Load(cs.statePath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agent-sandbox: reading %s: %v\n", cs.statePath, err)

@@ -97,7 +97,10 @@ func TestGoDownloadArgsApple(t *testing.T) {
 		UID: 502, GID: 20, Network: "asb-p-1-default",
 		Labels: map[string]string{"test.key": "v"},
 	}
-	args := applecontainer.GoDownloadArgs(in)
+	args, err := applecontainer.GoDownloadArgs(in)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := strings.Join(args, " ")
 	for _, want := range []string{
 		"run --rm ", " --uid 502 --gid 20 ", " --cap-drop ALL ", " --network asb-p-1-default ",
@@ -128,7 +131,25 @@ func TestGoDownloadArgsApple(t *testing.T) {
 
 	// A named (non-host-directory) volume is attached with -v.
 	in.Volume = "asb-p-1-go-mod"
-	if got := strings.Join(applecontainer.GoDownloadArgs(in), " "); !strings.Contains(got, " -v asb-p-1-go-mod:"+sandbox.GoModCache+" ") {
-		t.Errorf("named volume not attached with -v:\n%s", got)
+	args, err = applecontainer.GoDownloadArgs(in)
+	if got := strings.Join(args, " "); err != nil || !strings.Contains(got, " -v asb-p-1-go-mod:"+sandbox.GoModCache+" ") {
+		t.Errorf("named volume not attached with -v (err %v):\n%s", err, got)
+	}
+}
+
+// Like every other Apple --mount, the download container's mount paths are
+// checked (fail closed): a ',' or '=' would add --mount fields.
+func TestGoDownloadArgsAppleRefusesUnexpressibleMountPaths(t *testing.T) {
+	ok := sandbox.GoDownload{Image: "img", Tree: "/Users/u/src/proj", Volume: "/Users/u/data/go-mod", Network: "n"}
+	for name, mutate := range map[string]func(*sandbox.GoDownload){
+		"volume with comma":  func(in *sandbox.GoDownload) { in.Volume = "/Users/u/da,ta/go-mod" },
+		"volume with equals": func(in *sandbox.GoDownload) { in.Volume = "/Users/u/data=x/go-mod" },
+		"tree with comma":    func(in *sandbox.GoDownload) { in.Tree = "/Users/u/src/p,target=/etc" },
+	} {
+		in := ok
+		mutate(&in)
+		if args, err := applecontainer.GoDownloadArgs(in); err == nil {
+			t.Errorf("%s: accepted: %q", name, args)
+		}
 	}
 }

@@ -80,6 +80,28 @@ func TestInspectSecretsReadsNamesOnly(t *testing.T) {
 	}
 }
 
+// An empty value is read fine (spec 13.3: an empty item is an empty value):
+// doctor reports it as empty, never as unreadable.
+func TestInspectSecretsEmptyValueIsNotUnreadable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secrets.env")
+	if err := os.WriteFile(path, []byte("CLAUDE_CODE_OAUTH_TOKEN=value\nOPENCODE_API_KEY=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := inspectSecrets(context.Background(), path, "file", "agent-sandbox-test-unit", false)
+	if len(s.Unreadable) != 0 || strings.Join(s.Empty, ",") != "OPENCODE_API_KEY" {
+		t.Errorf("Unreadable = %q, Empty = %q", s.Unreadable, s.Empty)
+	}
+	row := doctor.Check{}
+	for _, c := range doctor.Run(doctor.Probes{Secrets: s}) {
+		if c.Name == "agent credentials" {
+			row = c
+		}
+	}
+	if row.Status != doctor.OK || row.Detail != "CLAUDE_CODE_OAUTH_TOKEN" {
+		t.Errorf("row = %+v", row)
+	}
+}
+
 // Spec 13.1/13.6: the onboarding row needs every key SeedClaude writes, not
 // just hasCompletedOnboarding.
 func TestInspectSeedRequiresAllClaudeOnboardingKeys(t *testing.T) {

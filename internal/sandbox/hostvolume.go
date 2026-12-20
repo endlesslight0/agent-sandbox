@@ -119,7 +119,11 @@ func (s *Sandbox) ensureHostVolume(ctx context.Context, v mounts.Volume) error {
 		if len(cs) > 0 {
 			return fmt.Errorf("migrating volume %s to a host directory: %s", v.Name, sandboxesInTheWay(cs))
 		}
-		if err := s.Engine.CopyVolumeToDir(ctx, v.Name, staging, s.VolumeImage, labels.VolumeInit(v.Name, s.VolumeLabels)); err != nil {
+		vm, ok := s.Engine.(engine.VolumeMigrator)
+		if !ok {
+			return fmt.Errorf("migrating volume %s: %s cannot copy a named volume into a host directory", v.Name, s.Engine.Name())
+		}
+		if err := vm.CopyVolumeToDir(ctx, v.Name, staging, s.VolumeImage, labels.VolumeInit(v.Name, s.VolumeLabels)); err != nil {
 			return fmt.Errorf("migrating volume %s: %w", v.Name, err)
 		}
 		fi, err := os.Lstat(filepath.Join(staging, engine.VolumeMarker))

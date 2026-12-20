@@ -288,8 +288,8 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	if err := engine.RemoveStaged(e.paths.DataDir, name); err != nil {
 		errs = append(errs, err)
 	}
-	if gone {
-		if err := e.pm.NetworkRemove(ctx, name, containerNetworkLabels(c)); err != nil {
+	if nw, ok := e.pm.(engine.Networker); ok && gone {
+		if err := nw.NetworkRemove(ctx, name, containerNetworkLabels(c)); err != nil {
 			errs = append(errs, err)
 		}
 	}

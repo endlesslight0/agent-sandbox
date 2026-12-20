@@ -130,7 +130,14 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 	name := ""
 	attempt := 0
 	for {
-		input, err := o.Prompter.Input("Volume name", "Code")
+		// Only the first question offers the default: a Terminal answers
+		// Enter with it, so offering it again after a rejection would repeat
+		// the rejected name and an empty retry could never be refused.
+		def := "Code"
+		if attempt > 0 {
+			def = ""
+		}
+		input, err := o.Prompter.Input("Volume name", def)
 		if err != nil {
 			return false, err
 		}

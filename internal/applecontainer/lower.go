@@ -4,10 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"maps"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -511,67 +509,6 @@ func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname,
 	return cmd
 }
 
-// PrepareStaged materializes Lower's staged copies. It clears the
-// container's staging directory first, so stale files from an earlier
-// container with the same name can never be mounted into this one.
-func PrepareStaged(dataDir, container string, staged []Staged) error {
-	if err := engine.CheckStagedName(container); err != nil {
-		return err
-	}
-	root := engine.StagedDir(dataDir, container)
-	if err := os.RemoveAll(root); err != nil {
-		return err
-	}
-	if len(staged) == 0 {
-		return nil
-	}
-	for _, st := range staged {
-		if !fspath.Within(st.Path, root) {
-			return fmt.Errorf("staging path %s escapes %s", st.Path, root)
-		}
-		// Open once and look at the descriptor: the source may lie in a
-		// directory another sandbox can write, so nothing may be checked by
-		// path and then opened again. openStagedSource refuses a symlink
-		// anywhere in the path (O_NOFOLLOW_ANY on macOS, a component-wise
-		// walk elsewhere) and never blocks on a FIFO.
-		in, err := openStagedSource(st.Src)
-		if err != nil {
-			return fmt.Errorf("staged mount source %s: %w", st.Src, err)
-		}
-		fi, err := in.Stat()
-		if err != nil {
-			_ = in.Close()
-			return err
-		}
-		if !fi.Mode().IsRegular() {
-			_ = in.Close()
-			return fmt.Errorf("staged mount source %s is not a regular file", st.Src)
-		}
-		if err := os.MkdirAll(filepath.Dir(st.Path), 0o700); err != nil {
-			_ = in.Close()
-			return err
-		}
-		out, err := os.OpenFile(st.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fi.Mode().Perm())
-		if err != nil {
-			_ = in.Close()
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			_ = in.Close()
-			return err
-		}
-		if err := out.Close(); err != nil {
-			_ = in.Close()
-			return err
-		}
-		if err := in.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // lowerRWFile lowers a read-write single-file mount. Apple shares only
 // directories, and a copy or hard link would not stay the host file (Apple
 // finds a hard-linked file by whichever name the host used last), so the
@@ -614,7 +551,20 @@ func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, binds *Gues
 	return initd.Bind{Src: target + "/" + base, Dst: m.Dst}, shareArgs, nil
 }
 
-func GoDownloadArgs(in sandbox.GoDownload) []string {
+// GoDownloadArgs is the Apple container argv for the Go module download
+// (spec 4.5): the go-mod cache and the tree read-only, no secrets.
+func GoDownloadArgs(in sandbox.GoDownload) ([]string, error) {
+	// Every Apple --mount path is checked, internal ones included (see
+	// checkMountPath); Lower validates the same paths for a run, but this
+	// argv is built on its own.
+	if filepath.IsAbs(in.Volume) {
+		if err := checkMountPath(in.Volume, sandbox.GoModCache); err != nil {
+			return nil, err
+		}
+	}
+	if err := checkMountPath(in.Tree, in.Tree); err != nil {
+		return nil, err
+	}
 	args := []string{
 		"run", "--rm",
 		"--uid", strconv.Itoa(in.UID), "--gid", strconv.Itoa(in.GID),
@@ -636,5 +586,5 @@ func GoDownloadArgs(in sandbox.GoDownload) []string {
 	for _, e := range sandbox.GoDownloadEnv() {
 		args = append(args, "--env", e)
 	}
-	return append(append(args, in.Image), sandbox.GoDownloadCommand...)
+	return append(append(args, in.Image), sandbox.GoDownloadCommand...), nil
 }

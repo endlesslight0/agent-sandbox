@@ -429,6 +429,24 @@ func TestContainerVerifierMissingKey(t *testing.T) {
 	}
 }
 
+// An empty value is read fine but is no key: the error says so, never
+// "<nil>".
+func TestContainerVerifierEmptyKey(t *testing.T) {
+	sf := filepath.Join(t.TempDir(), "secrets.env")
+	if err := secrets.Set(sf, "CLAUDE_CODE_OAUTH_TOKEN", ""); err != nil {
+		t.Fatal(err)
+	}
+	c := &fakeCombined{}
+	_, err := NewContainerVerifier(secrets.FileStore{Path: sf}, c).Verify(context.Background(), "claude", "img")
+	var ke *KeyUnavailableError
+	if !errors.As(err, &ke) || ke.Err == nil || strings.Contains(err.Error(), "<nil>") || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(c.calls) != 0 {
+		t.Errorf("ran without the key: %q", c.calls)
+	}
+}
+
 func TestContainerVerifierCleanupOnError(t *testing.T) {
 	sf := filepath.Join(t.TempDir(), "secrets.env")
 	if err := secrets.Set(sf, "OPENCODE_API_KEY", verifySecret); err != nil {

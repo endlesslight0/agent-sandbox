@@ -196,8 +196,10 @@ func TestBindRefusesSwappedSymlinkTarget(t *testing.T) {
 	if err := os.Symlink(outside, dst); err != nil {
 		t.Fatal(err)
 	}
-	if err := bind(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("bind through final symlink: %v, want symlink refusal", err)
+	for _, ro := range []bool{false, true} {
+		if err := bindNoFollow(src, dst, ro); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("bind (read-only %v) through final symlink: %v, want symlink refusal", ro, err)
+		}
 	}
 	// Swap the parent directory for a symlink too.
 	if err := os.RemoveAll(filepath.Join(home, ".kube")); err != nil {
@@ -210,8 +212,10 @@ func TestBindRefusesSwappedSymlinkTarget(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(home, ".kube")); err != nil {
 		t.Fatal(err)
 	}
-	if err := bind(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("bind through parent symlink: %v, want symlink refusal", err)
+	for _, ro := range []bool{false, true} {
+		if err := bindNoFollow(src, dst, ro); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("bind (read-only %v) through parent symlink: %v, want symlink refusal", ro, err)
+		}
 	}
 	if b, _ := os.ReadFile(outside); string(b) != "safe" {
 		t.Errorf("outside file changed: %q", b)

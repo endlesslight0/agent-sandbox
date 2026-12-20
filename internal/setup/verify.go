@@ -82,7 +82,10 @@ func (v *ContainerVerifier) Verify(ctx context.Context, agent, image string) ([]
 		return nil, errors.New("verification needs a credential store")
 	}
 	value, err := v.Store.Get(ctx, keyName)
-	if err != nil || value == "" {
+	if err == nil && value == "" {
+		err = errors.New("the value is empty")
+	}
+	if err != nil {
 		return nil, &KeyUnavailableError{Name: keyName, Store: v.Store.Name(), Err: err}
 	}
 	if strings.ContainsAny(value, " \t\r\n") {

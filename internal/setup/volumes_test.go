@@ -62,6 +62,21 @@ func TestVolumesStepWarnsOnlyForExistingHomes(t *testing.T) {
 	}
 }
 
+// The printed command is pasted into a shell (spec 13.2): the project root
+// is one shell-quoted word, so a space or `;` in it cannot split or inject.
+func TestVolumesStepQuotesTheProjectRoot(t *testing.T) {
+	pr := &fakePrompter{}
+	v := &fakeVolumes{vols: []engine.Volume{
+		{Name: "asb-a-home", Labels: map[string]string{labels.Project: "/Users/me/My Project; touch x"}},
+	}}
+	if err := VolumesStep(context.Background(), Options{Prompter: pr, Volumes: v}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "cd '/Users/me/My Project; touch x' && agent-sandbox prune volumes"; !strings.Contains(pr.out.String(), want) {
+		t.Errorf("output lacks %q:\n%s", want, pr.out.String())
+	}
+}
+
 func TestVolumesStepQuietWithoutVolumes(t *testing.T) {
 	pr := &fakePrompter{}
 	if err := VolumesStep(context.Background(), Options{Prompter: pr, Volumes: &fakeVolumes{}}); err != nil {

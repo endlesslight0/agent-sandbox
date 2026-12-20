@@ -151,6 +151,44 @@ func TestStoreStepKeychainDeclinedKeepsFile(t *testing.T) {
 	if len(keys) != 1 {
 		t.Errorf("file keys = %q", keys)
 	}
+	// Migration is tied to the choice being applied (spec 13.2): a declined
+	// switch copies nothing into the Keychain (doctor would warn about the
+	// stranded items).
+	if kc.sets != 0 || len(kc.keys) != 0 {
+		t.Errorf("declined switch wrote Keychain items: %+v", kc)
+	}
+}
+
+// The other direction: a declined switch from the Keychain to the file
+// leaves no secrets.env behind.
+func TestStoreStepFileDeclinedKeepsKeychain(t *testing.T) {
+	p := testPaths(t)
+	if err := os.MkdirAll(p.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.GlobalConfig(), []byte("secrets_store = \"keychain\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	kc := &fakeStore{name: "keychain"}
+	_ = kc.Set(ctx, "OPENCODE_API_KEY", "oc-keychain-value")
+	pr := &fakePrompter{choices: []int{1}, confirms: []bool{false}}
+	store, kind, err := StoreStep(ctx, Options{
+		Paths: p, Prompter: pr, Summary: &Summary{}, StoreKind: "keychain", Store: kc,
+		Keychain: func(bool) (secrets.Store, error) { return kc, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind != "keychain" || store != kc {
+		t.Errorf("store = %v %q", store, kind)
+	}
+	if _, err := os.Stat(p.SecretsFile()); !os.IsNotExist(err) {
+		t.Errorf("declined switch wrote %s (stat err %v)", p.SecretsFile(), err)
+	}
+	if kc.removes != 0 || kc.values["OPENCODE_API_KEY"] != "oc-keychain-value" {
+		t.Errorf("declined switch changed the Keychain: %+v", kc)
+	}
 }
 
 // Choosing the file store while the config already says file still offers
