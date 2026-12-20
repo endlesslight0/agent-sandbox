@@ -1,3 +1,5 @@
+//go:build linux
+
 package initd
 
 import (
@@ -115,17 +117,3 @@ func ruleExprs(r Rule) ([]expr.Any, error) {
 }
 
 // prefixMask returns a byte mask with the first bits bits set.
-func prefixMask(bits, n int) []byte {
-	m := make([]byte, n)
-	for i := range m {
-		switch {
-		case bits >= 8:
-			m[i] = 0xff
-			bits -= 8
-		case bits > 0:
-			m[i] = byte(0xff << (8 - bits))
-			bits = 0
-		}
-	}
-	return m
-}

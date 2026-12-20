@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command nftflush tries to flush the network namespace's nftables ruleset.
 // Integration tests run it as the session user, where it must fail.
 package main
