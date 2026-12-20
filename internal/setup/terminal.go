@@ -1,7 +1,6 @@
 package setup
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -12,14 +11,36 @@ import (
 )
 
 // Terminal is the real Prompter. Secrets are read with echo off from In.
+// Answers are read from In unbuffered, one byte at a time up to the newline:
+// what follows belongs to the next reader, which may read In directly (the
+// hidden paste, or a command ExecCapture runs with stdin attached), so no
+// read-ahead may hold input the user already gave.
 type Terminal struct {
 	In  *os.File
 	Out io.Writer
-	in  *bufio.Reader
 }
 
 func NewTerminal(in *os.File, out io.Writer) *Terminal {
-	return &Terminal{In: in, Out: out, in: bufio.NewReader(in)}
+	return &Terminal{In: in, Out: out}
+}
+
+// readLine reads up to and including the next newline. At end of input it
+// returns what it read with io.EOF.
+func (t *Terminal) readLine() (string, error) {
+	var line []byte
+	var b [1]byte
+	for {
+		n, err := t.In.Read(b[:])
+		if n == 1 {
+			line = append(line, b[0])
+			if b[0] == '\n' {
+				return string(line), nil
+			}
+		}
+		if err != nil {
+			return string(line), err
+		}
+	}
 }
 
 func (t *Terminal) Printf(format string, args ...any) {
@@ -33,7 +54,7 @@ func (t *Terminal) Confirm(question string, def bool) (bool, error) {
 			hint = " [Y/n] "
 		}
 		fmt.Fprint(t.Out, question+hint)
-		line, err := t.in.ReadString('\n')
+		line, err := t.readLine()
 		if err != nil && line == "" {
 			return false, err
 		}
@@ -54,7 +75,7 @@ func (t *Terminal) Input(question, def string) (string, error) {
 		fmt.Fprintf(t.Out, " [%s]", def)
 	}
 	fmt.Fprint(t.Out, ": ")
-	line, err := t.in.ReadString('\n')
+	line, err := t.readLine()
 	if err != nil && line == "" {
 		return "", err
 	}
@@ -71,7 +92,7 @@ func (t *Terminal) Choose(question string, options []string) (int, error) {
 			fmt.Fprintf(t.Out, "  %d) %s\n", i+1, o)
 		}
 		fmt.Fprint(t.Out, "choice: ")
-		line, err := t.in.ReadString('\n')
+		line, err := t.readLine()
 		if err != nil && line == "" {
 			return 0, err
 		}

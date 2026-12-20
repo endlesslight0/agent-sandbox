@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -191,6 +192,7 @@ func TestListContainersFiltersLabels(t *testing.T) {
 func TestStoppedExitCodeReadsInitLogsOnlyOnDemand(t *testing.T) {
 	list := `[{"id":"done","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
 		{"id":"killed","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
+		{"id":"stopping","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopping"}},
 		{"id":"foreign","configuration":{"labels":{}},"status":{"state":"stopped"}},
 		{"id":"reported","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped","exitCode":4}},
 		{"id":"live","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"running"}}]`
@@ -217,7 +219,9 @@ func TestStoppedExitCodeReadsInitLogsOnlyOnDemand(t *testing.T) {
 	for _, c := range cs {
 		got[c.ID] = client(f).StoppedExitCode(ctx, c)
 	}
-	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "foreign": engine.ExitUnknown, "reported": 4, "live": 0}
+	// Any state but running without a listed code is read on demand: a
+	// zero value would claim a clean exit and hide _init's failure logs.
+	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "stopping": engine.ExitUnknown, "foreign": engine.ExitUnknown, "reported": 4, "live": 0}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("exit codes (-want +got):\n%s", diff)
 	}
@@ -231,7 +235,7 @@ func TestStoppedExitCodeReadsInitLogsOnlyOnDemand(t *testing.T) {
 	// Only the last lines are requested: the marker is last, and a flooded
 	// log must not be streamed (the Apple CLI supports -n, checked on a real
 	// Mac).
-	wantLogs := [][]string{{"logs", "-n", "5", "done"}, {"logs", "-n", "5", "killed"}}
+	wantLogs := [][]string{{"logs", "-n", "5", "done"}, {"logs", "-n", "5", "killed"}, {"logs", "-n", "5", "stopping"}}
 	if diff := cmp.Diff(wantLogs, f.CallsWith("logs")); diff != "" {
 		t.Errorf("logs calls (-want +got):\n%s", diff)
 	}
@@ -1294,6 +1298,14 @@ func TestNetworkTimeoutHint(t *testing.T) {
 	}
 	if !strings.Contains(list, "launchctl bootout") || !strings.Contains(list, "container network list") {
 		t.Errorf("list hint lacks the launchctl bootout fix or the command: %q", list)
+	}
+	// The helpers live in the user's GUI domain. The wrapper's own uid is 0
+	// under sudo (gui/0 has no session), so the hint lets the user's shell
+	// name the domain instead of baking a uid in.
+	for _, hint := range []string{del, list} {
+		if !strings.Contains(hint, "gui/$(id -u)/") || regexp.MustCompile(`gui/[0-9]`).MatchString(hint) {
+			t.Errorf("hint does not name the domain as gui/$(id -u): %q", hint)
+		}
 	}
 }
 

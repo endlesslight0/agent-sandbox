@@ -5,6 +5,7 @@
 package relocate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -22,6 +24,7 @@ import (
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 // agentSandboxDir is the project config directory. An untracked copy is
@@ -65,25 +68,10 @@ func Prepare(ctx context.Context, src, dir string) (Plan, error) {
 	p := Plan{Src: src, Dst: filepath.Join(dir, filepath.Base(src))}
 
 	if _, err := os.Lstat(p.Dst); err == nil {
-		dstRoots, err := rootCommits(ctx, p.Dst)
-		if err != nil || !slices.ContainsFunc(dstRoots, func(r string) bool { return slices.Contains(roots, r) }) {
-			return Plan{}, fmt.Errorf("%s already exists and is not a clone of %s; move it away or set projects_dir to another directory", p.Dst, src)
-		}
-		if top, err := gitOut(ctx, p.Dst, "rev-parse", "--show-toplevel"); err != nil || !samePath(top, p.Dst) {
-			return Plan{}, fmt.Errorf("%s already exists and is not a clone of %s", p.Dst, src)
+		if p.Stale, err = existingClone(ctx, src, roots, p.Dst); err != nil {
+			return Plan{}, err
 		}
 		p.Existing = true
-		srcHead, err := gitOut(ctx, src, "rev-parse", "--short", "HEAD")
-		if err != nil {
-			return Plan{}, err
-		}
-		dstHead, err := gitOut(ctx, p.Dst, "rev-parse", "--short", "HEAD")
-		if err != nil {
-			return Plan{}, err
-		}
-		if srcHead != dstHead {
-			p.Stale = fmt.Sprintf("the clone is at %s, the project at %s", dstHead, srcHead)
-		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return Plan{}, err
 	}
@@ -98,23 +86,104 @@ func Prepare(ctx context.Context, src, dir string) (Plan, error) {
 	return p, nil
 }
 
+// existingClone checks that dst is a clone of the repository whose root
+// commits are roots (src's) and the top of its own work tree, and returns a
+// description of how its HEAD differs from src's ("" when it does not).
+func existingClone(ctx context.Context, src string, roots []string, dst string) (string, error) {
+	dstRoots, err := rootCommits(ctx, dst)
+	if err != nil || !slices.ContainsFunc(dstRoots, func(r string) bool { return slices.Contains(roots, r) }) {
+		return "", fmt.Errorf("%s already exists and is not a clone of %s; move it away or set projects_dir to another directory", dst, src)
+	}
+	if top, err := gitOut(ctx, dst, "rev-parse", "--show-toplevel"); err != nil || !samePath(top, dst) {
+		return "", fmt.Errorf("%s already exists and is not a clone of %s", dst, src)
+	}
+	srcHead, err := gitOut(ctx, src, "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	dstHead, err := gitOut(ctx, dst, "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if srcHead != dstHead {
+		return fmt.Sprintf("the clone is at %s, the project at %s", dstHead, srcHead), nil
+	}
+	return "", nil
+}
+
 // Clone clones Src to Dst, points Dst's origin at Src's origin (when Src has
 // one) and copies an untracked Src/.agent-sandbox/ into Dst. It does nothing
 // for an Existing plan.
+//
+// The clone is built in a temporary directory next to Dst and renamed into
+// place only when complete, so a failed clone (a refused .agent-sandbox
+// entry, a full disk) leaves nothing a later run would take for an existing
+// clone. When another run of the same project completed the same clone
+// first, Clone uses it if it is at the source's HEAD.
 func (p Plan) Clone(ctx context.Context) error {
 	if p.Existing {
 		return nil
 	}
-	if _, err := gitOut(ctx, filepath.Dir(p.Dst), "clone", "--quiet", "--", p.Src, p.Dst); err != nil {
+	// The removal of a failed clone is no-follow from /, so the temporary
+	// directory is named by the resolved projects directory.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(p.Dst))
+	if err != nil {
 		return err
 	}
+	tmp, err := os.MkdirTemp(parent, "."+filepath.Base(p.Dst)+".asb-clone-")
+	if err != nil {
+		return err
+	}
+	placed := false
+	defer func() {
+		if !placed {
+			_ = volstore.RemoveTree(tmp)
+		}
+	}()
+	if err := p.build(ctx, tmp); err != nil {
+		return err
+	}
+	if beforeRenameHook != nil {
+		beforeRenameHook()
+	}
+	// os.Rename refuses an existing directory at Dst (EEXIST), and rename(2)
+	// a non-empty one (ENOTEMPTY).
+	if err := os.Rename(tmp, p.Dst); err != nil {
+		if !errors.Is(err, fs.ErrExist) && !errors.Is(err, syscall.ENOTEMPTY) {
+			return err
+		}
+		roots, rerr := rootCommits(ctx, p.Src)
+		if rerr == nil {
+			if stale, rerr := existingClone(ctx, p.Src, roots, p.Dst); rerr == nil && stale == "" {
+				return nil // another run of this project cloned it meanwhile
+			}
+		}
+		return fmt.Errorf("%s was created by something else while cloning; run agent-sandbox again", p.Dst)
+	}
+	placed = true
+	return nil
+}
+
+// build makes the complete clone in dir. The checkout runs every filter
+// driver disabled: the source is not trusted yet, and its committed
+// .gitattributes select drivers from the user's global or included config
+// (including one included only for repositories under projects_dir, so the
+// overrides are computed inside the new clone). Files a driver would have
+// smudged (Git LFS objects, for example) are checked out as committed.
+func (p Plan) build(ctx context.Context, dir string) error {
+	if _, err := gitOut(ctx, filepath.Dir(dir), "clone", "--quiet", "--no-checkout", "--", p.Src, dir); err != nil {
+		return err
+	}
+	if _, err := (hostgit.Runner{}).RunWithoutFilters(ctx, dir, "reset", "--quiet", "--hard", "HEAD"); err != nil {
+		return fmt.Errorf("git checkout: %w", err)
+	}
 	if url, err := gitOut(ctx, p.Src, "remote", "get-url", "origin"); err == nil && url != "" {
-		if _, err := gitOut(ctx, p.Dst, "remote", "set-url", "origin", url); err != nil {
+		if _, err := gitOut(ctx, dir, "remote", "set-url", "origin", url); err != nil {
 			return err
 		}
 	}
 	src := filepath.Join(p.Src, agentSandboxDir)
-	dst := filepath.Join(p.Dst, agentSandboxDir)
+	dst := filepath.Join(dir, agentSandboxDir)
 	if _, err := os.Lstat(src); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -124,17 +193,16 @@ func (p Plan) Clone(ctx context.Context) error {
 	return copyTree(src, dst)
 }
 
+// maxListed is how many entries of each kind leftBehind lists; the rest are
+// counted. The source is agent-writable, so the list must stay bounded.
+const maxListed = 10
+
 func leftBehind(ctx context.Context, src string) ([]string, error) {
 	var out []string
 	// This runs before the trust check, so status must execute nothing the
 	// repository configures: filter drivers are disabled, and dirty
 	// submodules are not inspected (that runs git, with the submodule's own
 	// config, inside each one); a submodule at another commit is still listed.
-	raw, err := (hostgit.Runner{}).RunWithoutFilters(ctx, src, "status", "--porcelain=v1", "--ignored", "--ignore-submodules=dirty")
-	if err != nil {
-		return nil, fmt.Errorf("git status: %w", err)
-	}
-	status := strings.TrimRight(string(raw), "\n")
 	// Clone copies .agent-sandbox whole (untracked and ignored files alike)
 	// exactly when HEAD tracks nothing in it; a tracked one comes from the
 	// clone, and none of its other files are carried over.
@@ -142,30 +210,40 @@ func leftBehind(ctx context.Context, src string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	ignored := 0
-	for line := range strings.SplitSeq(status, "\n") {
+	kinds := []string{"uncommitted", "untracked", "ignored"}
+	listed := map[string][]string{}
+	count := map[string]int{}
+	// The status is streamed: the tree is agent-writable, so its size is
+	// not bounded.
+	lines := &lineWriter{fn: func(line string) {
 		if len(line) < 4 {
-			continue
+			return
 		}
 		path := strings.TrimSuffix(line[3:], "/")
 		if tracked == "" && (path == agentSandboxDir || strings.HasPrefix(path, agentSandboxDir+"/")) {
-			continue
+			return
 		}
-		kind := "uncommitted"
+		kind := kinds[0]
 		switch {
 		case strings.HasPrefix(line, "??"):
-			kind = "untracked"
+			kind = kinds[1]
 		case strings.HasPrefix(line, "!!"):
-			kind = "ignored"
-			ignored++
-			if ignored > 10 {
-				continue
-			}
+			kind = kinds[2]
 		}
-		out = append(out, kind+": "+line[3:])
+		count[kind]++
+		if count[kind] <= maxListed {
+			listed[kind] = append(listed[kind], kind+": "+line[3:])
+		}
+	}}
+	if err := (hostgit.Runner{}).StreamWithoutFilters(ctx, src, lines, "status", "--porcelain=v1", "--ignored", "--ignore-submodules=dirty"); err != nil {
+		return nil, fmt.Errorf("git status: %w", err)
 	}
-	if ignored > 10 {
-		out = append(out, fmt.Sprintf("... and %d more ignored entries", ignored-10))
+	lines.flush()
+	for _, kind := range kinds {
+		out = append(out, listed[kind]...)
+		if n := count[kind] - maxListed; n > 0 {
+			out = append(out, fmt.Sprintf("... and %d more %s entries", n, kind))
+		}
 	}
 	stash, err := gitOut(ctx, src, "stash", "list")
 	if err != nil {
@@ -188,6 +266,39 @@ func leftBehind(ctx context.Context, src string) ([]string, error) {
 		out = append(out, plural(n, "linked worktree", "linked worktrees"))
 	}
 	return out, nil
+}
+
+// lineWriter calls fn for each newline-terminated line written to it,
+// holding at most one line (git quotes unusual paths, so a line is bounded
+// by the path length) plus a cap, beyond which a line is cut.
+type lineWriter struct {
+	fn  func(string)
+	buf []byte
+}
+
+const maxLine = 64 << 10
+
+func (w *lineWriter) Write(b []byte) (int, error) {
+	n := len(b)
+	for len(b) > 0 {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			w.buf = append(w.buf, b[:min(len(b), max(0, maxLine-len(w.buf)))]...)
+			break
+		}
+		w.buf = append(w.buf, b[:min(i, max(0, maxLine-len(w.buf)))]...)
+		w.fn(string(w.buf))
+		w.buf = w.buf[:0]
+		b = b[i+1:]
+	}
+	return n, nil
+}
+
+func (w *lineWriter) flush() {
+	if len(w.buf) > 0 {
+		w.fn(string(w.buf))
+		w.buf = w.buf[:0]
+	}
 }
 
 func rootCommits(ctx context.Context, dir string) ([]string, error) {
@@ -283,6 +394,10 @@ func copyTree(src, dst string) error {
 // and before it is opened: the window a concurrent swap would use.
 var copyTreeHook func(path string)
 
+// beforeRenameHook, when set by a test, runs after the clone was built and
+// before it is renamed into place: the window a concurrent run would use.
+var beforeRenameHook func()
+
 // copyFile copies the regular file name in d to target from one descriptor
 // opened without following symlinks.
 func copyFile(d *hostfs.Dir, name, path, target string) error {
@@ -294,11 +409,17 @@ func copyFile(d *hostfs.Dir, name, path, target string) error {
 		return fmt.Errorf("%s changed while copying (a symlink or special file now); %s may contain only files and directories", path, agentSandboxDir)
 	}
 	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(f)
+	// Streamed: .agent-sandbox is agent-writable in a project without one,
+	// so a file's size is not bounded.
+	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(target, b, 0o600); err != nil {
+	if _, err := io.Copy(out, f); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
 		return err
 	}
 	return os.Chmod(target, fi.Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))

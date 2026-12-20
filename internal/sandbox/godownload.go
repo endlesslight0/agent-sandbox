@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/labels"
 )
 
@@ -26,8 +27,9 @@ type GoDownload struct {
 	Labels map[string]string
 }
 
-// GoModCache is where the go-mod cache volume is mounted.
-const GoModCache = "/cache/go-mod"
+// GoModCache is where the go-mod cache volume is mounted: the "go" cache
+// preset's destination.
+const GoModCache = config.GoModCacheDst
 
 // GoDownloadEnv pins every Go setting that chooses where modules come from,
 // overriding the image's ENV: proxy.golang.org only (no "direct", and GOVCS

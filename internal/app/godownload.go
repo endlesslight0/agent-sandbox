@@ -133,7 +133,7 @@ func (e *env) goDownloadLockPath() string {
 // running-sandbox check and the download cannot interleave with another
 // start's.
 func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image string, plan mounts.Plan, uid, gid int, network string) func() error {
-	volume := mounts.VolumeName(e.proj.ID, "go-mod")
+	volume := mounts.VolumeName(e.proj.ID, config.GoModSuffix)
 	volumeSource := volume
 	var exists bool
 	var err error
@@ -147,7 +147,7 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 			// path is validated by Lower before this runs; check the
 			// completion marker to know whether the cache already has state.
 			projectDir := filepath.Join(volstore.Root(e.paths.DataDir), e.proj.ID)
-			exists, err = volstore.Complete(projectDir, "go-mod")
+			exists, err = volstore.Complete(projectDir, config.GoModSuffix)
 			if err != nil {
 				// Best effort: the session still starts (spec 4.5).
 				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)

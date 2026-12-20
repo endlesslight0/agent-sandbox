@@ -118,3 +118,39 @@ func TestRunWithoutFiltersRunsNoDriver(t *testing.T) {
 		t.Error("RunWithoutFilters ran a filter driver")
 	}
 }
+
+// TestStreamWithoutFilters: the output goes to the writer as git produces
+// it, not into a buffer, and filter drivers are disabled as in
+// RunWithoutFilters.
+func TestStreamWithoutFilters(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "pwned")
+	r := Runner{}
+	ctx := context.Background()
+	if _, err := r.Run(ctx, dir, "init", "-q"); err != nil {
+		t.Skipf("git unavailable: %v", err)
+	}
+	for name, content := range map[string]string{"f.txt": "x\n", ".gitattributes": "*.txt filter=evil\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.Run(ctx, dir, "config", "filter.evil.clean", "touch "+marker+"; cat"); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := r.StreamWithoutFilters(ctx, dir, &out, "status", "--porcelain=v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); !strings.Contains(got, "?? f.txt\n") {
+		t.Errorf("streamed output = %q", got)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("StreamWithoutFilters ran a filter driver")
+	}
+	err := r.StreamWithoutFilters(ctx, dir, &out, "rev-parse", "--verify", "refs/heads/nope")
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code == 0 {
+		t.Errorf("want ExitError, got %v", err)
+	}
+}

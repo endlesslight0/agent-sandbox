@@ -2,9 +2,11 @@ package relocate
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -401,5 +403,162 @@ func TestPrepareRunsNoSubmoduleFilter(t *testing.T) {
 	// The submodule now points at another commit: still reported.
 	if !strings.Contains(strings.Join(p.LeftBehind, "\n"), "uncommitted: sub") {
 		t.Errorf("a submodule at another commit is not listed: %q", p.LeftBehind)
+	}
+}
+
+// TestCloneRunsNoFilter: the clone offer runs before the trust check, and
+// checkout applies the drivers the source's committed .gitattributes select.
+// A driver from the user's global config, or from a config included only for
+// repositories under projects_dir (includeIf gitdir), must not run on the
+// host while the untrusted tree is checked out.
+func TestCloneRunsNoFilter(t *testing.T) {
+	src := newRepo(t, "proj")
+	write(t, filepath.Join(src, ".gitattributes"), "*.go filter=evil\n*.txt filter=inc\n")
+	write(t, filepath.Join(src, "notes.txt"), "hello\n")
+	git(t, src, "add", ".")
+	git(t, src, "commit", "-q", "-m", "attrs")
+
+	home := t.TempDir()
+	dir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "pwned")
+	write(t, filepath.Join(home, "inc.gitconfig"), "[filter \"inc\"]\n\tsmudge = touch "+marker+"-inc; cat\n\trequired = true\n")
+	write(t, filepath.Join(home, ".gitconfig"), "[filter \"evil\"]\n\tsmudge = touch "+marker+"; cat\n\tprocess = touch "+marker+"\n\trequired = true\n"+
+		"[includeIf \"gitdir:"+dir+"/\"]\n\tpath = "+filepath.Join(home, "inc.gitconfig")+"\n")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+
+	p, err := Prepare(context.Background(), src, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Clone(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{marker, marker + "-inc"} {
+		if _, err := os.Stat(m); err == nil {
+			t.Errorf("git clone ran a filter driver on the host (%s)", filepath.Base(m))
+		}
+	}
+	for name, want := range map[string]string{"main.go": "package main\n", "notes.txt": "hello\n"} {
+		if b, err := os.ReadFile(filepath.Join(p.Dst, name)); err != nil || string(b) != want {
+			t.Errorf("%s in the clone = %q, %v; want %q", name, b, err, want)
+		}
+	}
+	if out := git(t, p.Dst, "-c", "filter.evil.smudge=", "-c", "filter.evil.process=", "-c", "filter.evil.required=false",
+		"-c", "filter.inc.smudge=", "-c", "filter.inc.required=false", "status", "--porcelain"); out != "" {
+		t.Errorf("the clone's work tree is not clean:\n%s", out)
+	}
+}
+
+// TestFailedCloneLeavesNoTarget: a clone whose .agent-sandbox/ copy fails
+// leaves nothing at the target, so the next run does not take a partial
+// clone (without the project's config) for an existing one.
+func TestFailedCloneLeavesNoTarget(t *testing.T) {
+	ctx := context.Background()
+	src := newRepo(t, "proj")
+	write(t, filepath.Join(src, ".agent-sandbox", "config.toml"), "network = \"restricted\"\n")
+	if err := os.Symlink("/etc/hosts", filepath.Join(src, ".agent-sandbox", "zz-link")); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	p, err := Prepare(ctx, src, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Clone(ctx); err == nil {
+		t.Fatal("Clone succeeded with a symlink in .agent-sandbox")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("a failed clone left %v in the projects directory", entries)
+	}
+	if err := os.Remove(filepath.Join(src, ".agent-sandbox", "zz-link")); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Prepare(ctx, src, dir)
+	if err != nil || again.Existing {
+		t.Fatalf("second Prepare = %+v, %v; want a new clone", again, err)
+	}
+	if err := again.Clone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(again.Dst, ".agent-sandbox", "config.toml")); err != nil || string(b) != "network = \"restricted\"\n" {
+		t.Errorf(".agent-sandbox not copied: %q, %v", b, err)
+	}
+}
+
+// TestConcurrentClonesOfOneProject: two runs that both planned a new clone
+// do not trip over each other; the one that finishes second uses the clone
+// the first one completed, and no temporary directory is left behind.
+func TestConcurrentClonesOfOneProject(t *testing.T) {
+	ctx := context.Background()
+	src := newRepo(t, "proj")
+	write(t, filepath.Join(src, ".agent-sandbox", "config.toml"), "")
+	dir := t.TempDir()
+	first, err := Prepare(ctx, src, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Prepare(ctx, src, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeRenameHook = func() {
+		beforeRenameHook = nil
+		if err := second.Clone(ctx); err != nil {
+			t.Errorf("second Clone: %v", err)
+		}
+	}
+	t.Cleanup(func() { beforeRenameHook = nil })
+	if err := first.Clone(ctx); err != nil {
+		t.Fatalf("first Clone after a concurrent clone: %v", err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 || entries[0].Name() != "proj" {
+		t.Errorf("projects directory holds %v, want only proj", entries)
+	}
+	if got, want := git(t, first.Dst, "rev-parse", "HEAD"), git(t, src, "rev-parse", "HEAD"); got != want {
+		t.Errorf("clone HEAD = %s, want %s", got, want)
+	}
+}
+
+// TestCopyFileStreams: .agent-sandbox/ is agent-writable in a project without
+// one, so a huge file must not be read into memory whole by the copy.
+func TestCopyFileStreams(t *testing.T) {
+	base := t.TempDir()
+	src := filepath.Join(base, "src")
+	write(t, filepath.Join(src, "big"), "")
+	const size = 64 << 20
+	if err := os.Truncate(filepath.Join(src, "big"), size); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	if err := copyTree(src, filepath.Join(base, "dst")); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > size/4 {
+		t.Errorf("copying a %d MiB file allocated %d MiB", size>>20, alloc>>20)
+	}
+	if fi, err := os.Stat(filepath.Join(base, "dst", "big")); err != nil || fi.Size() != size {
+		t.Errorf("copy = %v, %v", fi, err)
+	}
+}
+
+// TestLeftBehindIsBounded: the source is agent-writable, so the list of what
+// a clone leaves behind keeps at most ten entries of each kind and counts
+// the rest.
+func TestLeftBehindIsBounded(t *testing.T) {
+	src := newRepo(t, "proj")
+	for i := range 25 {
+		write(t, filepath.Join(src, fmt.Sprintf("u%02d", i)), "x")
+	}
+	p, err := Prepare(context.Background(), src, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.LeftBehind) != 11 || p.LeftBehind[10] != "... and 15 more untracked entries" {
+		t.Errorf("LeftBehind = %q", p.LeftBehind)
 	}
 }

@@ -145,6 +145,9 @@ func TestGoDownloadArgsAppleRefusesUnexpressibleMountPaths(t *testing.T) {
 		"volume with comma":  func(in *sandbox.GoDownload) { in.Volume = "/Users/u/da,ta/go-mod" },
 		"volume with equals": func(in *sandbox.GoDownload) { in.Volume = "/Users/u/data=x/go-mod" },
 		"tree with comma":    func(in *sandbox.GoDownload) { in.Tree = "/Users/u/src/p,target=/etc" },
+		// -v NAME:TARGET splits at ':'; CopyVolumeArgs refuses it too.
+		"named volume with colon": func(in *sandbox.GoDownload) { in.Volume = "asb-x:/etc" },
+		"empty volume":            func(in *sandbox.GoDownload) { in.Volume = "" },
 	} {
 		in := ok
 		mutate(&in)

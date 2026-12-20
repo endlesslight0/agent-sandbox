@@ -34,10 +34,17 @@ type CacheVolume struct {
 	EnvVar string // session env var pointing at Dst
 }
 
+// GoModSuffix and GoModCacheDst are the "go" preset's module cache volume,
+// which the allowlist-mode module download also writes (spec 4.5).
+const (
+	GoModSuffix   = "go-mod"
+	GoModCacheDst = "/cache/go-mod"
+)
+
 // CachePresets maps the caches config values to their volumes (spec 3.5).
 var CachePresets = map[string][]CacheVolume{
 	"go": {
-		{Suffix: "go-mod", Dst: "/cache/go-mod", EnvVar: "GOMODCACHE"},
+		{Suffix: GoModSuffix, Dst: GoModCacheDst, EnvVar: "GOMODCACHE"},
 		{Suffix: "go-build", Dst: "/cache/go-build", EnvVar: "GOCACHE"},
 	},
 	"npm": {{Suffix: "npm", Dst: "/cache/npm", EnvVar: "npm_config_cache"}},

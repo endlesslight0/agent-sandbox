@@ -561,6 +561,9 @@ func GoDownloadArgs(in sandbox.GoDownload) ([]string, error) {
 		if err := checkMountPath(in.Volume, sandbox.GoModCache); err != nil {
 			return nil, err
 		}
+	} else if in.Volume == "" || strings.Contains(in.Volume, ":") {
+		// -v NAME:TARGET splits at ':' (as in CopyVolumeArgs).
+		return nil, fmt.Errorf("go-mod cache volume %q is empty or contains ':', which Apple container's -v syntax cannot express", in.Volume)
 	}
 	if err := checkMountPath(in.Tree, in.Tree); err != nil {
 		return nil, err

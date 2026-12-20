@@ -74,8 +74,9 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   incomplete-ownership networks; `NetworkRemove` takes the expected labels and refuses incomplete expectations.
 - Never invoke host `git` for project discovery or inspection; root discovery is pure Go. Every host `git` call must
   go through `internal/hostgit.Runner`, which disables system config, hooks and fsmonitor. A command that reads
-  work-tree content of a repository not trusted yet (the clone offer's `git status`) uses `RunWithoutFilters` and
-  `--ignore-submodules=dirty`, so no configured filter driver runs on the host.
+  work-tree content of a repository not trusted yet (the clone offer's `git status` and the clone's checkout) uses
+  `RunWithoutFilters` or `StreamWithoutFilters` (and `--ignore-submodules=dirty` for status), so no configured filter
+  driver runs on the host.
 - Fail closed. `_init` must exit non-zero before writing `/run/asb/ready` if the network rules, read-only binds or
   proxy cannot be set up; never add an unfiltered fallback. Runtime access goes through the thin CLI wrappers in
   `internal/podman` and `internal/applecontainer` (JSON output), not Go bindings. `run` deliberately has no `--rm`.

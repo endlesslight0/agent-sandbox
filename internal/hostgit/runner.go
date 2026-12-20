@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -53,6 +54,27 @@ func CommandEnv(env []string) []string {
 // host. A driver name that cannot be overridden on the command line fails
 // closed.
 func (r Runner) RunWithoutFilters(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	overrides, err := r.noFilters(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	return r.Run(ctx, dir, append(overrides, args...)...)
+}
+
+// StreamWithoutFilters is RunWithoutFilters writing stdout to w as git
+// produces it instead of buffering it, for output whose size the (agent
+// writable) repository controls, such as status of an untracked tree.
+func (r Runner) StreamWithoutFilters(ctx context.Context, dir string, w io.Writer, args ...string) error {
+	overrides, err := r.noFilters(ctx, dir)
+	if err != nil {
+		return err
+	}
+	return r.run(ctx, dir, w, append(overrides, args...))
+}
+
+// noFilters returns the -c arguments that disable every filter driver
+// configured for dir.
+func (r Runner) noFilters(ctx context.Context, dir string) ([]string, error) {
 	out, err := r.Run(ctx, dir, "config", "--null", "--name-only", "--get-regexp", `^filter\.`)
 	var ee *ExitError
 	if errors.As(err, &ee) && ee.Code == 1 {
@@ -61,11 +83,7 @@ func (r Runner) RunWithoutFilters(ctx context.Context, dir string, args ...strin
 	if err != nil {
 		return nil, err
 	}
-	overrides, err := filterOverrides(out)
-	if err != nil {
-		return nil, err
-	}
-	return r.Run(ctx, dir, append(overrides, args...)...)
+	return filterOverrides(out)
 }
 
 // filterOverrides turns NUL-separated filter.<name>.<key> config names into
@@ -100,6 +118,12 @@ func filterOverrides(names []byte) ([]string, error) {
 
 // Run runs git args in dir and returns stdout. A non-zero exit is *ExitError.
 func (r Runner) Run(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	var out bytes.Buffer
+	err := r.run(ctx, dir, &out, args)
+	return out.Bytes(), err
+}
+
+func (r Runner) run(ctx context.Context, dir string, stdout io.Writer, args []string) error {
 	bin := r.Bin
 	if bin == "" {
 		bin = "git"
@@ -107,11 +131,12 @@ func (r Runner) Run(ctx context.Context, dir string, args ...string) ([]byte, er
 	cmd := exec.CommandContext(ctx, bin, Args(dir, args...)...)
 	cmd.Env = CommandEnv(os.Environ())
 	var stderr bytes.Buffer
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	err := cmd.Run()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		return out, &ExitError{Args: args, Code: ee.ExitCode(), Stderr: stderr.String()}
+		return &ExitError{Args: args, Code: ee.ExitCode(), Stderr: stderr.String()}
 	}
-	return out, err
+	return err
 }

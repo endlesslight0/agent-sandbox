@@ -1406,7 +1406,8 @@ Sessions: `container exec -i [-t] --uid U --gid G --workdir W [--env NAME]... <e
 CMD`. The secret values are in the exec CLI process environment only; the argv carries their names. A retry reuses
 the same in-memory values; no file is created. `HOME` is passed explicitly and `_init` adds a passwd/group entry for the session
 uid (`--user-name`/`--gid`/`--home`), since Apple exec has no passwd entry for the host
-uid; `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
+uid (a host short name outside `[A-Za-z0-9_.-]`, or longer than 32 bytes, is made valid by replacing the other bytes
+with `_` and cutting it; when no entry can be built, a home containing `:` for example, the run says so on stderr); `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
 root of a virtiofs mount appears root-owned (0:0), and git refuses such a repository (verified; the first command of
 a fresh sandbox fails otherwise). Home and cache state are host directories under
 `<data>/volumes/<project-id>/<suffix>` prepared under the per-volume lock (section 3.5): fresh directories copy the
@@ -1520,7 +1521,9 @@ Networks without `--subnet` take /24s from vmnet's
 `launchctl bootout` fix (for `list`, generically, since it names no single network). Every listed network whose
 subnet overlaps the pool, or whose subnet is missing or unparseable, counts toward the 64-entry cap: the check fails
 closed on a listing it does not understand (no fallback), so a malformed or foreign listing can refuse a create
-before 64 valid pool entries exist, with the same pool-full error. `container network prune`
+before 64 valid pool entries exist, with the same pool-full error. The count and the create are not atomic, so `run`
+calls `EnsureNetwork` while holding the data directory's `bin-stage.lock`; starts that use different data directories
+(`AGENT_SANDBOX_DATA_DIR`) are not serialized against each other and can both pass the cap. `container network prune`
 (global) is never used.
 Measured: macOS vmnet accepts a TCP connection to the gateway's non-DNS ports and closes it before the host listener
 sees
@@ -1621,8 +1624,17 @@ one; a submodule at another commit is still listed). The clone is `projects_dir/
   that is copied whole, ignored or not), clones, points `origin` at the source's `origin`, and copies such an
   untracked `.agent-sandbox/` (regular files and directories only, with their exact modes, so its tree hash is
   unchanged; the walk is fd-relative and opens every directory and file without following symlinks, copying each
-  file from its one descriptor, so an entry swapped for a symlink during the copy is refused). That list is computed
-  only for a new clone: a run that finds an existing clone does not walk the source's ignored files;
+  file from its one descriptor, streamed rather than read whole, so an entry swapped for a symlink during the copy is
+  refused). The source tree is agent-writable, so the `git status` output is streamed and the list keeps at most ten
+  entries of each kind (uncommitted, untracked, ignored) and counts the rest. That list is computed
+  only for a new clone: a run that finds an existing clone does not walk the source's ignored files. The clone is
+  `git clone --no-checkout` followed by a checkout (`reset --hard`) through `RunWithoutFilters` run inside the new
+  clone (so a driver included only for repositories under `projects_dir` is overridden too): the source's committed
+  `.gitattributes` select drivers from the user's config, and none may run on untrusted content (a file a driver would
+  smudge, a Git LFS object for example, is checked out as committed). The clone is built in a temporary directory
+  next to the target and renamed into place only when complete, so a failed clone or `.agent-sandbox/` copy leaves
+  no partial clone a later run would reuse; when another run of the project placed the same clone first, a clone at
+  the source's HEAD is used, and anything else at the target fails the run;
 - an existing target must share a root commit with the source and be the top of its own work tree; if its HEAD
   differs from the source's, the run refuses without a terminal and otherwise asks `Continue in <clone> anyway?`
   (default No), refusing on no, since it would run other code than the project's;
@@ -1830,7 +1842,10 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    switch copies nothing, and a failed copy leaves the config on the old store. When the config already selects the file, setup still lists any Keychain items left in the
    service (the stranded keys doctor warns about) and offers to move them (default yes: copy into `secrets.env`,
    then delete the item); a key already in the file keeps the file's value and its Keychain item is named with the
-   delete command. The following steps use the selected Store.
+   delete command. Likewise, when the config already selects the Keychain, choosing it is no switch and copies nothing
+   on its own: setup lists any keys left in `secrets.env` and offers to move them (default yes: Set, then remove the
+   line; delete the file when no keys remain); a key already in the Keychain keeps the Keychain's value and its file
+   line is named and left. The following steps use the selected Store.
 5. **Claude Pro.** Explains that the token is readable by the agent. Runs host `claude setup-token` with captured
    stdout/stderr, extracts the token and writes it without displaying it; a hidden paste is the fallback when the host
    tool is missing or returns no token. A prefix check (`sk-ant-oat01-`) only warns.

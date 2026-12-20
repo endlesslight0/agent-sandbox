@@ -90,12 +90,17 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	// Same order as above: ask, copy into the Keychain, switch the config,
-	// then drop the file's keys.
-	writeConfig := func() error { return nil }
-	if o.StoreKind != config.SecretsStoreKeychain {
-		var applied []string
-		applied, writeConfig, err = planGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
+	var keys []string
+	if o.StoreKind == config.SecretsStoreKeychain {
+		// Not a switch: nothing migrates without asking, and a live
+		// Keychain item is never overwritten from a leftover secrets.env.
+		if keys, err = migrateStrandedFile(ctx, o, file, keychain); err != nil {
+			return nil, "", err
+		}
+	} else {
+		// Same order as above: ask, copy into the Keychain, switch the
+		// config, then drop the file's keys.
+		applied, writeConfig, err := planGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
 		if err != nil {
 			return nil, "", err
 		}
@@ -103,21 +108,20 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 			o.Prompter.Printf("  kept the secrets.env file")
 			return o.Store, o.StoreKind, nil
 		}
-	}
-	keys, err := copyKeys(ctx, file, keychain)
-	if err != nil {
-		return nil, "", err
-	}
-	if err := writeConfig(); err != nil {
-		return nil, "", err
-	}
-	for _, key := range keys {
-		if err := file.Remove(ctx, key); err != nil {
+		if keys, err = copyKeys(ctx, file, keychain); err != nil {
 			return nil, "", err
 		}
-	}
-	if err := file.DeleteIfEmpty(); err != nil {
-		return nil, "", err
+		if err := writeConfig(); err != nil {
+			return nil, "", err
+		}
+		for _, key := range keys {
+			if err := file.Remove(ctx, key); err != nil {
+				return nil, "", err
+			}
+		}
+		if err := file.DeleteIfEmpty(); err != nil {
+			return nil, "", err
+		}
 	}
 	if o.KeychainPrompt {
 		if err := reapplyKeychainPrompt(ctx, o, keychain, keys); err != nil {
@@ -183,6 +187,61 @@ func reapplyKeychainPrompt(ctx context.Context, o Options, kc secrets.Store, wri
 		o.Prompter.Printf("  re-added %s; reading it now asks", key)
 	}
 	return nil
+}
+
+// migrateStrandedFile runs when the Keychain is chosen and the config
+// already selects it: keys left in secrets.env (the state doctor warns
+// about) are offered for a move into the Keychain, set first and removed from
+// the file only after the Keychain write; the file is deleted when no keys
+// remain. A key already in the Keychain keeps the Keychain's value; its file
+// line is named and left alone. It returns the keys it wrote. Values are
+// never printed.
+func migrateStrandedFile(ctx context.Context, o Options, file secrets.FileStore, kc secrets.Store) ([]string, error) {
+	keys, err := file.Keys(ctx)
+	if err != nil || len(keys) == 0 {
+		return nil, err
+	}
+	kcKeys, err := kc.Keys(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var move, both []string
+	for _, key := range keys {
+		if slices.Contains(kcKeys, key) {
+			both = append(both, key)
+		} else {
+			move = append(move, key)
+		}
+	}
+	o.Prompter.Printf("  %s still has: %s", o.Paths.SecretsFile(), strings.Join(keys, ", "))
+	for _, key := range both {
+		o.Prompter.Printf("  %s is also in the macOS Keychain; keeping the Keychain's value. Remove its line from %s",
+			key, o.Paths.SecretsFile())
+	}
+	if len(move) == 0 {
+		return nil, nil
+	}
+	ok, err := o.Prompter.Confirm(fmt.Sprintf("Move %s from secrets.env to the macOS Keychain?", strings.Join(move, ", ")), true)
+	if err != nil || !ok {
+		return nil, err
+	}
+	var moved []string
+	for _, key := range move {
+		value, err := file.Get(ctx, key)
+		if err != nil {
+			return moved, err
+		}
+		if err := kc.Set(ctx, key, value); err != nil {
+			return moved, err
+		}
+		if err := file.Remove(ctx, key); err != nil {
+			return moved, err
+		}
+		moved = append(moved, key)
+		o.Prompter.Printf("  moved %s to %s", key, storeLabel(o))
+		o.Summary.Add("Moved "+key+" from "+o.Paths.SecretsFile()+" to the macOS Keychain", keyUndo(o, key))
+	}
+	return moved, file.DeleteIfEmpty()
 }
 
 // migrateStrandedKeychain runs when the file store is chosen and the config

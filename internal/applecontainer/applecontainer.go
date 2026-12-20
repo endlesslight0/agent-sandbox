@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
-	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -319,7 +318,9 @@ func matches(got, want map[string]string) bool {
 // ListContainers implements engine.Engine. The CLI has no --filter, so the
 // labels are matched client-side. A stopped container's exit code is not in
 // the listing; it is left engine.ExitNotRead for StoppedExitCode, so a
-// listing (every run, status, stop and prune) never reads logs.
+// listing (every run, status, stop and prune) never reads logs. Every state
+// but "running" without a listed code is left unread, not only "stopped":
+// a zero would claim a clean exit and hide _init's failure logs.
 func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]engine.Container, error) {
 	var raw []containerJSON
 	if err := c.listJSON(ctx, []string{"list", "--all", "--format", "json"}, &raw); err != nil {
@@ -331,7 +332,7 @@ func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]e
 			continue
 		}
 		ec := cj.engineContainer()
-		if ec.State == "stopped" && cj.Status.ExitCode == nil {
+		if ec.State != "running" && cj.Status.ExitCode == nil {
 			ec.ExitCode = engine.ExitNotRead
 		}
 		out = append(out, ec)
@@ -855,17 +856,19 @@ func (c Client) networkOutput(ctx context.Context, args ...string) ([]byte, erro
 // networkTimeoutError explains a hung `container network` call. Every
 // subcommand but list ends in the name of the one network it works on, which
 // names the helper to restart; list has no single network, so it names the
-// launchctl command generically.
+// launchctl command generically. The helpers run in the user's GUI domain;
+// the hint lets the user's shell name it (gui/$(id -u)), since the wrapper's
+// own uid is 0 under sudo and gui/0 has no session.
 func networkTimeoutError(args []string) error {
 	if args[0] == "list" {
 		return fmt.Errorf("`container network list` did not finish in %s: Apple's network helpers may be wedged; "+
 			"find the stuck helper with `launchctl list | grep container-network-vmnet` and remove it with "+
-			"`launchctl bootout gui/%d/<label>` (or `container system stop` and `container system start`), then retry",
-			networkTimeout, os.Getuid())
+			"`launchctl bootout gui/$(id -u)/<label>` (or `container system stop` and `container system start`), then retry",
+			networkTimeout)
 	}
 	return fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
-		"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
-		args[0], networkTimeout, os.Getuid(), args[len(args)-1])
+		"try `launchctl bootout gui/$(id -u)/com.apple.container.container-network-vmnet.%s`, then retry",
+		args[0], networkTimeout, args[len(args)-1])
 }
 
 // inspectNetwork returns the network, or ok=false if it does not exist.
@@ -962,7 +965,10 @@ func parallelCreateError(err error) (pending, parallel bool) {
 	return false, false
 }
 
-// EnsureNetwork implements engine.Networker.
+// EnsureNetwork implements engine.Networker. The pool count and the create
+// are not atomic: a caller must serialize EnsureNetwork calls that may create,
+// as run does by holding the data directory's bin-stage.lock across it (spec
+// 12.5), or two creates can both pass the cap.
 func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]string) (string, bool, error) {
 	if err := requireCompleteNetworkLabels(want); err != nil {
 		return "", false, fmt.Errorf("network %s: refusing to ensure a network: %w", name, err)

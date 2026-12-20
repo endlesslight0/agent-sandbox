@@ -251,6 +251,70 @@ func TestStoreStepFileMigratesStrandedKeychainKeys(t *testing.T) {
 	}
 }
 
+// Choosing the Keychain while the config already selects it is not a
+// switch: no secrets.env key is copied over a live Keychain item without
+// asking. Keys left in secrets.env (the stranded keys doctor warns about)
+// are listed and offered for a move (spec 13.2); a key already in the
+// Keychain keeps the Keychain's value and its file line is named and left.
+func TestStoreStepKeychainMigratesStrandedFileKeys(t *testing.T) {
+	for _, accept := range []bool{true, false} {
+		p := testPaths(t)
+		if err := os.MkdirAll(p.ConfigDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p.GlobalConfig(), []byte("secrets_store = \"keychain\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		file := secrets.FileStore{Path: p.SecretsFile()}
+		if err := file.Set(ctx, "OPENCODE_API_KEY", "oc-stale-file-value"); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Set(ctx, "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-stranded"); err != nil {
+			t.Fatal(err)
+		}
+		kc := &fakeStore{name: "keychain"}
+		_ = kc.Set(ctx, "OPENCODE_API_KEY", "oc-live-keychain-value")
+		kc.sets = 0
+		pr := &fakePrompter{choices: []int{0}, confirms: []bool{accept}}
+		s := &Summary{}
+		store, kind, err := StoreStep(ctx, Options{
+			Paths: p, Prompter: pr, Summary: s, StoreKind: "keychain", Store: kc,
+			Keychain: func(bool) (secrets.Store, error) { return kc, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind != "keychain" || store != kc {
+			t.Errorf("accept=%v: store = %v %q", accept, store, kind)
+		}
+		if kc.values["OPENCODE_API_KEY"] != "oc-live-keychain-value" {
+			t.Errorf("accept=%v: live Keychain item overwritten from secrets.env: %q", accept, kc.values["OPENCODE_API_KEY"])
+		}
+		if oc, _ := file.Get(ctx, "OPENCODE_API_KEY"); oc != "oc-stale-file-value" {
+			t.Errorf("accept=%v: conflicting file line removed: %q", accept, oc)
+		}
+		if !strings.Contains(pr.out.String(), "OPENCODE_API_KEY") {
+			t.Errorf("accept=%v: conflict not named: %q", accept, pr.out.String())
+		}
+		if len(pr.confirmQuestions) != 1 || !strings.Contains(pr.confirmQuestions[0], "CLAUDE_CODE_OAUTH_TOKEN") ||
+			strings.Contains(pr.confirmQuestions[0], "OPENCODE_API_KEY") || !pr.confirmDefaults[0] {
+			t.Errorf("accept=%v: confirms = %q defaults %v", accept, pr.confirmQuestions, pr.confirmDefaults)
+		}
+		claude, _ := file.Get(ctx, "CLAUDE_CODE_OAUTH_TOKEN")
+		if accept {
+			if kc.values["CLAUDE_CODE_OAUTH_TOKEN"] != "sk-ant-oat01-stranded" || claude != "" {
+				t.Errorf("stranded key not moved: keychain %v, file %q", kc.values, claude)
+			}
+		} else if claude != "sk-ant-oat01-stranded" || kc.sets != 0 {
+			t.Errorf("declined move changed stores: file=%q kc=%+v", claude, kc)
+		}
+		if strings.Contains(pr.out.String(), "stranded") || strings.Contains(pr.out.String(), "oc-") || strings.Contains(s.Render(), "oc-") {
+			t.Error("a value was printed")
+		}
+	}
+}
+
 // keychain_prompt gives an item its asking ACL only when the item is written.
 // With it set, setup offers to re-add the Keychain items it did not just
 // write (items made before the setting never ask otherwise); without it,

@@ -70,6 +70,10 @@ func (e *env) buildRun(rs *runState) error {
 		return err
 	}
 	hostname := project.Hostname(rs.proj.Root)
+	su, err := sessionUser(hostUserName(), rs.execIn.GID, e.paths.Home)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: the session uid gets no passwd entry in the sandbox (HOME is still set): %v\n", err)
+	}
 	checkShare := func(dir string) error {
 		return config.CheckShare(dir, e.configEnv())
 	}
@@ -84,7 +88,7 @@ func (e *env) buildRun(rs *runState) error {
 		Resolve:    filepath.EvalSymlinks,
 		CheckShare: checkShare,
 		CommandWithBinds: func(binds applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(rs.cfg, rs.uid, rs.hostAddrs, hostname, gateway, binds, sessionUser(rs.execIn.GID, e.paths.Home))
+			return applecontainer.InitCommand(rs.cfg, rs.uid, rs.hostAddrs, hostname, gateway, binds, su)
 		},
 	}
 	lowered, binds, err := applecontainer.Lower(in)
@@ -125,19 +129,48 @@ func (e *env) buildRun(rs *runState) error {
 	return nil
 }
 
-// sessionUser names the session uid in an Apple container guest: the host
-// user's short name, gid and home. Without a usable name it is empty, and the
-// guest keeps an unnamed uid as before.
-func sessionUser(gid int, home string) initd.SessionUser {
-	name := os.Getenv("USER")
+// hostUserName is the host user's short name ($USER when the user database
+// has none).
+func hostUserName() string {
 	if u, err := user.Current(); err == nil && u.Username != "" {
-		name = u.Username
+		return u.Username
 	}
-	su := initd.SessionUser{Name: name, GID: gid, Home: home}
-	if su.Validate() != nil {
-		return initd.SessionUser{}
+	return os.Getenv("USER")
+}
+
+// sessionUser names the session uid in an Apple container guest (spec 12.3):
+// the host user's short name, gid and home. A name the guest cannot use (a
+// directory account such as first.last@corp, a space, more than 32 bytes) is
+// made valid rather than dropped. When no entry can be built (a home with
+// ':', a gid _init refuses) it returns an empty SessionUser and the reason,
+// and the guest keeps an unnamed uid.
+func sessionUser(name string, gid int, home string) (initd.SessionUser, error) {
+	su := initd.SessionUser{Name: guestUserName(name), GID: gid, Home: home}
+	if err := su.Validate(); err != nil {
+		return initd.SessionUser{}, err
 	}
-	return su
+	return su, nil
+}
+
+// guestUserName maps name onto initd's user name syntax: bytes outside
+// [A-Za-z0-9_.-] become '_', a leading '.' or '-' too, and it is cut to 32
+// bytes. An empty name becomes "user".
+func guestUserName(name string) string {
+	b := []byte(name)
+	for i, c := range b {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' ||
+			(i > 0 && (c == '.' || c == '-'))
+		if !ok {
+			b[i] = '_'
+		}
+	}
+	if len(b) > 32 {
+		b = b[:32]
+	}
+	if len(b) == 0 {
+		return "user"
+	}
+	return string(b)
 }
 
 // goDownloadBusy says why the Go module download must not run now: the

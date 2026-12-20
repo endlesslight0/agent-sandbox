@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"k8c.io/agent-sandbox/internal/config"
 )
 
 var goDL = GoDownload{
@@ -239,5 +241,17 @@ fi
 		} else if dl[0] != filepath.Join(bin, "go") && dl[0] != "go" {
 			t.Errorf("download ran %q, want the image's go", dl[0])
 		}
+	}
+}
+
+// The download writes the go-mod cache at the destination where the "go"
+// preset mounts it, and the app finds that mount by GoModCache: one
+// definition, so the two cannot drift apart.
+func TestGoModCacheIsThePresetMount(t *testing.T) {
+	if GoModCache != config.GoModCacheDst {
+		t.Errorf("GoModCache = %q, want config.GoModCacheDst %q", GoModCache, config.GoModCacheDst)
+	}
+	if !slices.Contains(config.CachePresets["go"], config.CacheVolume{Suffix: config.GoModSuffix, Dst: GoModCache, EnvVar: "GOMODCACHE"}) {
+		t.Errorf("the go preset has no %s volume at %s: %+v", config.GoModSuffix, GoModCache, config.CachePresets["go"])
 	}
 }
