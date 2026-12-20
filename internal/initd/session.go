@@ -102,11 +102,22 @@ func CheckSessionStatus(status []byte, uid, gid int) error {
 	if uid <= 0 {
 		return fmt.Errorf("the requested session uid %d is not a valid non-root uid", uid)
 	}
-	if gid <= 0 {
-		return fmt.Errorf("the requested session gid %d is not a valid gid", gid)
+	if err := CheckSessionGID(gid); err != nil {
+		return err
 	}
 	// The session's own gid may also be its one supplementary group.
 	return checkDropped(fields, uid, gid, gid)
+}
+
+// CheckSessionGID refuses a requested session gid the `_session` shim will
+// not run a command with (gid 0 or negative). The wrapper checks it before
+// starting an Apple sandbox, so a host user whose primary group is wheel gets
+// an error instead of a sandbox whose every session exits 126.
+func CheckSessionGID(gid int) error {
+	if gid <= 0 {
+		return fmt.Errorf("the requested session gid %d is not a valid gid", gid)
+	}
+	return nil
 }
 
 // checkDropped is the privilege state both verifiers require: all four Uid

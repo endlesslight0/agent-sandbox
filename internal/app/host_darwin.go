@@ -52,6 +52,11 @@ func (e *env) lockBinStage(ctx context.Context) (func(), error) {
 
 // buildRun builds the Apple container run and exec argv.
 func (e *env) buildRun(rs *runState) error {
+	// The _session shim refuses gid 0 (spec 4.3): fail before anything is
+	// created rather than start a sandbox in which every session exits 126.
+	if err := initd.CheckSessionGID(rs.execIn.GID); err != nil {
+		return fmt.Errorf("%w: your primary group cannot be the session group on Apple container; run agent-sandbox with a non-zero primary gid", err)
+	}
 
 	// The sandbox's own network outlives its container (a replaced
 	// container reuses it); stop and prune remove it. It is ensured before
@@ -70,6 +75,9 @@ func (e *env) buildRun(rs *runState) error {
 		return err
 	}
 	hostname := project.Hostname(rs.proj.Root)
+	// A gid _init refuses here but _session accepts (nobody's or the
+	// proxy's) or a home with ':' still leaves a usable session: only the
+	// passwd entry is skipped.
 	su, err := sessionUser(hostUserName(), rs.execIn.GID, e.paths.Home)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agent-sandbox: the session uid gets no passwd entry in the sandbox (HOME is still set): %v\n", err)

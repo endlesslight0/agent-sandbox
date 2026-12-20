@@ -78,3 +78,19 @@ func TestCheckSessionStatus(t *testing.T) {
 		}
 	}
 }
+
+// The wrapper's pre-start gid check is the shim's: a gid it accepts is one
+// CheckSessionStatus accepts, and gid 0 or below is refused by both.
+func TestCheckSessionGID(t *testing.T) {
+	for _, gid := range []int{-1, 0} {
+		if err := CheckSessionGID(gid); err == nil {
+			t.Errorf("CheckSessionGID(%d) accepted", gid)
+		}
+	}
+	if err := CheckSessionGID(20); err != nil {
+		t.Errorf("CheckSessionGID(20) = %v", err)
+	}
+	if err := CheckSessionStatus([]byte(goodSessionStatus), 502, 20); err != nil {
+		t.Errorf("CheckSessionStatus with an accepted gid = %v", err)
+	}
+}

@@ -3,9 +3,16 @@
 package app
 
 import (
+	"context"
+	"strings"
 	"testing"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/initd"
+	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/sandbox"
 )
 
 // The session uid gets a passwd entry even when the host's short name is
@@ -48,5 +55,31 @@ func TestSessionUser(t *testing.T) {
 				t.Errorf("result does not validate: %v", err)
 			}
 		})
+	}
+}
+
+// A host gid the _session shim refuses (gid 0, for a user whose primary
+// group is wheel) fails the start before anything is created: a warning and
+// a sandbox whose every session exits 126 would be worse (spec 4.3, 12.3).
+func TestBuildRunRefusesSessionGIDTheShimRefuses(t *testing.T) {
+	f := &applecontainertest.Fake{}
+	e := &env{
+		paths: paths.Paths{Home: "/Users/alice", RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	rs := &runState{
+		ctx: context.Background(), o: RunOptions{Name: "default"},
+		proj: project.Project{Root: "/Users/alice/src/p", ID: "p-1"}, container: "asb-p-1-default",
+		uid: 501, execIn: sandbox.ExecInput{Container: "asb-p-1-default", UID: 501, GID: 0},
+	}
+	err := e.buildRun(rs)
+	if err == nil || !strings.Contains(err.Error(), "gid 0") {
+		t.Fatalf("buildRun = %v, want an error naming gid 0", err)
+	}
+	if calls := f.Calls(); len(calls) != 0 {
+		t.Errorf("engine calls before the gid was refused: %q", calls)
+	}
+	if rs.networkCreated {
+		t.Error("networkCreated set for a refused start")
 	}
 }

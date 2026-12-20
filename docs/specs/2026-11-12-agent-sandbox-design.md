@@ -1415,7 +1415,7 @@ CMD`. The secret values are in the exec CLI process environment only; the argv c
 the same in-memory values; no file is created. `HOME` is passed explicitly and `_init` adds a passwd/group entry for the session
 uid (`--user-name`/`--gid`/`--home`), since Apple exec has no passwd entry for the host
 uid (a host short name outside `[A-Za-z0-9_.-]`, or longer than 32 bytes, is made valid by replacing the other bytes
-with `_` and cutting it; when no entry can be built, a home containing `:` for example, the run says so on stderr); `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
+with `_` and cutting it; when no entry can be built, a home containing `:` for example, the run says so on stderr; a host primary gid of 0, which `_session` refuses, fails the start with an error before the sandbox network is created, instead of a sandbox whose every session exits 126); `safe.directory=*` is added in both git modes because for about the first second after the sandbox starts the
 root of a virtiofs mount appears root-owned (0:0), and git refuses such a repository (verified; the first command of
 a fresh sandbox fails otherwise). Home and cache state are host directories under
 `<data>/volumes/<project-id>/<suffix>` prepared under the per-volume lock (section 3.5): fresh directories copy the

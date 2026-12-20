@@ -82,6 +82,7 @@ chmod 600 ~/.config/agent-sandbox/secrets.env
 ## macOS (Apple container)
 
 Requirements: macOS 26 or newer, Apple silicon (Intel Macs are not supported), Apple `container` 1.7.0 or newer.
+Your primary group must not be gid 0 (`wheel`): sessions run as your uid:gid and refuse gid 0, so a start with it fails.
 Install it with `brew install container`, then start its service once:
 
 ```sh
