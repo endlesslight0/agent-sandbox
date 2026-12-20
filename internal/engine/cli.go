@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 )
 
 // CLI runs the engine binary.
@@ -32,6 +33,7 @@ func (c CLI) bin() string {
 // Output implements Runner.
 func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	killGroupOnCancel(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -80,4 +82,36 @@ func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
 		return -1, err
 	}
 	return 0, nil
+}
+
+// killGroupOnCancel makes a cancelled Output kill the CLI's whole process
+// group: the engine CLI can run the real work in a child of its own (a shell
+// wrapper), and exec kills only the direct child, while a grandchild holding
+// stdout open would keep Wait blocked past the context. WaitDelay bounds the
+// wait for I/O too, so an escaped process cannot block it forever. Not for
+// Stream: an interactive session must stay in the terminal's foreground
+// process group to receive Ctrl-C.
+func killGroupOnCancel(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return killGroup(cmd.Process) }
+	cmd.WaitDelay = time.Second
+}
+
+// killGroup kills the process group led by p. exec.Cmd's default Cancel
+// reports os.ErrProcessDone when the process already finished, and so does
+// killGroup, to keep the cancel race from turning a successful command into
+// an error. p.Signal(0) answers race-free for a waited process, and ESRCH
+// from the group kill is mapped too: a reaped pid, and so group id, may have
+// been reused between the check and the kill.
+func killGroup(p *os.Process) error {
+	if err := p.Signal(syscall.Signal(0)); errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	if err := syscall.Kill(-p.Pid, syscall.SIGKILL); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	return nil
 }

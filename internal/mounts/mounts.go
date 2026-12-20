@@ -6,6 +6,7 @@ package mounts
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/config"
@@ -44,6 +45,22 @@ type Volume struct {
 
 // BinaryPath is where the agent-sandbox binary is mounted in the container.
 const BinaryPath = "/usr/local/bin/agent-sandbox"
+
+// HashBinarySrc stands in for the staged binary's source when hashing the
+// policy (spec 2.4), so the content-addressed path does not change the hash.
+const HashBinarySrc = "/agent-sandbox-binary/agent-sandbox"
+
+// NormalizeForHash returns a copy of mounts with the binary mount's source
+// replaced by HashBinarySrc, for policy hashing.
+func NormalizeForHash(ms []Mount) []Mount {
+	out := slices.Clone(ms)
+	for i := range out {
+		if !out[i].Volume && out[i].Dst == BinaryPath {
+			out[i].Src = HashBinarySrc
+		}
+	}
+	return out
+}
 
 // Input is everything the plan depends on.
 type Input struct {

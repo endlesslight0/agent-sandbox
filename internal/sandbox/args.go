@@ -44,6 +44,7 @@ const hostAddrFlag = "--host-addr="
 // only stale, see the image-id and binary labels.
 func ConfigHash(in RunInput) string {
 	in.Image = ""
+	in.Mounts = mounts.NormalizeForHash(in.Mounts)
 	h := sha256.New()
 	for _, a := range runArgs(in, nil) {
 		if strings.HasPrefix(a, hostAddrFlag) {

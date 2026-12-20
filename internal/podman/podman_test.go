@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -235,18 +236,46 @@ func TestPruneCommands(t *testing.T) {
 }
 
 func TestVolumeInitArgs(t *testing.T) {
-	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "")
-	want := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
-		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("no seed (-want +got):\n%s", diff)
+	base := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
+		"--cap-drop=all", "--security-opt", "no-new-privileges"}
+	checkScript := func(t *testing.T, script string, wantSeed bool) {
+		t.Helper()
+		if !strings.HasPrefix(script, "set -e\n") {
+			t.Errorf("marker script lacks set -e: %q", script)
+		}
+		if got := strings.Contains(script, "cp -R --preserve=mode,timestamps /seed/. /v/\n"); got != wantSeed {
+			t.Errorf("marker script seed copy = %v, want %v: %q", got, wantSeed, script)
+		}
+		for _, want := range []string{"repair_tree()", "chmod u+rwx \"$1\"", "remove_marker()", "[ -L \"$1\" ]"} {
+			if !strings.Contains(script, want) {
+				t.Errorf("marker script lacks %q: %q", want, script)
+			}
+		}
+		if !strings.HasSuffix(script, "touch /v/.agent-sandbox-volume\n") {
+			t.Errorf("marker is not written last: %q", script)
+		}
+		if seedIdx, touchIdx := strings.Index(script, "cp -R"), strings.Index(script, "touch /v/.agent-sandbox-volume"); wantSeed && (seedIdx < 0 || seedIdx > touchIdx) {
+			t.Errorf("seed copy not before marker: %q", script)
+		}
 	}
-	got = podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1")
-	want = append(want[:len(want)-3], "-v", "/run/seed-1:/seed:ro,Z", "img",
-		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/.agent-sandbox-volume")
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("seed (-want +got):\n%s", diff)
+	checkArgv := func(t *testing.T, got, wantPrefix []string, wantSeed bool) {
+		t.Helper()
+		if len(got) != len(wantPrefix)+1 {
+			t.Fatalf("argv length = %d, want %d: %q", len(got), len(wantPrefix)+1, got)
+		}
+		if diff := cmp.Diff(wantPrefix, got[:len(got)-1]); diff != "" {
+			t.Errorf("argv prefix (-want +got):\n%s", diff)
+		}
+		checkScript(t, got[len(got)-1], wantSeed)
 	}
+	noSeedPrefix := append(slices.Clone(base), "-v", "vol:/v:U", "img", "sh", "-c")
+	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "", false), noSeedPrefix, false)
+	seedPrefix := append(slices.Clone(base), "-v", "vol:/v:U", "-v", "/run/seed-1:/seed:ro,Z", "img", "sh", "-c")
+	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1", false), seedPrefix, true)
+	// An existing volume gets no :U recursive chown and no seed copy, even if
+	// a seed argument is passed.
+	existingPrefix := append(slices.Clone(base), "-v", "vol:/v", "img", "sh", "-c")
+	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1", true), existingPrefix, false)
 }
 
 func TestCountSessions(t *testing.T) {
