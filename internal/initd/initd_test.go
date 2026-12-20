@@ -3,6 +3,8 @@ package initd
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -176,5 +178,54 @@ func TestParseExit(t *testing.T) {
 		if code != tc.code || ok != tc.ok {
 			t.Errorf("%s: ParseExit = %d, %v; want %d, %v", name, code, ok, tc.code, tc.ok)
 		}
+	}
+}
+
+// _init's idle tracker skips the allowlist proxy (its uid) and the
+// short-lived nobody-uid probes the wrapper runs (`_ready`, `_sessions`), but
+// counts every other process, including one running as nobody: a session is
+// any process other than PID 1 and the proxy (spec 4.4).
+func TestSessionExcluder(t *testing.T) {
+	proc := t.TempDir()
+	write := func(pid, uid, cmdline string) {
+		dir := filepath.Join(proc, pid)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(pid+" (x) S 0 "+pid+" "+pid), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "status"), []byte("Uid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if cmdline != "" {
+			if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte(cmdline), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	nobody, proxy := strconv.Itoa(NobodyID), strconv.Itoa(ProxyID)
+	write("10", "501", "bash\x00")                                                     // a session
+	write("11", nobody, "/opt/agent-sandbox/bin/agent-sandbox\x00_ready\x00")          // Apple ready probe
+	write("12", nobody, "/opt/agent-sandbox/bin/agent-sandbox\x00_sessions\x00")       // Apple status probe
+	write("13", nobody, "/usr/local/bin/agent-sandbox\x00_ready\x00")                  // podman ready probe
+	write("14", proxy, "/usr/local/bin/agent-sandbox\x00_proxy\x00")                   // the proxy
+	write("15", nobody, "make\x00-j4\x00")                                             // a job running as nobody
+	write("16", nobody, "")                                                            // nobody, cmdline unreadable
+	write("17", "501", "/opt/agent-sandbox/bin/agent-sandbox\x00_sessions\x00")        // not nobody
+	write("18", nobody, "/opt/agent-sandbox/bin/agent-sandbox\x00_ready\x00extra\x00") // not the probe's argv
+	write("19", nobody, "/tmp/agent-sandbox\x00_ready\x00")                            // not the staged binary
+	excluded := sessionExcluder(proc)
+	var got []int
+	for pid := 10; pid <= 19; pid++ {
+		if excluded(pid) {
+			got = append(got, pid)
+		}
+	}
+	if want := []int{11, 12, 13, 14}; !slices.Equal(got, want) {
+		t.Errorf("excluded pids = %v, want %v", got, want)
+	}
+	if n, err := CountSessions(proc, excluded); err != nil || n != 6 {
+		t.Errorf("CountSessions = %d, %v; want 6", n, err)
 	}
 }

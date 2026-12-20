@@ -1578,3 +1578,17 @@ func TestNoRuntimeNamedVolumes(t *testing.T) {
 		t.Error("Apple container implements engine.VolumeInitializer")
 	}
 }
+
+// _init's idle tracker recognises the nobody-uid probes by the staged
+// binary's path; both engines' paths must be in initd.ProbeBinaries, or a
+// status loop would keep an idle sandbox alive.
+func TestProbeBinariesMatchStagedPaths(t *testing.T) {
+	for _, p := range []string{applecontainer.BinaryPath, mounts.BinaryPath} {
+		if !slices.Contains(initd.ProbeBinaries(), p) {
+			t.Errorf("initd.ProbeBinaries() = %v lacks %q", initd.ProbeBinaries(), p)
+		}
+	}
+	if args := applecontainer.ReadyArgs("c"); !slices.Equal(args[len(args)-2:], []string{applecontainer.BinaryPath, "_ready"}) {
+		t.Errorf("ReadyArgs = %v, want it to end in the staged binary and _ready", args)
+	}
+}

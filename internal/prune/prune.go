@@ -233,7 +233,19 @@ func Make(inv Inventory, o Options) Plan {
 			id := stagedProjectID(name, roots, o.ProjectID)
 			switch o.Scope {
 			case ScopeProject:
-				if !stagedForProject(name, o.ProjectID) {
+				// id is the longest known matching project ID: a longer
+				// project's copy (its ID prefixed by this one's) is not
+				// this project's.
+				if id != o.ProjectID {
+					continue
+				}
+				// A longer project that left nothing else behind is not
+				// known, and its copy's name also parses as this
+				// project's; keep it rather than guess.
+				if stagedAmbiguous(name, o.ProjectID) {
+					it := item(Staged, name, name, id)
+					it.Reason = "may belong to another project whose ID starts with this one's; --orphaned or --all-projects removes it"
+					p.Keep = append(p.Keep, it)
 					continue
 				}
 			case ScopeOrphaned:
@@ -443,6 +455,37 @@ func stagedForProject(name, projectID string) bool {
 	}
 	rest, ok := strings.CutPrefix(name, "asb-"+projectID+"-")
 	return ok && project.ValidateName(rest) == nil
+}
+
+// stagedAmbiguous reports whether a staged-copy name that parses as
+// asb-<projectID>-<sandbox name> also parses as the container name of a
+// longer project ID that starts with projectID: asb-<projectID>-<rest>-<8
+// hex>-<sandbox name> (ComputeID is <sanitized basename>-<8 hex>, and a
+// basename can sanitize to <projectID>[-<rest>]).
+func stagedAmbiguous(name, projectID string) bool {
+	rest, ok := strings.CutPrefix(name, "asb-"+projectID+"-")
+	if !ok {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] != '-' || i < 8 || project.ValidateName(rest[i+1:]) != nil {
+			continue
+		}
+		hash := rest[i-8 : i]
+		if (i == 8 || rest[i-9] == '-') && isLowerHex(hash) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLowerHex(s string) bool {
+	for _, c := range []byte(s) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // stopped reports whether a container in this state runs nothing, so

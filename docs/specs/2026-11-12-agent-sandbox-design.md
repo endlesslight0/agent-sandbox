@@ -193,9 +193,13 @@ shared prune lock. This relies on podman's exit 125 for its own failures; on App
   and container run, or a container removed outside agent-sandbox, must not leave a kubeconfig copy behind. Only
   single-component entries named like a container are considered, a listed container's copies are kept (they go
   with it), and an entry that is a symlink is unlinked itself, never followed. The container-name directory is a
-  cleanup-only naming convention, not label reconstruction: an explicit project scope selects only entries whose
-  name matches that project ID, while `--orphaned` and `--all-projects` remove every staged entry whose container is
-  gone (a staged copy is useless without its container, even when its project root or ID is unknown).
+  cleanup-only naming convention, not label reconstruction: an entry belongs to the longest known project ID (one
+  with a recorded root, or the current project's) whose `asb-<id>-<valid sandbox name>` it matches, and an explicit
+  project scope selects only entries that belong to that project ID. Project IDs can prefix each other (a project
+  whose basename sanitizes to another's ID), so an entry whose remainder also parses as `<…-><8 hex>-<sandbox name>`
+  of a longer, unknown ID is kept with a reason rather than guessed; `--orphaned` and `--all-projects` remove every
+  staged entry whose container is gone (a staged copy is useless without its container, even when its project root
+  or ID is unknown).
 - `volumes`: home and cache state (section 3.5): named runtime volumes on Linux, host directories under
   `<data>/volumes/<project-id>/` on macOS. Kept while any container of their project remains, so with a running
   sandbox they need `containers --force` in the same run. Host directories are removed only when their project
@@ -650,7 +654,11 @@ podman run -d
    drop PID 1 cannot create files in `/run/asb`, and the container has no `CAP_CHOWN`, hence the early descriptor.
 6. Supervise:
    - reap zombies (PID 1 duty);
-   - every 5 s, scan `/proc`. A session is any process other than PID 1 and the proxy's process tree;
+   - every 5 s, scan `/proc`. A session is any process other than PID 1 and the proxy's process tree (uid 65533).
+     The wrapper's short-lived `_ready` and `_sessions` probes (uid 65534 with argv exactly the staged binary and the
+     subcommand) are not counted either, so a `status` loop cannot keep an idle sandbox alive; any other process,
+     including one running as nobody, is a session. (`_sessions` itself excludes every nobody process for display,
+     matching podman's `SessionCount`.)
    - when no session process has existed for a continuous `idle_timeout`, exit 0. The exited container is removed by
      the wrapper's next run or by `stop`;
    - if the proxy exits, exit non-zero (fail closed rather than run without a proxy);

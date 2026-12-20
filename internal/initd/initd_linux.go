@@ -229,17 +229,6 @@ func startProxy(o Options) (int, error) {
 	}
 }
 
-// sessionExcluder reports whether pid is not a session: the allowlist proxy
-// and the nobody-uid probes the Apple engine runs (`_ready`, `_sessions`),
-// matching podman's SessionCount. Counting a probe would reset the idle
-// timer and keep a sandbox without real sessions alive.
-func sessionExcluder(procDir string) func(pid int) bool {
-	return func(pid int) bool {
-		uid, ok := ProcUID(procDir, pid)
-		return ok && (uid == ProxyID || uid == NobodyID)
-	}
-}
-
 func supervise(o Options, proxyPID int, sigs <-chan os.Signal, log io.Writer) int {
 	tick := time.NewTicker(o.Interval)
 	defer tick.Stop()

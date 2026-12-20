@@ -228,7 +228,11 @@ func bindMountpoint(path string) error {
 // symlink. With readOnly it then remounts the target read-only, but only
 // after reopening it through its pinned parent and verifying it is still the
 // source's file or directory: a target swapped under us fails instead of
-// remounting an unrelated file or mount read-only.
+// remounting an unrelated file or mount read-only. The identity check alone
+// does not prove the reopened entry is the new bind (a hard link to src
+// passes it); mount_setattr does, since it refuses with EINVAL any path that
+// is not a mount root, so a swapped target never remounts the covering
+// filesystem. applyBinds then verifies every target in mountinfo.
 func bindNoFollow(src, dst string, readOnly bool) error {
 	srcfd, err := openNoFollow(src)
 	if err != nil {

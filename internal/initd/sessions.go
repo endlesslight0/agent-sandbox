@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +63,46 @@ func sessionsMain(procDir string, self int, out io.Writer) int {
 	}
 	fmt.Fprintln(out, n)
 	return 0
+}
+
+// sessionExcluder reports whether pid is not a session for _init's idle
+// tracker: the allowlist proxy (ProxyID) and the wrapper's short-lived
+// probes, `_ready` and `_sessions`, run as nobody from the staged binary.
+// Counting a probe would let a status loop keep a sandbox without sessions
+// alive. Any other process counts, including one running as nobody: a
+// session is anything but PID 1 and the proxy (spec 4.4). `_sessions`
+// itself still excludes every nobody process for display, matching podman's
+// SessionCount.
+func sessionExcluder(procDir string) func(pid int) bool {
+	return func(pid int) bool {
+		uid, ok := ProcUID(procDir, pid)
+		if !ok {
+			return false
+		}
+		return uid == ProxyID || (uid == NobodyID && isProbe(procDir, pid))
+	}
+}
+
+// ProbeBinaries are the staged binary's in-guest paths from which the
+// wrapper runs its probes: mounts.BinaryPath (podman) and
+// applecontainer.BinaryPath (Apple container), which import this package.
+func ProbeBinaries() []string {
+	return []string{"/usr/local/bin/agent-sandbox", "/opt/agent-sandbox/bin/agent-sandbox"}
+}
+
+// isProbe reports whether pid's argv is exactly a probe's: a staged binary
+// path followed by `_ready` or `_sessions`. An unreadable cmdline is not a
+// probe, so the process counts as a session.
+func isProbe(procDir string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return false
+	}
+	argv := strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
+	if len(argv) != 2 || !slices.Contains(ProbeBinaries(), argv[0]) {
+		return false
+	}
+	return argv[1] == "_ready" || argv[1] == "_sessions"
 }
 
 // ProcUID returns a process's real uid from /proc/<pid>/status. It is used

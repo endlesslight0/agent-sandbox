@@ -5,7 +5,6 @@ package initd
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -68,29 +67,5 @@ func TestEnsureReadyDirIsSearchable(t *testing.T) {
 	}
 	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o700 {
 		t.Errorf("symlink target mode changed: %v, %v", fi.Mode().Perm(), err)
-	}
-}
-
-// The idle tracker does not count the nobody-uid probes (`_ready`,
-// `_sessions`) or the proxy as sessions.
-func TestSessionExcluderSkipsProbes(t *testing.T) {
-	proc := t.TempDir()
-	write := func(pid, uid string) {
-		dir := filepath.Join(proc, pid)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(pid+" (x) S 0 "+pid+" "+pid), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "status"), []byte("Uid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write("10", "501") // a real session
-	write("11", strconv.Itoa(NobodyID))
-	write("12", strconv.Itoa(ProxyID))
-	if n, err := CountSessions(proc, sessionExcluder(proc)); err != nil || n != 1 {
-		t.Errorf("CountSessions = %d, %v; want 1 (the real session)", n, err)
 	}
 }

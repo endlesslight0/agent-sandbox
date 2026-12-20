@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
@@ -530,6 +531,93 @@ func TestMakeOrphanedStagedCopies(t *testing.T) {
 			if it.Kind == Staged && it.Ref != it.Name {
 				t.Errorf("%s: staged item ref %q != name %q", tc.name, it.Ref, it.Name)
 			}
+		}
+	}
+}
+
+// A project ID can be a prefix of another's: ComputeID("/src/proj-1234abcd")
+// starts with the ID of a project whose sanitized basename is "proj". A
+// project prune must not remove the longer project's orphaned staged copy,
+// whether that project is known (attributed to its longest matching ID) or
+// unknown (the name is ambiguous, so the copy is kept for --orphaned/--all).
+func TestMakeStagedCopiesOfPrefixProject(t *testing.T) {
+	shortRoot := "/src/proj"
+	short := project.ComputeID(shortRoot)
+	longRoot := "/src/" + short
+	long := project.ComputeID(longRoot)
+	if !strings.HasPrefix(long, short+"-") {
+		t.Fatalf("test setup: %q is not prefixed by %q", long, short)
+	}
+	longStaged := "asb-" + long + "-default"
+	ownStaged := "asb-" + short + "-dev"
+	for _, tc := range []struct {
+		name string
+		inv  Inventory
+		keep []string
+	}{
+		{
+			name: "longer project known by its volume",
+			inv: Inventory{
+				Volumes: []podman.Volume{{Name: "asb-" + long + "-home", Labels: volLabels(longRoot)}},
+				Staged:  []string{longStaged, ownStaged},
+			},
+		},
+		{
+			name: "longer project unknown",
+			inv:  Inventory{Staged: []string{longStaged, ownStaged}},
+			keep: []string{"staged " + longStaged + ": may belong to another project whose ID starts with this one's; --orphaned or --all-projects removes it"},
+		},
+	} {
+		p := Make(tc.inv, Options{Kinds: Kinds{Containers: true}, ProjectID: short, Exists: exists})
+		var got []string
+		for _, it := range p.Remove {
+			if it.Kind == Staged {
+				got = append(got, it.Name)
+				if it.ProjectID != short {
+					t.Errorf("%s: staged %s attributed to %q, want %q", tc.name, it.Name, it.ProjectID, short)
+				}
+			}
+		}
+		if diff := cmp.Diff([]string{ownStaged}, got); diff != "" {
+			t.Errorf("%s: prune of project %s staged removals (-want +got):\n%s", tc.name, short, diff)
+		}
+		if diff := cmp.Diff(tc.keep, render(p.Keep), cmpopts.EquateEmpty()); diff != "" {
+			t.Errorf("%s: keep (-want +got):\n%s", tc.name, diff)
+		}
+	}
+	// --all still removes both, each attributed to its own project when known.
+	inv := Inventory{
+		Volumes: []podman.Volume{{Name: "asb-" + long + "-home", Labels: volLabels(longRoot)}},
+		Staged:  []string{longStaged, ownStaged},
+	}
+	p := Make(inv, Options{Kinds: Kinds{Containers: true}, Scope: ScopeAll, Exists: exists})
+	ids := map[string]string{}
+	for _, it := range p.Remove {
+		if it.Kind == Staged {
+			ids[it.Name] = it.ProjectID
+		}
+	}
+	if ids[longStaged] != long {
+		t.Errorf("--all: staged %s attributed to %q, want %q (plan %v)", longStaged, ids[longStaged], long, render(p.Remove))
+	}
+}
+
+func TestStagedAmbiguous(t *testing.T) {
+	const id = "proj-1234abcd"
+	for name, want := range map[string]bool{
+		"asb-" + id + "-default":                             false,
+		"asb-" + id + "-dev-2":                               false,
+		"asb-" + id + "-5678efab":                            false, // no sandbox name after the hash
+		"asb-" + id + "-5678efab-default":                    true,  // basename "proj-1234abcd"
+		"asb-" + id + "-x-5678efab-default":                  true,  // basename "proj-1234abcd-x"
+		"asb-" + id + "-x5678efab-default":                   false, // hash not after a dash
+		"asb-" + id + "-5678EFAB-default":                    false, // not lowercase hex
+		"asb-" + id + "-5678efgh-default":                    false, // not hex
+		"asb-" + id + "-5678efab-" + strings.Repeat("a", 32): false, // invalid sandbox name
+		"asb-other-1234abcd-5678efab-default":                false,
+	} {
+		if got := stagedAmbiguous(name, id); got != want {
+			t.Errorf("stagedAmbiguous(%q) = %v, want %v", name, got, want)
 		}
 	}
 }
