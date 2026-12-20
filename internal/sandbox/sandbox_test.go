@@ -470,3 +470,93 @@ func TestReplaceMismatch(t *testing.T) {
 		}
 	}
 }
+
+// Ensure waits for the project start lock, so no sandbox of the project can
+// start while another invocation is checking and running git gc.
+func TestEnsureWaitsForProjectLock(t *testing.T) {
+	w := &world{}
+	s, f, _ := newSandbox(t, w)
+	s.ProjectLock = filepath.Join(t.TempDir(), "project.lock")
+	unlock, err := flock.Lock(s.ProjectLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Ensure(context.Background()) }()
+	select {
+	case err := <-done:
+		t.Fatalf("Ensure did not wait for ProjectLock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if len(f.CallsWith("run", "-d")) != 0 {
+		t.Errorf("started the container while ProjectLock was held: %q", f.Calls())
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ensure did not proceed after ProjectLock was released")
+	}
+}
+
+// A new container is started from Replan's argv, computed once no container
+// of the sandbox runs: after a replaced one is stopped and removed.
+func TestReplanRunsAfterReplacedContainerIsGone(t *testing.T) {
+	w := &world{state: "running", labels: map[string]string{labels.Config: "h0", labels.GitMode: "ro", labels.ImageID: "img1", labels.Binary: "bin1"}}
+	s, f, _ := newSandbox(t, w)
+	s.ConfigHash, s.GitMode, s.ImageID, s.BinaryHash = "h1", "ro", "img1", "bin1"
+	s.Replace = true
+	replanned := []string{"run", "-d", "--name", "asb-x-default", "img", "replanned"}
+	var callsBefore [][]string
+	s.Replan = func(context.Context) ([]string, string, error) {
+		callsBefore = f.Calls()
+		return replanned, "h2", nil
+	}
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.CallsWith("stop")) != 1 || len(f.CallsWith("rm")) != 1 {
+		t.Fatalf("not replaced: %q", f.Calls())
+	}
+	if !slices.ContainsFunc(callsBefore, func(c []string) bool { return c[0] == "rm" }) {
+		t.Errorf("Replan ran before the old container was removed: %q", callsBefore)
+	}
+	runs := f.CallsWith("run", "-d")
+	if len(runs) != 1 || !slices.Equal(runs[0], replanned) {
+		t.Errorf("run = %q, want the replanned argv", runs)
+	}
+	if s.ConfigHash != "h2" {
+		t.Errorf("ConfigHash = %q, want the replanned hash", s.ConfigHash)
+	}
+}
+
+func TestReplanErrorStartsNothing(t *testing.T) {
+	w := &world{}
+	s, f, _ := newSandbox(t, w)
+	s.Replan = func(context.Context) ([]string, string, error) {
+		return nil, "", fmt.Errorf("symlinked deny entry")
+	}
+	if _, err := s.Exec(context.Background(), execArgv); err == nil || !strings.Contains(err.Error(), "symlinked") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.CallsWith("run", "-d")) != 0 || len(sessionExecs(f)) != 0 {
+		t.Errorf("started anyway: %q", f.Calls())
+	}
+}
+
+// A running sandbox that matches is used as is: no Replan, no new mounts.
+func TestReplanNotCalledForRunningSandbox(t *testing.T) {
+	w := &world{state: "running", labels: map[string]string{labels.Config: "h1", labels.GitMode: "ro", labels.ImageID: "img1", labels.Binary: "bin1"}}
+	s, _, _ := newSandbox(t, w)
+	s.ConfigHash, s.GitMode, s.ImageID, s.BinaryHash = "h1", "ro", "img1", "bin1"
+	s.Replan = func(context.Context) ([]string, string, error) {
+		t.Error("Replan called for a running sandbox")
+		return nil, "", nil
+	}
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+}

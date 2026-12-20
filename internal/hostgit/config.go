@@ -50,9 +50,10 @@ func (c Config) All(key string) []string {
 	return out
 }
 
-// Includes returns every include.path and includeIf.*.path target, as a
-// clean absolute path, in the order they were followed, whether or not the
-// file exists: host git reads a missing include as soon as it appears.
+// Includes returns every include.path and includeIf.*.path target, as an
+// absolute path not cleaned (a `..` after a symlink resolves against the
+// link), in the order they were followed, whether or not the file exists:
+// host git reads a missing include as soon as it appears.
 func (c Config) Includes() []string {
 	return c.includes
 }
@@ -124,14 +125,19 @@ func (c *Config) parseFile(path, home string, depth int) error {
 		c.entries = append(c.entries, entry{key: key, value: value})
 
 		if strings.ToLower(name) == "path" && (section == "include" || strings.HasPrefix(section, "includeif.")) {
+			// Kept uncleaned, like git and the kernel see it: a `..` after
+			// a symlink resolves against the link's target, so cleaning
+			// could name another file (see insideRel).
 			inc := value
 			switch {
 			case strings.HasPrefix(inc, "~/"):
-				inc = filepath.Join(home, inc[2:])
+				inc = home + "/" + inc[2:]
 			case !filepath.IsAbs(inc):
-				inc = filepath.Join(filepath.Dir(path), inc)
+				// Like git: the including file's path up to its last
+				// slash, not filepath.Dir, which would clean it.
+				inc = path[:strings.LastIndexByte(path, '/')+1] + inc
 			}
-			c.includes = append(c.includes, filepath.Clean(inc))
+			c.includes = append(c.includes, inc)
 			if err := c.parseFile(inc, home, depth+1); err != nil {
 				return err
 			}

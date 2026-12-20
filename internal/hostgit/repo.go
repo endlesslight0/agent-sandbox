@@ -88,45 +88,145 @@ func RepoConfig(root string, env Env) (Config, error) {
 // HooksPathsInside returns every core.hooksPath value, from any config
 // level, that points inside root, as root-relative paths. Git resolves a
 // relative hooksPath against the worktree root. Over-approximating (all
-// levels, not just the effective one) is deliberate.
-func HooksPathsInside(cfg Config, root, home string) []string {
+// levels, not just the effective one) is deliberate. A value that reaches
+// root only through a symlink (a symlinked home, or an absolute path via a
+// link) counts too; see insideRel, which also refuses a value it cannot
+// protect.
+func HooksPathsInside(cfg Config, root, home string) ([]string, error) {
+	root = fspath.Real(root)
 	var out []string
 	for _, v := range cfg.All("core.hooksPath") {
 		p := v
+		// Joined without filepath.Join, which would clean away a `..`
+		// that the kernel resolves against a symlink (see insideRel).
 		switch {
 		case p == "":
 			continue
 		case strings.HasPrefix(p, "~/"):
-			p = filepath.Join(home, p[2:])
+			p = home + "/" + p[2:]
 		case !filepath.IsAbs(p):
-			p = filepath.Join(root, p)
+			p = root + "/" + p
 		}
-		p = filepath.Clean(p)
-		if p == root || !fspath.Within(p, root) {
-			continue
+		rel, ok, err := insideRel(root, p)
+		if err != nil {
+			return nil, fmt.Errorf("core.hooksPath %q: %w", v, err)
 		}
-		rel, _ := filepath.Rel(root, p)
-		out = append(out, rel)
+		if ok {
+			out = append(out, rel)
+		}
 	}
-	return out
+	return out, nil
 }
 
 // IncludesInside returns every include target, from any config level, that
-// lies inside root (a real path), as root-relative paths. Host git reads
-// these files, so an agent that could write one could set core.fsmonitor,
-// core.pager or an alias that runs on the host. A target outside root that
-// resolves into it through a symlink is returned as its resolved path.
-func IncludesInside(cfg Config, root string) []string {
+// lies inside root, as root-relative paths. Host git reads these files, so
+// an agent that could write one could set core.fsmonitor, core.pager or an
+// alias that runs on the host. A target outside root that reaches it
+// through a symlink is returned from where it enters root; see insideRel,
+// which also refuses a target it cannot protect.
+func IncludesInside(cfg Config, root string) ([]string, error) {
+	root = fspath.Real(root)
 	var out []string
 	for _, p := range cfg.Includes() {
-		if !fspath.Within(p, root) {
-			p = fspath.Real(p)
+		rel, ok, err := insideRel(root, p)
+		if err != nil {
+			return nil, fmt.Errorf("git config include %q: %w", p, err)
 		}
-		if p == root || !fspath.Within(p, root) {
+		if ok {
+			out = append(out, rel)
+		}
+	}
+	return out, nil
+}
+
+// insideRel returns the absolute path p relative to root (a real path) when
+// p lies strictly inside root, walking it the way the kernel does (see
+// followIntoRoot). p must not be cleaned beforehand: `tools/../hooks` is not
+// `hooks` once the agent replaces tools with a symlink. An in-tree symlink
+// on the way (`tools/hooks` with `tools -> /elsewhere`) comes back as
+// written so the caller refuses it, because the agent can retarget that
+// symlink; resolving it would drop the path silently.
+func insideRel(root, p string) (string, bool, error) {
+	p, ok, err := followIntoRoot(root, p)
+	if err != nil || !ok || p == root || !fspath.Within(p, root) {
+		return "", false, err
+	}
+	rel, err := filepath.Rel(root, p)
+	return rel, err == nil, nil
+}
+
+// maxSymlinkHops bounds followIntoRoot, like the kernel's ELOOP limit.
+const maxSymlinkHops = 40
+
+// followIntoRoot walks the absolute path p one component at a time, the way
+// the kernel does. Outside root it follows each symlink, so
+// `/home/u/proj/tools/hooks` with `/home -> /var/home` comes back as
+// `/var/home/u/proj/tools/hooks`, as does a path through an outside link
+// that points at `tools`. Inside root it follows nothing: the components are
+// kept as written, so an in-tree symlink stays visible to the caller. A `..`
+// inside root is resolved only where the agent cannot redirect it: at root
+// itself (root is real, its parent outside), and right after root/.git, a
+// real directory that is always overlaid read-only and is a mount point in
+// the sandbox (spec 5.2). Any other `..` below root is refused: the agent
+// could replace the component before it with a symlink, and host git would
+// follow it to a path nobody protects. A missing component is kept as is.
+// A symlink loop reports p as not inside: host git cannot follow it either.
+func followIntoRoot(root, p string) (string, bool, error) {
+	cur := "/"
+	rest := splitPath(p)
+	for hops := 0; len(rest) > 0; {
+		comp := rest[0]
+		rest = rest[1:]
+		if comp == "." {
 			continue
 		}
-		rel, _ := filepath.Rel(root, p)
-		out = append(out, rel)
+		if fspath.Within(cur, root) {
+			// Inside root: lexical, nothing is followed.
+			if comp != ".." {
+				cur = filepath.Join(cur, comp)
+				continue
+			}
+			if cur == root || (cur == filepath.Join(root, ".git") && isRealDir(cur)) {
+				cur = filepath.Dir(cur)
+				continue
+			}
+			return "", false, fmt.Errorf("%s has a `..` after %s, inside the project %s; the agent could replace %s with a symlink, so agent-sandbox cannot protect the path read-only", p, cur, root, cur)
+		}
+		if comp == ".." {
+			// cur has no symlinks, so its lexical parent is the real one.
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, comp)
+		fi, err := os.Lstat(next)
+		if err != nil || fi.Mode()&fs.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		hops++
+		if hops > maxSymlinkHops {
+			return "", false, nil
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", false, fmt.Errorf("resolving %s: %w", p, err)
+		}
+		if filepath.IsAbs(target) {
+			cur = "/"
+		}
+		rest = append(splitPath(target), rest...)
 	}
-	return out
+	return cur, true, nil
+}
+
+// isRealDir reports whether p is a directory and not a symlink.
+func isRealDir(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.IsDir()
+}
+
+// splitPath returns the non-empty components of p, uncleaned: `..` after a
+// symlink must be resolved against the link's target, not lexically.
+func splitPath(p string) []string {
+	return strings.FieldsFunc(p, func(r rune) bool { return r == filepath.Separator })
 }

@@ -111,6 +111,29 @@ func TestWorktreeEscapes(t *testing.T) {
 	}
 }
 
+// The admin dir is writable in the sandbox. A config.worktree symlink the
+// agent plants there must not become a mount source in a later container: a
+// bind mount follows it and would expose any host file the user can read.
+func TestWorktreeAdminSymlinkRefused(t *testing.T) {
+	e := newWorktreeProject(t, "")
+	secret := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(secret, []byte("PRIVATE KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cw := filepath.Join(e.root, ".git", "worktrees", "default", "config.worktree")
+	e.mustRun(e.root, "", "--", "ln", "-s", secret, cw)
+	// A new container plans its mounts again.
+	if id, _ := e.container(); id != "" {
+		if out, err := exec.Command("podman", "rm", "-f", id).CombinedOutput(); err != nil {
+			t.Fatalf("podman rm: %v\n%s", err, out)
+		}
+	}
+	r := e.run(e.root, "", "--", "cat", cw)
+	if r.code != 1 || !strings.Contains(r.stderr, "not a regular file") || strings.Contains(r.stdout, "PRIVATE KEY") {
+		t.Errorf("exit %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
 func TestWorktreeCopy(t *testing.T) {
 	e := newWorktreeProject(t, "worktree_copy = [\".env.local\", \"missing\"]\n")
 	if err := os.WriteFile(filepath.Join(e.root, ".env.local"), []byte("TOKEN=1\n"), 0o600); err != nil {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -54,27 +55,47 @@ func DenyList(extra ...[]string) []string {
 }
 
 // ResolveDeny returns the entries of deny that exist under root (a real
-// path). It refuses entries reached through a symlink: a bind mount follows
-// symlinks, so overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the
-// target inside the sandbox, and the symlink itself could not be protected.
+// path), cleaned. Entries must be root-relative: an absolute or `..` entry
+// is refused. It refuses entries reached through a symlink: a bind mount
+// follows symlinks, so overlaying `.envrc -> ~/.ssh/id_ed25519` would expose
+// the target inside the sandbox, and the symlink itself could not be
+// protected. Each component is checked with Lstat, so a symlinked parent is
+// refused even when its target is missing.
 func ResolveDeny(root string, deny []string) ([]string, error) {
 	var present []string
 	for _, rel := range deny {
-		p := filepath.Join(root, rel)
-		_, err := os.Lstat(p)
-		switch {
-		case err == nil:
-		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-			// Missing, or a parent is a file: nothing to protect.
-			continue
-		default:
+		clean := filepath.Clean(rel)
+		if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("deny-list entry %q is outside the project root %s", rel, root)
+		}
+		ok, err := ExistsNoSymlink(root, clean)
+		if err != nil {
 			return nil, err
 		}
-		real, err := filepath.EvalSymlinks(p)
-		if err != nil || real != p {
-			return nil, fmt.Errorf("%s is a symlink or lies under one; agent-sandbox cannot protect it read-only. Replace the symlink with a regular file or directory", p)
+		if ok {
+			present = append(present, clean)
 		}
-		present = append(present, rel)
 	}
 	return present, nil
+}
+
+// ExistsNoSymlink walks rel under root one component at a time. It reports
+// whether rel exists, and refuses any component that is a symlink, including
+// a dangling one. A missing component, or a parent that is a file, means
+// nothing to protect.
+func ExistsNoSymlink(root, rel string) (bool, error) {
+	cur := root
+	for _, comp := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, comp)
+		fi, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+			return false, nil
+		case err != nil:
+			return false, err
+		case fi.Mode()&fs.ModeSymlink != 0:
+			return false, fmt.Errorf("%s is a symlink or lies under one; agent-sandbox cannot protect it read-only. Replace the symlink with a regular file or directory", cur)
+		}
+	}
+	return true, nil
 }

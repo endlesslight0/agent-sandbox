@@ -30,6 +30,11 @@ type Sandbox struct {
 	// PruneLock, if set, is held shared while the container is ensured, so
 	// prune cannot remove a volume or image between its check and podman run.
 	PruneLock string
+	// ProjectLock, if set, is held exclusively while the container is
+	// ensured, serializing sandbox starts and the idle-race retry of one
+	// project. That keeps a new agent of the project from appearing while
+	// --gc checks and packs the shared worktree admin dirs.
+	ProjectLock string
 
 	Volumes      []mounts.Volume
 	VolumeLabels map[string]string
@@ -58,6 +63,14 @@ type Sandbox struct {
 	// (git mode, config, image or binary) instead of refusing or warning,
 	// and starts a new one. Sessions still in the old one are killed.
 	Replace bool
+	// Replan, if set, checks the host files again and returns the podman run
+	// argv and config hash to use instead of RunArgv and ConfigHash. It is
+	// called under the container lock right before podman run, once no
+	// container of this sandbox runs: the mount plan is checked with Lstat,
+	// and checks made while the old sandbox (the agent) still ran could have
+	// been raced, e.g. by swapping a file for a symlink before podman
+	// bind-mounts it (spec 2.4).
+	Replan func(ctx context.Context) (argv []string, configHash string, err error)
 
 	ensured bool // Ensure ran; Exec does not repeat it
 }
@@ -106,6 +119,13 @@ func (s *Sandbox) ensureLocked(ctx context.Context) error {
 			return err
 		}
 		defer unlockPrune()
+	}
+	if s.ProjectLock != "" {
+		unlockProject, err := flock.Lock(s.ProjectLock)
+		if err != nil {
+			return err
+		}
+		defer unlockProject()
 	}
 	unlock, err := flock.Lock(filepath.Join(s.LockDir, s.Container+".lock"))
 	if err != nil {
@@ -173,6 +193,14 @@ func (s *Sandbox) ensure(ctx context.Context) error {
 	}
 	if err := s.ensureVolumes(ctx); err != nil {
 		return err
+	}
+	if s.Replan != nil {
+		argv, configHash, err := s.Replan(ctx)
+		if err != nil {
+			return err
+		}
+		s.RunArgv = argv
+		s.ConfigHash = configHash
 	}
 	if err := s.Engine.Run(ctx, engine.RunSpec{Args: s.RunArgv}); err != nil {
 		return fmt.Errorf("starting the sandbox: %w", err)
