@@ -3,6 +3,7 @@
 package test
 
 import (
+	"encoding/hex"
 	"net"
 	"net/netip"
 	"os"
@@ -55,6 +56,45 @@ func (e *sandboxEnv) mustBeBlocked(host, port string) {
 }
 
 const blockedError = "No route to host"
+
+// sandboxAddrs returns the local addresses of the sandbox's network
+// namespace, read from /proc so it works without iproute2 in the image.
+func (e *sandboxEnv) sandboxAddrs() map[netip.Addr]bool {
+	e.t.Helper()
+	r := e.run(e.root, "", "--", "sh", "-c", "cat /proc/net/fib_trie; echo ---; cat /proc/net/if_inet6 2>/dev/null || true")
+	if r.code != 0 {
+		e.t.Fatalf("reading the sandbox's addresses: exit %d: %s", r.code, r.stderr)
+	}
+	trie, inet6, _ := strings.Cut(r.stdout, "---\n")
+	addrs := map[netip.Addr]bool{}
+	// fib_trie lists each address as "|-- ADDR" followed by "/32 host LOCAL".
+	var last string
+	for _, line := range strings.Split(trie, "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) == 2 && f[0] == "|--":
+			last = f[1]
+		case strings.Contains(line, "/32 host LOCAL"):
+			if ip, err := netip.ParseAddr(last); err == nil {
+				addrs[ip] = true
+			}
+		}
+	}
+	// if_inet6: the address as 32 hex digits, then index, prefix, scope,
+	// flags and interface name.
+	for _, line := range strings.Split(inet6, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 {
+			continue
+		}
+		b, err := hex.DecodeString(f[0])
+		if err != nil || len(b) != 16 {
+			continue
+		}
+		addrs[netip.AddrFrom16([16]byte(b))] = true
+	}
+	return addrs
+}
 
 // defaultGateway returns the host's IPv4 default gateway, or "".
 func defaultGateway(t *testing.T) string {
@@ -163,9 +203,16 @@ func TestRestrictedRulesAreLogged(t *testing.T) {
 // Pasta connects from the host, so the host's own addresses on interfaces
 // pasta did not copy (a second NIC, an alias, a VPN) would reach host
 // services. Every one of them must be blocked, not only the private ones.
+//
+// Pasta also copies the host's addresses onto the sandbox's interface.
+// Those are the sandbox's own: a connection to one goes over lo and never
+// leaves its namespace, so it fails with "Connection refused" (nothing
+// listens there), not with the reject. The host listener accepts on every
+// address, so any connection that reached the host would succeed.
 func TestRestrictedBlocksEveryHostAddress(t *testing.T) {
 	e := newProject(t, "")
 	port := hostListener(t)
+	own := e.sandboxAddrs()
 	ifs, err := net.Interfaces()
 	if err != nil {
 		t.Fatal(err)
@@ -188,11 +235,18 @@ func TestRestrictedBlocksEveryHostAddress(t *testing.T) {
 			if !ok || ip.Unmap().IsLinkLocalUnicast() { // needs a zone; rejected by fe80::/10 anyway
 				continue
 			}
-			e.mustBeBlocked(ip.Unmap().String(), port)
+			ip = ip.Unmap()
+			if own[ip] {
+				if out, ok := e.connect(ip.String(), port); ok {
+					t.Errorf("%s:%s is the sandbox's own address, yet the connection reached a listener: %q", ip, port, out)
+				}
+				continue
+			}
+			e.mustBeBlocked(ip.String(), port)
 			checked++
 		}
 	}
 	if checked == 0 {
-		t.Skip("the host has no non-loopback addresses")
+		t.Skip("the host has no non-loopback addresses outside the sandbox")
 	}
 }

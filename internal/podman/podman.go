@@ -138,11 +138,24 @@ func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 
 // SessionCount implements engine.Engine through podman top.
 func (c Client) SessionCount(ctx context.Context, nameOrID string) (int, error) {
-	out, err := c.Top(ctx, nameOrID)
+	ps, err := c.Top(ctx, nameOrID)
 	if err != nil {
 		return 0, err
 	}
-	return len(out), nil
+	return CountSessions(ps), nil
+}
+
+// CountSessions counts session processes in podman top output: everything
+// but PID 1 and the proxy, which run as nobody and 65533.
+func CountSessions(ps []Process) int {
+	n := 0
+	for _, p := range ps {
+		if p.PID == "1" || p.User == "nobody" || p.User == "65534" || p.User == "65533" {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // Version returns the podman client version, e.g. "6.1.3".
@@ -286,16 +299,32 @@ func (c Client) ListVolumes(ctx context.Context, labels map[string]string) ([]Vo
 	return vs, nil
 }
 
-// Image is one entry of podman images --format json.
 // ListImages returns all local images (not intermediate build layers).
+// podman images --format json leaves RepoTags null and lists the tags in
+// Names, together with any repo@digest references, which are not tags.
 func (c Client) ListImages(ctx context.Context) ([]Image, error) {
 	out, err := c.R.Output(ctx, "images", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
-	var is []Image
-	if err := json.Unmarshal(out, &is); err != nil {
+	var raw []struct {
+		Image
+		Names []string `json:"Names"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, fmt.Errorf("parsing podman images output: %w", err)
+	}
+	is := make([]Image, 0, len(raw))
+	for _, r := range raw {
+		im := r.Image
+		if len(im.RepoTags) == 0 {
+			for _, n := range r.Names {
+				if !strings.Contains(n, "@") {
+					im.RepoTags = append(im.RepoTags, n)
+				}
+			}
+		}
+		is = append(is, im)
 	}
 	return is, nil
 }
