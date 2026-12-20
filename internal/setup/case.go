@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/shellquote"
 )
 
@@ -52,11 +53,25 @@ func CaseSensitivityStep(ctx context.Context, o Options) error {
 	o.Prompter.Printf("  session, not blocked. A case-sensitive APFS volume shares free space")
 	o.Prompter.Printf("  with the main disk, needs no repartitioning, and keeps protection.")
 	warnedVolumes := false
+	warnedUnusable := map[string]bool{}
 	for {
-		vols, err := o.CaseProbes.CaseSensitiveVolumes()
+		listed, err := o.CaseProbes.CaseSensitiveVolumes()
 		if err != nil && !warnedVolumes {
 			o.Prompter.Printf("  ! couldn't list case-sensitive volumes: %v", err)
 			warnedVolumes = true
+		}
+		// A run refuses a project under a path the mount syntax cannot
+		// express, so such a volume is never offered as projects_dir.
+		var vols []string
+		for _, v := range listed {
+			if bad := fspath.MountPathBadChars(v, "darwin"); bad != "" {
+				if !warnedUnusable[v] {
+					o.Prompter.Printf("  ! %s cannot hold projects: its path contains %q, which Apple container's --mount syntax cannot express", v, bad)
+					warnedUnusable[v] = true
+				}
+				continue
+			}
+			vols = append(vols, v)
 		}
 		options := caseOptions(len(vols) > 0, containerErr == nil)
 		choice, err := o.Prompter.Choose("How should agent-sandbox handle the case-insensitive disk?", options)
@@ -124,8 +139,8 @@ func caseOptions(hasExisting, canCreate bool) []string {
 	)
 }
 
-// createCaseVolume returns true when the choice is complete (created, or the
-// user declined), false to return to the menu.
+// createCaseVolume returns true when the volume was created and recorded,
+// false to return to the menu (declined, failed or not case-sensitive).
 func createCaseVolume(ctx context.Context, o Options, container string) (bool, error) {
 	name := ""
 	attempt := 0
@@ -157,6 +172,10 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 		case strings.ContainsAny(name, "/:\n"):
 			o.Prompter.Printf("  A volume name cannot contain '/', ':' or a newline; try again.")
 			continue
+		case fspath.MountPathBadChars(name, "darwin") != "":
+			// A run refuses a project under such a path (CheckRoot).
+			o.Prompter.Printf("  A volume name cannot contain '=' or ',' (Apple container's --mount syntax cannot express them); try again.")
+			continue
 		}
 		exists, err := o.CaseProbes.VolumeExists(name)
 		if err != nil {
@@ -178,7 +197,7 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 	}
 	if !ok {
 		o.Prompter.Printf("  Nothing changed.")
-		return true, nil
+		return false, nil
 	}
 	if err := o.CaseProbes.AddVolume(ctx, container, name); err != nil {
 		o.Prompter.Printf("  ! creating the volume failed: %v", err)

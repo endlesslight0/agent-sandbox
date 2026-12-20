@@ -1619,7 +1619,9 @@ worktrees of a project on a case-sensitive volume go to that volume instead (sec
 **Clone offer** (`internal/relocate`, `internal/app/relocate.go`). Before the trust check, a run of a project on a
 case-insensitive volume (without `allow_case_insensitive_fs`) looks for a case-sensitive target: the global-only
 `projects_dir`, else the only case-sensitive APFS volume under `/Volumes`, else (in a terminal) the one the user
-picks. With none, the case gate refuses as above. The target must be case-sensitive. The project must be the top of
+picks. With none, the case gate refuses as above. The target must be case-sensitive, and neither its configured
+spelling nor its resolved path may contain a character `CheckRoot` refuses (`:` or `,`, and `=` on macOS); that is
+checked before anything is cloned, so no clone a run would refuse is left behind. The project must be the top of
 a git work tree with commits; root discovery is pure Go and every `git` call goes through `hostgit.Runner`. The
 source is not trusted yet, so the `git status` that lists what is left behind uses `RunWithoutFilters` (every
 `filter.<name>` driver from the repository, worktree, global or included config is overridden with empty
@@ -1821,14 +1823,16 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    the same file, the opt-in reports such changes after the session rather than blocking them, and a case-sensitive
    APFS volume shares free space and keeps protection. Find the boot APFS container first; if that fails, print why
    and omit the create choice for this pass. The menu loops until a choice completes or skip:
-   - create (only when no case-sensitive volume exists): ask for a name defaulting to `Code`; reject empty-after-retry,
-     names containing `/`, `:` or a newline, names starting with `.`, and existing `/Volumes/<name>` with a printed
-     reason and ask again. Then show the shell-quoted exact `diskutil apfs addVolume ...` command, confirm (default
-     No), run it, and verify the mount is case-sensitive. A failed command prints the error, the exact command and a
+   - create (only when no usable case-sensitive volume exists): ask for a name defaulting to `Code`; reject
+     empty-after-retry, names containing `/`, `:` or a newline, names containing `=` or `,` (a run refuses a project
+     root the Apple `--mount` syntax cannot express), names starting with `.`, and existing `/Volumes/<name>` with a
+     printed reason and ask again. Then show the shell-quoted exact `diskutil apfs addVolume ...` command, confirm
+     (default No; a decline changes nothing and returns to the menu), run it, and verify the mount is case-sensitive. A failed command prints the error, the exact command and a
      manual-run hint; "Re-check now?" (default Yes) continues on a mounted case-sensitive volume, otherwise the menu
      returns. A volume that exists but is not case-sensitive is reported and never deleted. A created volume is
      recorded as `projects_dir` (section 12.6), and setup says that runs elsewhere offer to clone there;
-   - use an existing case-sensitive volume (with several, ask which) and record it as `projects_dir`;
+   - use an existing case-sensitive volume (with several, ask which) and record it as `projects_dir`; a volume whose
+     path contains `:`, `,` or `=` is named with the reason and never offered (it counts as absent for the menu);
    - allow the disk (write and show the opt-in diff);
    - skip with a warning that runs are refused until one of the above is done.
 

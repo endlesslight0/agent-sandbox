@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -249,6 +250,37 @@ func TestCloneOfferRefusesAnInsensitiveProjectsDir(t *testing.T) {
 	_, err := f.offer(&answers{}, true, config.Config{ProjectsDir: bad}).run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not case-sensitive") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// A clone under a target a run would refuse (',' everywhere, '=' on macOS:
+// the engine's mount syntax cannot express it) is refused before cloning,
+// so no unusable clone is left behind.
+func TestCloneOfferRefusesATargetTheMountSyntaxCannotExpress(t *testing.T) {
+	// Subtest names stay plain: t.TempDir paths include them.
+	names := map[string]string{"comma": "My,Vol"}
+	if runtime.GOOS == "darwin" {
+		names["equals"] = "My=Vol"
+	}
+	for sub, name := range names {
+		t.Run(sub, func(t *testing.T) {
+			f := newCloneFixture(t)
+			dir := filepath.Join(f.projects, name)
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			pr := &answers{confirms: []bool{true}}
+			_, err := f.offer(pr, true, config.Config{ProjectsDir: dir}).run(context.Background())
+			if err == nil || !strings.Contains(err.Error(), "mount syntax cannot express") || !strings.Contains(err.Error(), "agent-sandbox setup") {
+				t.Errorf("err = %v", err)
+			}
+			if len(pr.asked) != 0 {
+				t.Errorf("asked %q", pr.asked)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, filepath.Base(f.root))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a clone was left behind: %v", err)
+			}
+		})
 	}
 }
 

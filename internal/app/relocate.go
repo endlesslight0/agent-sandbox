@@ -9,6 +9,7 @@ import (
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/hostfs"
+	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/relocate"
 	"k8c.io/agent-sandbox/internal/setup"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -40,6 +41,15 @@ func (c cloneOffer) run(ctx context.Context) (string, error) {
 	dir, err := c.projectsDir()
 	if err != nil || dir == "" {
 		return "", err
+	}
+	// The next run resolves the clone's real path and CheckRoot refuses
+	// characters the mount syntax cannot express: refuse before cloning,
+	// not after, so no unusable clone is left behind. The base name already
+	// passed CheckRoot as part of c.root.
+	for _, p := range []string{dir, canonicalHostPath(dir)} {
+		if err := project.CheckMountChars(p); err != nil {
+			return "", fmt.Errorf("%s is on a case-insensitive filesystem and cannot be cloned there: %w; choose another volume with `agent-sandbox setup` (or set allow_case_insensitive_fs = true in the global config)", c.root, err)
+		}
 	}
 	plan, err := relocate.Prepare(ctx, c.root, dir)
 	if err != nil {

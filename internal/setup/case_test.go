@@ -149,7 +149,7 @@ func TestCaseSensitivityCreateVolume(t *testing.T) {
 }
 
 func TestCaseSensitivityCreateDeclinedRunsNothing(t *testing.T) {
-	pr := &fakePrompter{choices: []int{0}, confirms: []bool{false}, inputs: []string{"Code"}}
+	pr := &fakePrompter{choices: []int{0, 2}, confirms: []bool{false}, inputs: []string{"Code"}}
 	cp := &fakeCaseProbes{container: "disk6"}
 	if err := CaseSensitivityStep(context.Background(), Options{
 		Paths: testPaths(t), Prompter: pr, Summary: &Summary{}, CaseProbes: cp,
@@ -175,8 +175,8 @@ func TestCaseSensitivityEmptyRetryWithTerminal(t *testing.T) {
 	}
 	defer func() { _ = r.Close() }()
 	// Choice 1 (create), Enter (default Code, exists), Enter (empty: refused),
-	// Other, decline the create.
-	if _, err := w.WriteString("1\n\n\nOther\nn\n"); err != nil {
+	// Other, decline the create, then Skip in the menu that returns.
+	if _, err := w.WriteString("1\n\n\nOther\nn\n3\n"); err != nil {
 		t.Fatal(err)
 	}
 	_ = w.Close()
@@ -200,7 +200,7 @@ func TestCaseSensitivityEmptyRetryWithTerminal(t *testing.T) {
 // An empty name after a rejected one is refused with a reason and asked
 // again (spec 13.2); only the first empty answer takes the default.
 func TestCaseSensitivityNameCollisionThenEmptyAsksAgain(t *testing.T) {
-	pr := &fakePrompter{choices: []int{0}, confirms: []bool{false}, inputs: []string{"Code", "", "Other"}}
+	pr := &fakePrompter{choices: []int{0, 2}, confirms: []bool{false}, inputs: []string{"Code", "", "Other"}}
 	cp := &fakeCaseProbes{container: "disk6", exists: map[string]bool{"Code": true}}
 	s := &Summary{}
 	if err := CaseSensitivityStep(context.Background(), Options{
@@ -483,5 +483,97 @@ func TestCaseSensitivityExistingVolumesChooseOne(t *testing.T) {
 	}
 	if got := globalConfigText(t, o); !strings.Contains(got, `projects_dir = "/Volumes/B"`) {
 		t.Errorf("config = %s", got)
+	}
+}
+
+// Declining "Create it now?" is not a completed choice: the menu returns
+// (spec 13.2: it loops until a choice completes or skip), so a later Skip
+// still prints the refusal warning and nothing is listed (spec 13.5).
+func TestCaseSensitivityCreateDeclinedReturnsToMenu(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0, 2}, confirms: []bool{false}, inputs: []string{"Code"}}
+	cp := &fakeCaseProbes{container: "disk6"}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s, CaseProbes: cp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.added) != 0 {
+		t.Errorf("declined create ran: %q", cp.added)
+	}
+	if len(pr.chooseOptions) != 2 || len(pr.choices) != 0 {
+		t.Errorf("menus = %q, unanswered choices = %v", pr.chooseOptions, pr.choices)
+	}
+	out := pr.out.String()
+	for _, want := range []string{"Nothing changed", "refused", "doctor"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary lists a declined create: %s", s.Render())
+	}
+}
+
+// A run refuses a project root containing ',' (everywhere) or '=' (macOS:
+// Apple container's --mount syntax), so setup must not create a volume
+// whose /Volumes path has one and record it as projects_dir.
+func TestCaseSensitivityRefusesMountSyntaxNames(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{true}, inputs: []string{"My=Vol", "a,b", "Good"}}
+	cp := &fakeCaseProbes{container: "disk6", cs: map[string]bool{"Good": true}}
+	o := Options{Paths: testPaths(t), Prompter: pr, Summary: &Summary{}, CaseProbes: cp}
+	if err := CaseSensitivityStep(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if len(cp.added) != 1 || cp.added[0][1] != "Good" {
+		t.Errorf("added = %q", cp.added)
+	}
+	if n := strings.Count(pr.out.String(), "cannot contain '=' or ','"); n != 2 {
+		t.Errorf("refusals = %d, want 2:\n%s", n, pr.out.String())
+	}
+	if got := globalConfigText(t, o); !strings.Contains(got, `projects_dir = "/Volumes/Good"`) {
+		t.Errorf("config = %s", got)
+	}
+}
+
+// An existing case-sensitive volume whose path a run would refuse is not
+// offered: it is named with the reason, and the menu treats it as absent.
+func TestCaseSensitivityIgnoresUnusableExistingVolume(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}}
+	o := Options{
+		Paths: testPaths(t), Prompter: pr, Summary: &Summary{},
+		CaseProbes: &fakeCaseProbes{volumes: []string{"/Volumes/My=Vol", "/Volumes/a,b", "/Volumes/CS"}},
+	}
+	if err := CaseSensitivityStep(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.chooseOptions) != 1 || !strings.Contains(pr.chooseOptions[0][0], "existing") {
+		t.Errorf("options = %q", pr.chooseOptions)
+	}
+	out := pr.out.String()
+	for _, want := range []string{"/Volumes/My=Vol", "/Volumes/a,b"} {
+		if !strings.Contains(out, want+" cannot hold projects") {
+			t.Errorf("output does not name %s:\n%s", want, out)
+		}
+	}
+	if got := globalConfigText(t, o); !strings.Contains(got, `projects_dir = "/Volumes/CS"`) {
+		t.Errorf("config = %s", got)
+	}
+}
+
+func TestCaseSensitivityOnlyUnusableVolumeOffersCreate(t *testing.T) {
+	pr := &fakePrompter{choices: []int{2}}
+	s := &Summary{}
+	if err := CaseSensitivityStep(context.Background(), Options{
+		Paths: testPaths(t), Prompter: pr, Summary: s,
+		CaseProbes: &fakeCaseProbes{container: "disk6", volumes: []string{"/Volumes/My=Vol"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.chooseOptions) != 1 || len(pr.chooseOptions[0]) != 3 || !strings.Contains(pr.chooseOptions[0][0], "Create") {
+		t.Errorf("options = %q", pr.chooseOptions)
+	}
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary = %s", s.Render())
 	}
 }

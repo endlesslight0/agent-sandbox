@@ -189,7 +189,8 @@ Differences on macOS:
   When a case-sensitive target is known (`projects_dir`, which `agent-sandbox setup` records, or the only
   case-sensitive volume under `/Volumes`), a run in a terminal offers to clone the project there and continue in the
   clone; the original is not changed, and uncommitted files, stashes and linked worktrees stay behind (it lists them).
-  Later runs reuse the clone; when the clone is at another commit than the project, a run asks first (default No) and
+  A target whose path contains `:`, `,` or `=` is refused before cloning (a run cannot mount a project there), and
+  setup neither creates nor offers such a volume. Later runs reuse the clone; when the clone is at another commit than the project, a run asks first (default No) and
   refuses without a terminal. Or set `allow_case_insensitive_fs = true` in `~/.config/agent-sandbox/config.toml` (global only; a project config
   setting it is an error) to accept detection instead of prevention: protected files are hashed before each session,
   changes are reported afterwards even on a case-sensitive volume (the opt-in enables the folded scan and baseline
