@@ -16,3 +16,12 @@ func TestStageForHostWithoutEmbed(t *testing.T) {
 		t.Errorf("HashForHost = %v, want the 'make build' hint", err)
 	}
 }
+
+// On macOS the wrapper never runs in the guest: CheckStatic checks the
+// embedded guest binary, not the running Mach-O build (spec 4.1). Without an
+// embedded guest there is nothing to check here; staging refuses later.
+func TestCheckStaticIgnoresTheDarwinWrapperBuild(t *testing.T) {
+	if err := CheckStatic(); err != nil {
+		t.Errorf("CheckStatic without an embedded guest = %v", err)
+	}
+}

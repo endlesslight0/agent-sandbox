@@ -2,34 +2,35 @@
 // or packages from: git remotes and submodules, npm registries and tarball
 // URLs, pip indexes (spec 4.5). init offers to allow them in allowlist mode.
 //
-// The project tree is the agent's: files are parsed, never executed, a file
-// that is a symlink is never read, and only names that pass allow_domains
-// validation become hosts.
+// The project tree is the agent's: files are parsed, never executed, files
+// are opened component-wise no-follow from the pinned project root (a
+// symlinked file or parent directory is never read), and only names that
+// pass allow_domains validation become hosts. In a linked worktree the
+// remotes are read from the common dir's config, which the .git file names,
+// as run does (hostgit.GitDirs).
 package pkghosts
 
 import (
 	"encoding/json"
-	"errors"
 	"io"
-	"io/fs"
 	"net"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/BurntSushi/toml"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/hostfs"
+	"k8c.io/agent-sandbox/internal/hostgit"
 )
 
 // Host is a host the project declares.
 type Host struct {
 	Name    string
-	Sources []string // project-relative files that name it, in scan order
+	Sources []string // files that name it, in scan order: project-relative, or a linked worktree's absolute git config
 	Shared  bool     // see Shared
 }
 
@@ -58,10 +59,13 @@ func Shared(h string) bool {
 // Scan returns the hosts declared by root's top-level project files, sorted
 // by name.
 func Scan(root string) ([]Host, error) {
-	s := &scan{root: root, byName: map[string]*Host{}}
-	if fi, err := os.Lstat(filepath.Join(root, ".git")); err == nil && fi.IsDir() {
-		s.gitConfig(".git/config", "remote")
+	dir, err := hostfs.OpenDirTrusted(root)
+	if err != nil {
+		return nil, err
 	}
+	defer func() { _ = dir.Close() }()
+	s := &scan{root: root, dir: dir, byName: map[string]*Host{}}
+	s.gitRemotes()
 	s.gitConfig(".gitmodules", "submodule")
 	s.lines(".npmrc", npmrcRE)
 	s.packageJSON()
@@ -69,10 +73,7 @@ func Scan(root string) ([]Host, error) {
 	s.lines("npm-shrinkwrap.json", resolvedRE)
 	s.lines("yarn.lock", yarnRE)
 	s.lines("pnpm-lock.yaml", pnpmRE)
-	reqs, _ := filepath.Glob(filepath.Join(root, "requirements*.txt"))
-	more, _ := filepath.Glob(filepath.Join(root, "requirements", "*.txt"))
-	for _, p := range append(reqs, more...) {
-		rel, _ := filepath.Rel(root, p)
+	for _, rel := range s.requirementsFiles() {
 		s.requirements(rel)
 	}
 	s.pyproject()
@@ -89,29 +90,32 @@ func Scan(root string) ([]Host, error) {
 
 type scan struct {
 	root   string
+	dir    *hostfs.Dir // the pinned project root
 	byName map[string]*Host
 	err    error
 }
 
-// read returns a regular file's contents; a missing, oversized or
-// non-regular file (a symlink, a FIFO) is skipped. The tree is the agent's, so
-// the file is opened no-follow and non-blocking and checked on its own
-// descriptor: a swap between the check and the read cannot hang or redirect it.
-func (s *scan) read(rel string) ([]byte, bool) {
-	p := filepath.Join(s.root, rel)
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// read returns a project file's contents (readFrom on the pinned root).
+func (s *scan) read(rel string) ([]byte, bool) { return s.readFrom(s.dir, rel) }
+
+// readFrom returns a regular file's contents; a missing, oversized or
+// non-regular file (a symlink, a FIFO) or one below a symlinked directory is
+// skipped. The tree is the agent's, so the file is opened component-wise
+// no-follow and non-blocking below dir and checked on its own descriptor: a
+// swap between the check and the read cannot hang or redirect it.
+func (s *scan) readFrom(dir *hostfs.Dir, rel string) ([]byte, bool) {
+	f, fi, err := dir.OpenRegular(rel)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, false // a symlink: skipped like any non-regular file
-		}
-		if !errors.Is(err, fs.ErrNotExist) && s.err == nil {
+		if s.err == nil {
 			s.err = err
 		}
 		return nil, false
 	}
+	if f == nil {
+		return nil, false
+	}
 	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxFileSize {
+	if fi.Size() > maxFileSize {
 		return nil, false
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxFileSize+1))
@@ -176,11 +180,71 @@ var (
 // gitConfig adds the url values in section's sections of a git config file
 // (remote or submodule). Includes are not followed: the file is the
 // agent's, and an include could name any file on the host.
+// gitRemotes scans the [remote] urls of the repository's config: .git/config
+// when .git is a directory, or the common dir's config of a linked worktree
+// (a "gitdir:" .git file), read no-follow at its last component like run's
+// hostgit.RepoConfig reads it. Includes are not followed.
+func (s *scan) gitRemotes() {
+	fi, err := s.dir.StatInfo(".git")
+	if err != nil || !fi.Exists() {
+		return
+	}
+	if fi.IsDir() {
+		s.gitConfig(".git/config", "remote")
+		return
+	}
+	if !fi.IsRegular() {
+		return
+	}
+	_, commonDir, ok, err := hostgit.GitDirs(s.root)
+	if err != nil || !ok {
+		return // not a gitdir file: nothing to scan
+	}
+	d, err := hostfs.OpenDirTrusted(commonDir)
+	if err != nil {
+		return // a missing or symlinked git dir: nothing to scan
+	}
+	defer func() { _ = d.Close() }()
+	if b, ok := s.readFrom(d, "config"); ok {
+		s.gitSections(b, "remote", filepath.Join(commonDir, "config"))
+	}
+}
+
+// requirementsFiles lists requirements*.txt at the root and *.txt in a
+// requirements directory, by name only and without following a symlinked
+// requirements directory.
+func (s *scan) requirementsFiles() []string {
+	var out []string
+	if names, err := s.dir.Names(); err == nil {
+		for _, n := range names {
+			if ok, _ := filepath.Match("requirements*.txt", n); ok {
+				out = append(out, n)
+			}
+		}
+	}
+	if sub, err := s.dir.OpenDir("requirements"); err == nil {
+		defer func() { _ = sub.Close() }()
+		if names, err := sub.Names(); err == nil {
+			for _, n := range names {
+				if ok, _ := filepath.Match("*.txt", n); ok {
+					out = append(out, filepath.Join("requirements", n))
+				}
+			}
+		}
+	}
+	return out
+}
+
 func (s *scan) gitConfig(rel, section string) {
 	b, ok := s.read(rel)
 	if !ok {
 		return
 	}
+	s.gitSections(b, section, rel)
+}
+
+// gitSections adds the url values of the named git config section.
+func (s *scan) gitSections(b []byte, section, source string) {
 	in := false
 	for _, line := range strings.Split(string(b), "\n") {
 		if m := gitSectionRE.FindStringSubmatch(line); m != nil {
@@ -188,7 +252,7 @@ func (s *scan) gitConfig(rel, section string) {
 			continue
 		}
 		if m := gitURLRE.FindStringSubmatch(line); in && m != nil {
-			s.add(m[1], rel)
+			s.add(m[1], source)
 		}
 	}
 }

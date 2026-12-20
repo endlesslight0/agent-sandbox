@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/doctor"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/secrets"
@@ -38,7 +39,7 @@ type Options struct {
 	BuildBase            func(context.Context) (string, error)
 
 	// Store is the credential backend selected by StoreStep. StoreKind is
-	// "file" or "keychain"; Keychain builds the Keychain store (tests
+	// a config secrets_store value; Keychain builds the Keychain store (tests
 	// inject a fake so they never touch the real one).
 	Store           secrets.Store
 	StoreKind       string
@@ -53,7 +54,7 @@ type Options struct {
 func withDefaultStore(o Options) Options {
 	if o.Store == nil {
 		o.Store = secrets.FileStore{Path: o.Paths.SecretsFile()}
-		o.StoreKind = "file"
+		o.StoreKind = config.SecretsStoreFile
 	}
 	if o.KeychainService == "" {
 		o.KeychainService = secrets.ServiceFor(o.Paths)
@@ -98,6 +99,18 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	o.Permissive = permissive
+	if !permissive {
+		// The Claude and OpenCode steps reseed only the agents they set up,
+		// so revoke an earlier permissive seed here (spec 13.6).
+		changed, err := RevokePermissive(o.Paths.HomeSeedDir())
+		for _, path := range changed {
+			o.Summary.Add("Permissive defaults revoked: "+path,
+				"run `agent-sandbox setup` again and accept permissive mode; existing sandboxes keep their homes")
+		}
+		if err != nil {
+			return fmt.Errorf("revoking the permissive home seed: %w", err)
+		}
+	}
 	store, kind, err := StoreStep(ctx, o)
 	if err != nil {
 		return err

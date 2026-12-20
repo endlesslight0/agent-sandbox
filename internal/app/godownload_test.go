@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -95,6 +96,30 @@ func TestGoDownloadNeededRefusesNonRegularModuleFiles(t *testing.T) {
 				t.Error("accepted a non-regular go.mod")
 			}
 		})
+	}
+}
+
+// A module file over the cap is refused, not hashed truncated: two versions
+// differing only after the cap would otherwise share a stamp and skip a
+// needed download.
+func TestGoDownloadNeededRefusesOversizedModuleFiles(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Network = "allowlist"
+	cfg.Caches = []string{"go"}
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, "go.mod"), []byte("module x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(tree, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(64<<20 + 1); err != nil { // sparse
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, _, err := goDownloadNeeded(cfg, tree, filepath.Join(t.TempDir(), "stamp"), true); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("oversized go.sum: err = %v, want a too-large error", err)
 	}
 }
 

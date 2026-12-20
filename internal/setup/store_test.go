@@ -255,3 +255,16 @@ func TestStoreStepKeychainReappliesPromptToExistingItems(t *testing.T) {
 		}
 	}
 }
+
+// Key names may contain spaces (config.CheckEnvName), so every printed
+// Keychain delete command shell-quotes the service and the name (spec 13.3).
+func TestKeychainDeleteCommandQuotes(t *testing.T) {
+	o := Options{StoreKind: "keychain", KeychainService: "agent-sandbox"}
+	want := "security delete-generic-password -s agent-sandbox -a 'MY KEY'"
+	if got := keyUndo(o, "MY KEY"); !strings.Contains(got, want) {
+		t.Errorf("keyUndo = %q, want it to contain %q", got, want)
+	}
+	if got := keychainDeleteCommand("svc x", "A"); got != "security delete-generic-password -s 'svc x' -a A" {
+		t.Errorf("keychainDeleteCommand = %q", got)
+	}
+}

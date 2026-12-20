@@ -6,26 +6,34 @@ import (
 	"slices"
 	"strings"
 
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/secrets"
+	"k8c.io/agent-sandbox/internal/shellquote"
 )
 
 func storeLabel(o Options) string {
-	if o.StoreKind == "keychain" {
+	if o.StoreKind == config.SecretsStoreKeychain {
 		return "the macOS Keychain (service " + o.KeychainService + ")"
 	}
 	return o.Paths.SecretsFile()
 }
 
 func storeModeNote(o Options) string {
-	if o.StoreKind == "keychain" {
+	if o.StoreKind == config.SecretsStoreKeychain {
 		return ""
 	}
 	return " (mode 0600)"
 }
 
+// keychainDeleteCommand is the shell-quoted command that deletes one
+// Keychain item: key names may contain spaces (config.CheckEnvName).
+func keychainDeleteCommand(service, name string) string {
+	return "security delete-generic-password -s " + shellquote.Quote(service) + " -a " + shellquote.Quote(name)
+}
+
 func keyUndo(o Options, name string) string {
-	if o.StoreKind == "keychain" {
-		return "run `security delete-generic-password -s " + o.KeychainService + " -a " + name + "`"
+	if o.StoreKind == config.SecretsStoreKeychain {
+		return "run `" + keychainDeleteCommand(o.KeychainService, name) + "`"
 	}
 	return "remove that line, or re-run setup and choose remove"
 }
@@ -44,7 +52,7 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 	file := secrets.FileStore{Path: o.Paths.SecretsFile()}
 
 	if choice == 1 {
-		if o.StoreKind == "keychain" {
+		if o.StoreKind == config.SecretsStoreKeychain {
 			// Copy into the file store first and switch the config only
 			// after: a failure never leaves the config pointing at an empty
 			// store. A declined edit keeps both copies, which is harmless.
@@ -79,7 +87,7 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 		}
 		o.Summary.Add("Secrets backend: file ("+o.Paths.SecretsFile()+")",
 			"edit secrets.env, or run setup and choose the Keychain")
-		return file, "file", nil
+		return file, config.SecretsStoreFile, nil
 	}
 
 	keychain, err := o.Keychain(o.KeychainPrompt)
@@ -101,7 +109,7 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 			return nil, "", err
 		}
 	}
-	if o.StoreKind != "keychain" {
+	if o.StoreKind != config.SecretsStoreKeychain {
 		applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "secrets_store", Value: `"keychain"`}}, o.Prompter)
 		if err != nil {
 			return nil, "", err
@@ -125,8 +133,8 @@ func StoreStep(ctx context.Context, o Options) (secrets.Store, string, error) {
 		}
 	}
 	o.Summary.Add("Secrets backend: macOS Keychain (service "+o.KeychainService+")",
-		"run `security delete-generic-password -s "+o.KeychainService+" -a <NAME>` for each key, or choose the file store")
-	return keychain, "keychain", nil
+		"run `security delete-generic-password -s "+shellquote.Quote(o.KeychainService)+" -a <NAME>` for each key, or choose the file store")
+	return keychain, config.SecretsStoreKeychain, nil
 }
 
 // reapplyKeychainPrompt offers to re-add the Keychain items this step did not
@@ -206,8 +214,8 @@ func migrateStrandedKeychain(ctx context.Context, o Options, file secrets.FileSt
 	}
 	o.Prompter.Printf("  the macOS Keychain (service %s) still has: %s", o.KeychainService, strings.Join(keys, ", "))
 	for _, key := range both {
-		o.Prompter.Printf("  %s is also in secrets.env; keeping the file's value. Remove the Keychain copy with `security delete-generic-password -s %s -a %s`",
-			key, o.KeychainService, key)
+		o.Prompter.Printf("  %s is also in secrets.env; keeping the file's value. Remove the Keychain copy with `%s`",
+			key, keychainDeleteCommand(o.KeychainService, key))
 	}
 	if len(move) == 0 {
 		return nil

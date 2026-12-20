@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"regexp"
 	"sort"
 	"strings"
 	"syscall"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/shellquote"
 )
 
 // defaultKeychainService is the generic-password service for the default
@@ -97,7 +97,7 @@ func NewKeychainStore(r Runner, service string, prompt ...bool) *KeychainStore {
 	return s
 }
 
-func (s *KeychainStore) Name() string { return "keychain" }
+func (s *KeychainStore) Name() string { return config.SecretsStoreKeychain }
 
 func (s *KeychainStore) Keys(ctx context.Context) ([]string, error) {
 	out, err := s.Runner.Output(ctx, SecurityPath, "dump-keychain")
@@ -115,23 +115,14 @@ func (s *KeychainStore) Keys(ctx context.Context) ([]string, error) {
 		}
 		if err != nil {
 			return nil, fmt.Errorf("keychain item %q (service %s): %w; delete it: security delete-generic-password -s %s -a %s",
-				name, s.Service, err, shellQuote(s.Service), shellQuote(name))
+				name, s.Service, err, shellquote.Quote(s.Service), shellquote.Quote(name))
 		}
 	}
 	return keys, nil
 }
 
-// shellQuote quotes s for a copy-pasted shell command: bare when it is made
-// only of safe characters, otherwise single-quoted.
-func shellQuote(s string) string {
-	if bareShellArg.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-var bareShellArg = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-
+// Get returns the item's value. An empty item is an empty value, like an
+// empty secrets.env value (Linux passes those through with --env-file).
 func (s *KeychainStore) Get(ctx context.Context, name string) (string, error) {
 	if err := checkKey(name); err != nil {
 		return "", err
@@ -141,11 +132,7 @@ func (s *KeychainStore) Get(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 	value := strings.TrimSuffix(string(out), "\n")
-	value = strings.TrimSuffix(value, "\r")
-	if value == "" {
-		return "", fmt.Errorf("%s is empty in the Keychain: %w", name, errEmptyItem)
-	}
-	return value, nil
+	return strings.TrimSuffix(value, "\r"), nil
 }
 
 // Set stores value under name and verifies it (spec 13.3). An existing item
@@ -166,8 +153,9 @@ func (s *KeychainStore) Set(ctx context.Context, name, value string) error {
 		return fmt.Errorf("%s: value is empty or contains a newline", name)
 	}
 	old, err := s.Get(ctx, name)
-	hadOld := err == nil
-	if err != nil && !isNotFound(err) && !errors.Is(err, errEmptyItem) {
+	// An empty existing item is nothing to keep.
+	hadOld := err == nil && old != ""
+	if err != nil && !isNotFound(err) {
 		return fmt.Errorf("reading the existing %s before replacing it (it is kept): %w; remove it first, or allow access", name, err)
 	}
 	if err := s.Remove(ctx, name); err != nil {
@@ -214,9 +202,6 @@ func (s *KeychainStore) addVerified(ctx context.Context, name, value string) err
 	}
 	return nil
 }
-
-// errEmptyItem is an item that exists with an empty value: nothing to keep.
-var errEmptyItem = errors.New("empty Keychain item")
 
 // isNotFound reports a `security` "item could not be found" failure.
 func isNotFound(err error) bool {

@@ -281,11 +281,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	storeKind := cfg.SecretsStore
-	if storeKind == "" {
-		storeKind = "file"
-	}
-	store, err := secrets.Open(storeKind, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
+	store, err := secrets.Open(cfg.SecretsStore, p.SecretsFile(), secrets.ServiceFor(p), secrets.ExecRunner{}, cfg.KeychainPrompt)
 	if err != nil {
 		return 1, err
 	}
@@ -380,7 +376,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	}
 	container := project.ContainerName(proj.ID, o.Name)
 	envFile := ""
-	if hasSecrets && storeKind == "file" {
+	if hasSecrets && config.SecretsStoreKind(cfg.SecretsStore) == config.SecretsStoreFile {
 		envFile = p.SecretsFile()
 	}
 	uid, gid := os.Getuid(), os.Getgid()

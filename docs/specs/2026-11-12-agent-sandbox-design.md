@@ -119,7 +119,11 @@ agent-sandbox setup
   lists each project's home/cache state by logical name: named runtime volumes on Linux and host-directory-backed
   volumes under the data dir on macOS (section 3.5).
 - `init` writes a fully commented `config.toml` and a `Containerfile` with only `ARG BASE_IMAGE` / `FROM ${BASE_IMAGE}`
-  (plus a commented install example in the base's package manager), then records them as trusted; it refuses if
+  (plus a commented install example in the base's package manager), then records them as trusted. With the `go` cache
+  (detected or given with `--caches`) the Go install is active instead of commented, followed by
+  `ENV GOTOOLCHAIN=auto`: the module download and the sessions need a `go` in the image (section 4.5), and init prints
+  `Containerfile: installs Go (...)`. Approving it with the scaffold means the first image build installs the base's Go
+  package from its package repositories without a trust prompt, like any build step the user approves; it refuses if
   `.agent-sandbox/` exists. `--base` (one of the bases in section 3.3) is written to `config.toml` as `base`; without
   it `base` stays commented, so the global config or the default applies. `--caches` (comma-separated presets from
   section 3.5) is written as `caches`. Without it, init detects presets from regular files at the project root only:
@@ -602,8 +606,9 @@ podman run -d
   container list through `container run` and released before exec, so a concurrent invocation cannot prune a
   staged directory another start is about to mount). It must be built with
   `CGO_ENABLED=0`: a cgo build is dynamically linked, and `syscall.AllThreadsSyscall` (used for the privilege drop)
-  always fails with `ENOTSUP` in it. The host wrapper reads the running binary's build info and refuses to start a
-  sandbox from a cgo build.
+  always fails with `ENOTSUP` in it. The host wrapper reads the guest binary's build info and refuses to start a
+  sandbox from a cgo build: on Linux the running binary's, on macOS the embedded linux/arm64 binary's (the Mach-O
+  wrapper never runs in the guest and is not checked).
 - SELinux stays enforcing. The project or worktree, the main `.git` in worktree mode, and extra `mounts` get `:z`
   (a one-time relabel to `container_file_t`). Read-only overlay mounts of paths already under a `:z` mount do not need
   their own relabel. Section 3.1 lists the refused mount sources.
@@ -782,12 +787,14 @@ private-range, on-link and host-address rejects are the same.
 ### 4.5 Allowlist mode: declared hosts and Go modules
 
 **Declared hosts.** `init` scans the project's top-level files for the hosts it fetches code or packages from
-(`internal/pkghosts`): `url` values in `.git/config` `[remote]` and `.gitmodules` `[submodule]` sections (includes
-not followed), `.npmrc` registries, URL and `github:`/`gitlab:`/`bitbucket:` dependency specs in `package.json`,
+(`internal/pkghosts`): `url` values in `.git/config` `[remote]` (in a linked worktree, whose `.git` is a `gitdir:` file,
+the common dir's `config`, as `hostgit.GitDirs` resolves it for a run) and `.gitmodules` `[submodule]` sections
+(includes not followed), `.npmrc` registries, URL and `github:`/`gitlab:`/`bitbucket:` dependency specs in `package.json`,
 `resolved`/`tarball` URLs in `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock` and `pnpm-lock.yaml`, index and
 URL lines of `requirements*.txt` and `requirements/*.txt`, and the package sources of poetry, uv and pdm in
 `pyproject.toml` (not `[project.urls]`, which nothing fetches). Files are parsed, never executed; a file that is a
-symlink or over 64 MiB is skipped; localhost, IP addresses and names `allow_domains` would reject are dropped. Hosts
+symlink, lies below a symlinked directory (files are opened component-wise no-follow from the pinned project root,
+and `requirements/` is listed without following it) or is over 64 MiB is skipped; localhost, IP addresses and names `allow_domains` would reject are dropped. Hosts
 the allowlist reaches already (defaults, cache registries) are left out. Shared hosts, where anyone can host or
 upload (`github.com`, `gitlab.com`, `bitbucket.org`, `codeberg.org`, `*.githubusercontent.com`,
 `*.googleapis.com`, `*.amazonaws.com`, `*.blob.core.windows.net`, `dev.azure.com`, `*.visualstudio.com`,
@@ -796,7 +803,11 @@ them and asks once, `[Y/n]`; yes writes them into the scaffolded `allow_domains`
 as `init` always does. Without a terminal it lists them and adds nothing. On macOS, `doctor`, for a project whose config says
 `network = "allowlist"` (parsed, not acted on, trusted or not), warns about declared dedicated hosts not allowed.
 
-**Go modules.** In allowlist mode with the `go` cache, and a `go.mod` or `go.work` in the mounted tree, a
+**Go modules.** `init` installs Go in the scaffolded `Containerfile` for the `go` cache (section 2.3) and sets
+`ENV GOTOOLCHAIN=auto` there, so a session's go switches to a newer toolchain that `go.mod`/`go.work` asks for (a
+distribution go such as Fedora's defaults to `local`); in allowlist mode that toolchain comes from `proxy.golang.org`,
+which the `go` cache already allows, or from the shared cache below. In allowlist mode with the `go` cache, and a
+`go.mod` or `go.work` in the mounted tree, a
 short-lived container downloads the modules into the `go-mod` cache volume before the sandbox's container starts
 (the `Stage` step, after the volumes exist): `run --rm` of the project image, as the session user, with the tree
 read-only and only the `go-mod` volume, no home volume and no secrets, on full network (pasta; on macOS the sandbox's
@@ -813,7 +824,8 @@ copied into the shared cache (best effort) so the sessions' own go can switch to
 every relative `use` path and directory replacement made absolute by an awk program that reads the tree path from
 the environment (never interpolated into the program). `go.mod` is the agent's
 and can name any module path; with these settings that reaches only `proxy.golang.org` (allowed in the sandbox anyway)
-and the zips it redirects to. The sha256 of `go.mod`, `go.sum`, `go.work` and `go.work.sum` is recorded in
+and the zips it redirects to. The sha256 of `go.mod`, `go.sum`, `go.work` and `go.work.sum` (each read no-follow as a regular file; one over
+64 MiB is refused, never hashed truncated, and the download is skipped with a note) is recorded in
 `state/<project-id>/go-modules` after a successful download, and a start with the same hash and an existing volume
 skips it; a new volume removes the record. The download step holds a per-project lock (`<project-id>-go-mod.lock` in
 the runtime dir; each start otherwise holds only its own sandbox's lock) and re-reads the record under it, so two
@@ -1085,6 +1097,7 @@ internal/hostfs      # Darwin case probing, mount points, local mount points, sh
 internal/secrets     # the credential stores (secrets.env file, macOS Keychain), the only writer
 internal/setup       # `setup`'s steps, terminal prompts, capture-based token import
 internal/doctor      # `doctor`'s checks and their table
+internal/shellquote  # shell-quoting of printed commands (undo, Keychain delete)
 internal/pkghosts    # the package hosts a project declares, for allowlist mode at init
 internal/relocate    # the clone offer for a project on a case-insensitive volume
 ```
@@ -1749,7 +1762,8 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
   and mode 0600 when the file store is selected, and at least one agent credential is present
   (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `OPENCODE_API_KEY`); a wrong mode warns with
   `chmod 600 <the actual path>`, including under `AGENT_SANDBOX_CONFIG_DIR`; each listed key is read (length only)
-  and a key that cannot be read is named; keys in the unselected store trigger a warning;
+  and a key that cannot be read is named; keys in the unselected store trigger a warning, and so does an error
+  listing the unselected store (for example a locked Keychain), since stranded keys could not be checked;
 - host `claude` / `opencode` on PATH (informational);
 - the base image is built;
 - the current directory is a git project, and whether it is on a case-sensitive volume (if not, the fix names the
@@ -1760,7 +1774,8 @@ Read-only: no network calls, no writes, secrets by name only. Checks, in order:
 - case-sensitive APFS volumes mounted under `/Volumes`; none is OK when the home volume is case-sensitive or
   `allow_case_insensitive_fs` is set, and a warning otherwise (a volume-scan error is also a warning);
 - the home seed has the Claude onboarding keys and, unless permission defaults were declined, the agents' permissive
-  defaults.
+  defaults. A decline is the explicit declined values setup writes (13.6) with no agent still seeded permissive; it is
+  reported as OK, not as a missing seed.
 
 The output is a `✓`/`!`/`✗` table with a one-line fix. Warnings exit 0; any failure exits 1. The runtime probes are
 injected (`internal/doctor.Probes`), so the checks are unit-testable without a Mac.
@@ -1794,7 +1809,8 @@ Without a TTY both stdin and stdout, `setup` refuses: a secret is never read fro
    The add argv passes the raw name as one argument. A new volume is a separate volume for Spotlight and Time
    Machine (Time Machine includes it by default); the user moves projects.
 3. **Permissive mode.** `Run agents in permissive mode inside the sandbox?` (default yes) selects which keys the home
-   seed gets. It never adds flags or aliases; the seed does the work.
+   seed gets. It never adds flags or aliases; the seed does the work. A decline also revokes an earlier permissive
+   seed right away (13.6), even if the Claude or OpenCode step is then skipped or its key removed.
 4. **Secrets backend.** `Store agent keys in the macOS Keychain (recommended) or in ~/.config/agent-sandbox/secrets.env?`
    writes `secrets_store` with the editor in 13.5; `keychain_prompt = true` (global only) makes each Keychain read ask
    for Allow. An item gets its ACL when it is written, so with `keychain_prompt = true` choosing the Keychain also
@@ -1837,7 +1853,8 @@ ACL `keychain_prompt` selects (`-U` keeps an existing item's ACL), then runs
 `add-generic-password -U -s agent-sandbox -a NAME -l LABEL [-T ""] -w` with the value on stdin twice (`v\nv\n`),
 reads it back and compares sha256. A failed add or a mismatch deletes the item, puts the previous value back the
 same way when there was one, and fails, so a failed replace never loses a working key. (Given the value once,
-`security` stores an empty item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline. Keys
+`security` stores an empty item with exit 0; verified.) Get runs `find-generic-password -s ... -a ... -w` and trims one trailing newline; an empty item is an empty value,
+like an empty `secrets.env` value (Linux passes those through `--env-file`), and Set treats it as nothing to restore. Keys
 parses `security dump-keychain` (no `-d`) for service `agent-sandbox` and collects the `acct` values; an item
 whose name is invalid or reserved is refused like a `secrets.env` line (section 3.2), naming the item and the
 `security delete-generic-password` command, never silently skipped. Remove runs
@@ -1847,7 +1864,8 @@ At session start the selected store supplies the values in the exec process envi
 `keychain`, each key is read with Get. A listed key that is missing or unreadable fails the start with its name and
 the fix (`agent-sandbox setup`); the wrapper never starts silently without it. Setup's Claude/OpenCode steps and verification
 write and read through the selected store, and the summary names the backend and the Keychain delete command as the
-undo.
+undo. Every printed `security delete-generic-password` command shell-quotes the service and the key name as in 13.2
+(key names may contain spaces, section 3.2).
 
 `claude setup-token` normally prints the token, so setup captures stdout/stderr instead of inheriting them, extracts
 the first `sk-ant-oat01-[A-Za-z0-9._-]+`, and passes it straight to `secrets.Set`. Nothing the tool prints is echoed:
@@ -1898,7 +1916,9 @@ container exec --env <NAME> agent-sandbox-verify-<agent>-<nsec> \
   claude -p "Reply with OK"   # or: opencode run "Reply with OK"
 ```
 
-Each verification run gets only its own agent's key from the selected Store, passed by name with `--env <NAME>` and
+The `run`/`exec`/`delete` argv comes from `internal/applecontainer` (`VerifyRunArgs`, `VerifyExecArgs`,
+`RemoveArgs`); setup runs it with its own runner, which keeps the working directory `/` and the process-group bounds
+of 13.3. Each verification run gets only its own agent's key from the selected Store, passed by name with `--env <NAME>` and
 only in the exec process environment. The throwaway container is deleted when the run returns.
 
 Setup verifies the credentials it manages: `CLAUDE_CODE_OAUTH_TOKEN` and `OPENCODE_API_KEY`. Doctor still reports
@@ -1934,8 +1954,9 @@ edit by hand. Unrelated lines are never reformatted. The candidate text is writt
 Existing project volumes are found by the `agent-sandbox` label and grouped by `agent-sandbox.project`. The warning
 is informational; pruning stays a separate, explicit command.
 
-The summary lists only what this run wrote (paths and key names), an undo for each, and the next command. It never
-contains a value.
+The summary lists only what this run wrote (paths and key names), an undo for each, and the next command: a skipped
+case-sensitivity choice or a declined volume create writes nothing and is not listed, and a recorded `projects_dir`
+names removing it as (part of) its undo. It never contains a value.
 
 ### 13.6 Home seed and permissive mode
 
@@ -1943,7 +1964,9 @@ contains a value.
 `hasResetAutoModeOptInForDefaultOffer` into `.claude.json`, and `theme: "auto"` plus, when permissive, `permissions.defaultMode: "bypassPermissions"` and
 `skipDangerousModePermissionPrompt: true` into `.claude/settings.json`. When declined, it writes
 `defaultMode: "default"` and `skipDangerousModePermissionPrompt: false`, so a later decline revokes an earlier
-permissive seed. `SeedOpenCode` writes the v2 `permissions` array (`action`/`resource`/`effect`) with an allow-all
+permissive seed. Setup applies the declined values to every existing seed file that does not hold them yet as soon as
+permissive mode is declined (`RevokePermissive`, listed in the summary), so the revoke does not depend on the Claude or
+OpenCode step running; it creates no file. `SeedOpenCode` writes the v2 `permissions` array (`action`/`resource`/`effect`) with an allow-all
 rule and explicit `.env` reads, or an empty array when declined. The merge keeps existing keys and arrays are
 replaced; writes are atomic and mode 0600. No project trust entries are written: Claude's trust is
 per absolute project path, the first interactive `claude` asks once, and `claude -p` never asks. The seed holds no

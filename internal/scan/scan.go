@@ -79,8 +79,10 @@ func Scan(in Input) []Finding {
 			top := isExpectedTopGit(p, in.Root, topGit, in.CaseInsensitive, in.RootHadGit)
 			switch {
 			case top:
-			case d.Type().IsRegular() && pointsInto(p, in.GitDir):
-				// A submodule or worktree .git file into the protected git dir.
+			case filepath.Dir(p) != in.Root && d.Type().IsRegular() && pointsInto(p, in.GitDir):
+				// A submodule or worktree .git file into the protected git
+				// dir. Only nested ones: a top-level entry that is not the
+				// expected one (a distinct .GIT) is reported (spec 7).
 			default:
 				found[p] = reasonNestedGit
 			}

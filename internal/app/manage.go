@@ -683,24 +683,15 @@ FROM ${BASE_IMAGE}
 func scaffoldConfig(base string, caches, domains []string) string {
 	cfg := configTemplate
 	if len(domains) > 0 {
-		cfg = setTemplateLine(cfg, allowDomainsTemplateLine, "[]", quoteList(domains))
+		cfg = setTemplateLine(cfg, allowDomainsTemplateLine, "[]", "["+config.QuoteStrings(domains)+"]")
 	}
 	if base != "" {
 		cfg = setTemplateLine(cfg, baseTemplateLine, `"fedora:45"`, strconv.Quote(base))
 	}
 	if len(caches) > 0 {
-		cfg = setTemplateLine(cfg, cachesTemplateLine, `["go"]`, quoteList(caches))
+		cfg = setTemplateLine(cfg, cachesTemplateLine, `["go"]`, "["+config.QuoteStrings(caches)+"]")
 	}
 	return cfg
-}
-
-// quoteList renders a TOML list of strings.
-func quoteList(vs []string) string {
-	quoted := make([]string, len(vs))
-	for i, v := range vs {
-		quoted[i] = strconv.Quote(v)
-	}
-	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // setTemplateLine uncomments line in cfg and replaces its example value,

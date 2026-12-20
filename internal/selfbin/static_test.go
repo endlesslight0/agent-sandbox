@@ -2,6 +2,7 @@ package selfbin
 
 import (
 	"errors"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -36,5 +37,28 @@ func TestCheckStaticRefusesCgo(t *testing.T) {
 	ok := &debug.BuildInfo{Settings: []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "0"}}}
 	if err := checkStatic(ok); err != nil {
 		t.Errorf("static build refused: %v", err)
+	}
+}
+
+// The check reads build info from executable bytes the same way the running
+// binary reports it, so the embedded guest binary can be checked on macOS.
+func TestCheckStaticBytesMatchesRunningBinary(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		t.Skip("no build info")
+	}
+	if got, want := checkStaticBytes(b), checkStatic(bi); !errors.Is(got, want) && (got != nil || want != nil) {
+		t.Errorf("checkStaticBytes = %v, checkStatic = %v", got, want)
+	}
+	if err := checkStaticBytes([]byte("not an executable")); err == nil {
+		t.Error("unreadable guest binary accepted")
 	}
 }

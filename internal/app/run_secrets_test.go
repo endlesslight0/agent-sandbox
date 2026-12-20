@@ -21,7 +21,11 @@ func (f *fakeSecretRunner) Output(_ context.Context, _ string, args ...string) (
 		f.finds++
 		for i, a := range args {
 			if a == "-a" && i+1 < len(args) {
-				return []byte(f.values[args[i+1]] + "\n"), nil
+				v, ok := f.values[args[i+1]]
+				if !ok {
+					return nil, errors.New("security: The specified item could not be found in the keychain.")
+				}
+				return []byte(v + "\n"), nil
 			}
 		}
 	}
@@ -44,6 +48,29 @@ func TestReadStoreEnvReadsEachKeyOnce(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "A,B" || strings.Join(env, ",") != "A=one,B=two" {
 		t.Errorf("env = %q names = %q", env, names)
+	}
+}
+
+// An empty Keychain item passes through as an empty value, like an empty
+// secrets.env value and Linux's --env-file: the stores agree.
+func TestReadStoreEnvPassesAnEmptyKeychainItem(t *testing.T) {
+	runner := &fakeSecretRunner{values: map[string]string{"A": ""}}
+	store := secrets.NewKeychainStore(runner, "agent-sandbox-test")
+	env, names, err := readStoreEnv(context.Background(), store, []string{"A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(env, ",") != "A=" || strings.Join(names, ",") != "A" {
+		t.Errorf("env = %q names = %q", env, names)
+	}
+	dir := t.TempDir()
+	file := filepath.Join(dir, "secrets.env")
+	if err := os.WriteFile(file, []byte("A=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileEnv, _, err := readStoreEnv(context.Background(), secrets.FileStore{Path: file}, []string{"A"})
+	if err != nil || strings.Join(fileEnv, ",") != strings.Join(env, ",") {
+		t.Errorf("file store env = %q, %v; keychain env = %q", fileEnv, err, env)
 	}
 }
 

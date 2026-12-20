@@ -135,3 +135,22 @@ func sessionUser(gid int, home string) initd.SessionUser {
 	}
 	return su
 }
+
+// goDownloadBusy says why the Go module download must not run now: the
+// go-mod cache is a host directory shared by the project's sandboxes, so it
+// is not written under a running session (spec 4.5).
+func (e *env) goDownloadBusy(ctx context.Context) (string, error) {
+	cs, err := e.pm.ListContainers(ctx, map[string]string{labels.ProjectID: e.proj.ID})
+	if err != nil {
+		return "", err
+	}
+	for _, c := range cs {
+		if c.State == "running" {
+			return "sandbox " + c.Labels[labels.Name] + " of this project is running and uses the module cache; stop it to download them", nil
+		}
+	}
+	return "", nil
+}
+
+// goDownloadArgs is the Apple container run of the Go module download.
+func goDownloadArgs(in sandbox.GoDownload) []string { return applecontainer.GoDownloadArgs(in) }

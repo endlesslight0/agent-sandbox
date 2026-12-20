@@ -353,3 +353,16 @@ func TestOpenRefusesKeychainOffDarwin(t *testing.T) {
 		t.Error("keychain accepted off macOS")
 	}
 }
+
+// An empty item is an empty value, as in secrets.env; a missing one is an
+// error (spec 13.3).
+func TestKeychainGetEmptyItem(t *testing.T) {
+	s := NewKeychainStore(&fakeKeychain{value: ""}, defaultKeychainService)
+	if v, err := s.Get(context.Background(), "A"); err != nil || v != "" {
+		t.Errorf("Get(empty item) = %q, %v", v, err)
+	}
+	s = NewKeychainStore(&fakeKeychain{err: errors.New("The specified item could not be found in the keychain.")}, defaultKeychainService)
+	if _, err := s.Get(context.Background(), "A"); err == nil {
+		t.Error("Get(missing item) succeeded")
+	}
+}

@@ -4,7 +4,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -95,7 +94,7 @@ func Doctor(ctx context.Context, out io.Writer) (int, error) {
 		pr.BaseImage = ok
 	}
 
-	checks := doctor.Run(ctx, pr)
+	checks := doctor.Run(pr)
 	fmt.Fprint(out, doctor.Render(checks))
 	for _, c := range checks {
 		if c.Status == doctor.Fail {
@@ -143,8 +142,6 @@ func runtimeProbes(ctx context.Context, p paths.Paths, e engine.Engine) doctor.P
 	return pr
 }
 
-// baseImageTag returns the current base image tag, or "" when it is not
-// built. It computes the same tag image.EnsureBase uses.
 // kernelInstalled reports whether Apple container's default kernel is
 // installed: <appRoot>/kernels/default.kernel-<arch>, which the CLI makes a
 // symlink to the versioned vmlinux file (seen with container CLI 1.8.0), so
@@ -154,6 +151,8 @@ func kernelInstalled(appRoot, arch string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
+// baseImageTag returns the current base image tag, or "" when it is not
+// built. It computes the same tag image.EnsureBase uses.
 func baseImageTag(ctx context.Context, e engine.Engine, p paths.Paths, base string) string {
 	dir, cleanup, err := image.BaseContext(base, p.BaseOverrideDir(), p.RuntimeDir)
 	if err != nil {
@@ -194,9 +193,7 @@ func lookPath(name string) string {
 // inspectSecrets reads the stores under ctx, doctor's command context: a
 // Keychain read can wait on an access prompt and must stop with it.
 func inspectSecrets(ctx context.Context, path, storeKind, keychainService string, keychainPrompt bool) doctor.Secrets {
-	if storeKind == "" {
-		storeKind = "file"
-	}
+	storeKind = config.SecretsStoreKind(storeKind)
 	file := secrets.FileStore{Path: path}
 	fileKeys, fileKeysErr := file.Keys(ctx)
 	keychain := secrets.NewKeychainStore(secrets.ExecRunner{}, keychainService, keychainPrompt)
@@ -211,13 +208,14 @@ func inspectSecrets(ctx context.Context, path, storeKind, keychainService string
 	}
 	var selected secrets.Store
 	switch storeKind {
-	case "keychain":
+	case config.SecretsStoreKeychain:
 		selected = keychain
 		s.Keys = keychainKeys
 		if keychainErr != nil {
 			s.Err = keychainErr
 		}
-	case "file":
+		s.UnselectedErr = fileKeysErr
+	case config.SecretsStoreFile:
 		selected = file
 		s.Keys = fileKeys
 		present, err := config.CheckSecrets(path)
@@ -237,6 +235,7 @@ func inspectSecrets(ctx context.Context, path, storeKind, keychainService string
 		if fileKeysErr != nil {
 			s.Err = errors.Join(s.Err, fileKeysErr)
 		}
+		s.UnselectedErr = keychainErr
 	}
 	if selected != nil {
 		for _, key := range s.Keys {
@@ -249,44 +248,14 @@ func inspectSecrets(ctx context.Context, path, storeKind, keychainService string
 	return s
 }
 
+// inspectSeed reports the home seed for doctor (setup.ReadSeed). A decline
+// counts only when no agent is still seeded permissive.
 func inspectSeed(dir string) doctor.Seed {
-	s := doctor.Seed{}
-	var claude map[string]any
-	if b, err := os.ReadFile(filepath.Join(dir, ".claude.json")); err == nil {
-		_ = json.Unmarshal(b, &claude)
+	st := setup.ReadSeed(dir)
+	return doctor.Seed{
+		ClaudeOnboarding:   st.ClaudeOnboarding,
+		ClaudePermissive:   st.ClaudePermissive,
+		OpenCodePermissive: st.OpenCodePermissive,
+		PermissiveDeclined: (st.ClaudeDeclined || st.OpenCodeDeclined) && !st.ClaudePermissive && !st.OpenCodePermissive,
 	}
-	s.ClaudeOnboarding = claude != nil
-	for _, k := range setup.ClaudeOnboardingKeys {
-		if v, _ := claude[k].(bool); !v {
-			s.ClaudeOnboarding = false
-		}
-	}
-	var settings struct {
-		Permissions struct {
-			DefaultMode string `json:"defaultMode"`
-		} `json:"permissions"`
-		SkipDangerous bool `json:"skipDangerousModePermissionPrompt"`
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, ".claude", "settings.json")); err == nil {
-		if json.Unmarshal(b, &settings) == nil && settings.Permissions.DefaultMode == "bypassPermissions" && settings.SkipDangerous {
-			s.ClaudePermissive = true
-		}
-	}
-	var oc struct {
-		Permissions []struct {
-			Action   string `json:"action"`
-			Resource string `json:"resource"`
-			Effect   string `json:"effect"`
-		} `json:"permissions"`
-	}
-	if b, err := os.ReadFile(filepath.Join(dir, ".config", "opencode", "opencode.json")); err == nil {
-		if json.Unmarshal(b, &oc) == nil {
-			for _, r := range oc.Permissions {
-				if r.Effect == "allow" && (r.Action == "*" || r.Resource == "*") {
-					s.OpenCodePermissive = true
-				}
-			}
-		}
-	}
-	return s
 }

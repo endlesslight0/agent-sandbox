@@ -22,3 +22,19 @@ func TestBlocking(t *testing.T) {
 		t.Errorf("ok checks blocked: %+v %v", failures, stopped)
 	}
 }
+
+// The kernel suppression does not depend on the service row coming first.
+func TestBlockingIgnoresCheckOrder(t *testing.T) {
+	failures, stopped := Blocking([]Check{
+		{Name: "kernel", Status: Fail},
+		{Name: "container service", Status: Fail},
+	})
+	if !stopped || len(failures) != 0 {
+		t.Errorf("kernel before service: failures = %+v, stopped = %v", failures, stopped)
+	}
+	// With the service running, a missing kernel blocks.
+	failures, _ = Blocking([]Check{{Name: "kernel", Status: Fail}, {Name: "container service", Status: OK}})
+	if len(failures) != 1 || failures[0].Name != "kernel" {
+		t.Errorf("running service: failures = %+v", failures)
+	}
+}

@@ -113,7 +113,9 @@ func OpenCodeStep(ctx context.Context, o Options) (imported bool, err error) {
 			if err != nil {
 				o.Prompter.Printf("  Couldn't read the key from your OpenCode login (%v)", err)
 			} else if err := saveOpenCodeKey(ctx, o, key); err != nil {
-				return false, err
+				// Any failure falls back to the paste (spec 13.3); the
+				// errors name keys only, never the value.
+				o.Prompter.Printf("  Couldn't save the imported key (%v)", err)
 			} else {
 				return true, nil
 			}
@@ -383,21 +385,24 @@ func checkOpenCodeFile(fi os.FileInfo, path string) error {
 	return nil
 }
 
-// SeedOpenCode writes the v2 permissive defaults into the home seed. With
-// permissive false it writes only the schema marker, leaving permissions
-// alone.
+// SeedOpenCode writes the schema marker and the v2 permissions into the home
+// seed: the permissive defaults, or an empty array when declined.
 func SeedOpenCode(dir string, permissive bool) error {
-	cfg := map[string]any{"$schema": "https://opencode.ai/config.json"}
-	if permissive {
-		cfg["permissions"] = []any{
-			map[string]any{"action": "*", "resource": "*", "effect": "allow"},
-			map[string]any{"action": "read", "resource": "*.env", "effect": "allow"},
-			map[string]any{"action": "read", "resource": "*.env.*", "effect": "allow"},
-		}
-	} else {
-		// Replace an earlier allow-all seed, including on a re-run that
-		// declines permissive mode.
-		cfg["permissions"] = []any{}
+	cfg := openCodePermissions(permissive)
+	cfg["$schema"] = "https://opencode.ai/config.json"
+	return MergeJSONFile(filepath.Join(dir, openCodeConfigFile), cfg)
+}
+
+// openCodePermissions is the v2 permissions array: allow-all with explicit
+// .env reads, or empty when declined, which replaces an earlier allow-all
+// seed, including on a re-run that declines permissive mode.
+func openCodePermissions(permissive bool) map[string]any {
+	if !permissive {
+		return map[string]any{"permissions": []any{}}
 	}
-	return MergeJSONFile(filepath.Join(dir, ".config", "opencode", "opencode.json"), cfg)
+	return map[string]any{"permissions": []any{
+		map[string]any{"action": "*", "resource": "*", "effect": "allow"},
+		map[string]any{"action": "read", "resource": "*.env", "effect": "allow"},
+		map[string]any{"action": "read", "resource": "*.env.*", "effect": "allow"},
+	}}
 }

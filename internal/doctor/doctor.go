@@ -3,13 +3,13 @@
 package doctor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
 	"text/tabwriter"
 
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/hostreq"
 )
 
@@ -58,13 +58,16 @@ type Secrets struct {
 	Path         string
 	Present      bool
 	Mode         fs.FileMode
-	Store        string // "file" or "keychain"
+	Store        string // a config secrets_store value; "" is the file store
 	Service      string // Keychain service, when store is keychain
 	Keys         []string
 	FileKeys     []string
 	KeychainKeys []string
 	Unreadable   []string
 	Err          error
+	// UnselectedErr is why the unselected store could not be listed, so
+	// keys stranded there could not be checked.
+	UnselectedErr error
 }
 
 // Project is the current directory and its filesystem.
@@ -86,11 +89,14 @@ type Project struct {
 	HostsErr       error
 }
 
-// Seed is the home seed's agent settings.
+// Seed is the home seed's agent settings. PermissiveDeclined means the seed
+// holds the explicit values setup writes when permissive mode is declined,
+// and no permissive one.
 type Seed struct {
 	ClaudeOnboarding   bool
 	ClaudePermissive   bool
 	OpenCodePermissive bool
+	PermissiveDeclined bool
 }
 
 // Probes are the observed inputs. They are injected so the checks are
@@ -136,8 +142,9 @@ var checks = []func(Probes) []Check{
 	checkHomeSeed,
 }
 
-// Run evaluates every check in display order.
-func Run(_ context.Context, p Probes) []Check {
+// Run evaluates every check in display order. It is pure: the probes are
+// collected before it runs.
+func Run(p Probes) []Check {
 	var out []Check
 	for _, check := range checks {
 		out = append(out, check(p)...)
@@ -213,18 +220,13 @@ func checkGlobalConfig(p Probes) []Check {
 	return row("global config", OK, "valid", "")
 }
 
-// secretsStore is the selected store, "file" when unset.
-func secretsStore(s Secrets) string {
-	if s.Store == "" {
-		return "file"
-	}
-	return s.Store
-}
+// secretsStore is the selected store (config.SecretsStoreKind).
+func secretsStore(s Secrets) string { return config.SecretsStoreKind(s.Store) }
 
 func checkSecretsStore(p Probes) []Check {
 	store := secretsStore(p.Secrets)
 	unselected := len(p.Secrets.KeychainKeys)
-	if store == "keychain" {
+	if store == config.SecretsStoreKeychain {
 		unselected = len(p.Secrets.FileKeys)
 	}
 	switch {
@@ -232,11 +234,19 @@ func checkSecretsStore(p Probes) []Check {
 		return row("secrets store", Warn,
 			fmt.Sprintf("both the file (%d keys) and the Keychain (%d keys) hold keys; using %s", len(p.Secrets.FileKeys), len(p.Secrets.KeychainKeys), store),
 			"remove the unused keys, or run `agent-sandbox setup`")
-	case p.Secrets.Err != nil && store == "keychain":
+	case p.Secrets.Err != nil && store == config.SecretsStoreKeychain:
 		return row("secrets store", Warn, p.Secrets.Err.Error(), "agent-sandbox setup")
+	case p.Secrets.UnselectedErr != nil:
+		other := "the Keychain"
+		if store == config.SecretsStoreKeychain {
+			other = "secrets.env"
+		}
+		return row("secrets store", Warn,
+			fmt.Sprintf("using %s; couldn't check %s: %v", store, other, p.Secrets.UnselectedErr),
+			"make it readable, then run `agent-sandbox doctor` again")
 	default:
 		detail := store + ": " + keyList(p.Secrets.Keys)
-		if store == "keychain" && p.Secrets.Service != "" {
+		if store == config.SecretsStoreKeychain && p.Secrets.Service != "" {
 			detail = store + " (" + p.Secrets.Service + "): " + keyList(p.Secrets.Keys)
 		}
 		return row("secrets store", OK, detail, "")
@@ -244,7 +254,7 @@ func checkSecretsStore(p Probes) []Check {
 }
 
 func checkSecretsFile(p Probes) []Check {
-	if secretsStore(p.Secrets) == "keychain" {
+	if secretsStore(p.Secrets) == config.SecretsStoreKeychain {
 		return row("secrets.env", OK, "not used (Keychain selected)", "")
 	}
 	switch {
@@ -384,8 +394,10 @@ func checkHomeSeed(p Probes) []Check {
 	switch {
 	case !p.Seed.ClaudeOnboarding:
 		return row("home seed", Warn, "Claude onboarding keys not seeded", "agent-sandbox setup")
+	case p.Seed.PermissiveDeclined:
+		return row("home seed", OK, "onboarding; permissive defaults declined", "")
 	case !p.Seed.ClaudePermissive || !p.Seed.OpenCodePermissive:
-		return row("home seed", Warn, "permissive defaults are not seeded", "run `agent-sandbox setup` to enable them; ignore if you declined")
+		return row("home seed", Warn, "permissive defaults are not seeded", "run `agent-sandbox setup` to enable or decline them")
 	default:
 		return row("home seed", OK, "onboarding and permissive defaults", "")
 	}
@@ -450,12 +462,14 @@ func Render(checks []Check) string {
 // Blocking separates the failing checks that must stop `setup` from the
 // service being down, which setup can offer to start. Warnings never block.
 func Blocking(checks []Check) (failures []Check, serviceStopped bool) {
+	// Two passes, so the result does not depend on the display order.
 	for _, c := range checks {
-		if c.Status != Fail {
-			continue
-		}
-		if c.Name == checkService {
+		if c.Name == checkService && c.Status == Fail {
 			serviceStopped = true
+		}
+	}
+	for _, c := range checks {
+		if c.Status != Fail || c.Name == checkService {
 			continue
 		}
 		// A fresh Mac has no kernel until the service starts, and starting

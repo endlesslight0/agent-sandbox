@@ -30,7 +30,7 @@ type Store interface {
 // FileStore is the secrets.env backend.
 type FileStore struct{ Path string }
 
-func (s FileStore) Name() string { return "file" }
+func (s FileStore) Name() string { return config.SecretsStoreFile }
 
 func (s FileStore) Keys(context.Context) ([]string, error) { return Keys(s.Path) }
 
@@ -134,13 +134,14 @@ func ServiceFor(p paths.Paths) string {
 	return defaultKeychainService + "." + hex.EncodeToString(sum[:])[:12]
 }
 
-// Open returns the configured store. kind is "file" (or "") or "keychain".
-// service comes from ServiceFor; an empty service means the default.
+// Open returns the configured store: kind is a config secrets_store value,
+// "" selecting the file store (config.SecretsStoreKind). service comes from
+// ServiceFor; an empty service means the default.
 func Open(kind, path, service string, r Runner, prompt bool) (Store, error) {
-	switch kind {
-	case "", "file":
+	switch config.SecretsStoreKind(kind) {
+	case config.SecretsStoreFile:
 		return FileStore{Path: path}, nil
-	case "keychain":
+	case config.SecretsStoreKeychain:
 		if runtime.GOOS != "darwin" {
 			return nil, errors.New("the keychain secrets store is macOS only")
 		}

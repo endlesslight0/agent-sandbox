@@ -93,8 +93,9 @@ func TestCaseSensitivityNoCSVolume(t *testing.T) {
 		!strings.Contains(pr.chooseOptions[0][2], "Skip") {
 		t.Errorf("options = %q", pr.chooseOptions)
 	}
-	if !strings.Contains(s.Render(), "Case sensitivity: skipped") {
-		t.Errorf("summary = %s", s.Render())
+	// The summary lists only what was written (spec 13.5).
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary lists a skip: %s", s.Render())
 	}
 }
 
@@ -113,7 +114,8 @@ func TestCaseSensitivityExistingVolume(t *testing.T) {
 	if !strings.Contains(pr.out.String(), "/Volumes/CS") {
 		t.Errorf("output = %s", pr.out.String())
 	}
-	if !strings.Contains(s.Render(), "using /Volumes/CS") {
+	// projects_dir was written, so the summary names its undo (spec 13.5).
+	if !strings.Contains(s.Render(), "using /Volumes/CS") || !strings.Contains(s.Render(), "remove projects_dir") {
 		t.Errorf("summary = %s", s.Render())
 	}
 }
@@ -134,7 +136,7 @@ func TestCaseSensitivityCreateVolume(t *testing.T) {
 	if len(cp.added) != 1 || cp.added[0] != [2]string{"disk6", "Code"} {
 		t.Errorf("added = %q", cp.added)
 	}
-	if !strings.Contains(s.Render(), "delete it with `diskutil apfs deleteVolume /Volumes/Code`") {
+	if !strings.Contains(s.Render(), "remove projects_dir from the global config; delete the volume with `diskutil apfs deleteVolume /Volumes/Code`") {
 		t.Errorf("summary = %s", s.Render())
 	}
 	// Spec 13.2: a new volume is separate for Spotlight and Time Machine
@@ -162,8 +164,10 @@ func TestCaseSensitivityCreateDeclinedRunsNothing(t *testing.T) {
 	}
 }
 
-func TestCaseSensitivityNameCollisionThenEmptyReturnsToMenu(t *testing.T) {
-	pr := &fakePrompter{choices: []int{0, 2}, inputs: []string{"Code", ""}}
+// An empty name after a rejected one is refused with a reason and asked
+// again (spec 13.2); only the first empty answer takes the default.
+func TestCaseSensitivityNameCollisionThenEmptyAsksAgain(t *testing.T) {
+	pr := &fakePrompter{choices: []int{0}, confirms: []bool{false}, inputs: []string{"Code", "", "Other"}}
 	cp := &fakeCaseProbes{container: "disk6", exists: map[string]bool{"Code": true}}
 	s := &Summary{}
 	if err := CaseSensitivityStep(context.Background(), Options{
@@ -172,10 +176,19 @@ func TestCaseSensitivityNameCollisionThenEmptyReturnsToMenu(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(cp.added) != 0 {
-		t.Errorf("collision ran: %q", cp.added)
+		t.Errorf("declined create ran: %q", cp.added)
 	}
-	if !strings.Contains(pr.out.String(), "already exists") || !strings.Contains(s.Render(), "skipped") {
-		t.Errorf("out = %s summary = %s", pr.out.String(), s.Render())
+	out := pr.out.String()
+	for _, want := range []string{"already exists", "cannot be empty", "diskutil apfs addVolume disk6 \"Case-sensitive APFS\" Other"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("out lacks %q: %s", want, out)
+		}
+	}
+	if len(pr.inputs) != 0 {
+		t.Errorf("unanswered inputs: %q", pr.inputs)
+	}
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary lists a declined create: %s", s.Render())
 	}
 }
 
@@ -248,7 +261,7 @@ func TestCaseSensitivityRecheckDeclinedReturnsToMenu(t *testing.T) {
 		!strings.Contains(pr.out.String(), "Run it yourself") {
 		t.Errorf("output = %s", pr.out.String())
 	}
-	if len(pr.chooseOptions) != 2 || !strings.Contains(s.Render(), "Case sensitivity: skipped") {
+	if len(pr.chooseOptions) != 2 || strings.Contains(s.Render(), "Case sensitivity") {
 		t.Errorf("menus = %q summary = %s", pr.chooseOptions, s.Render())
 	}
 }
@@ -267,8 +280,9 @@ func TestCaseSensitivityAddFailureTranscript(t *testing.T) {
 	if len(pr.chooseOptions) != 2 {
 		t.Errorf("menus = %q", pr.chooseOptions)
 	}
-	if !strings.Contains(s.Render(), "Case sensitivity: skipped") {
-		t.Errorf("summary = %s", s.Render())
+	// The summary lists only what was written (spec 13.5).
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary lists a skip: %s", s.Render())
 	}
 }
 
@@ -284,8 +298,8 @@ func TestCaseSensitivityCreatedNotCaseSensitiveReturnsToMenu(t *testing.T) {
 	if !strings.Contains(pr.out.String(), "not case-sensitive") {
 		t.Errorf("output = %s", pr.out.String())
 	}
-	if !strings.Contains(s.Render(), "skipped") {
-		t.Errorf("summary = %s", s.Render())
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary lists a skip: %s", s.Render())
 	}
 }
 
@@ -362,8 +376,9 @@ func TestCaseSensitivitySkip(t *testing.T) {
 	if !strings.Contains(out, "refused") || !strings.Contains(out, "doctor") {
 		t.Errorf("output = %s", out)
 	}
-	if !strings.Contains(s.Render(), "Case sensitivity: skipped") {
-		t.Errorf("summary = %s", s.Render())
+	// The summary lists only what was written (spec 13.5).
+	if strings.Contains(s.Render(), "Case sensitivity") {
+		t.Errorf("summary lists a skip: %s", s.Render())
 	}
 }
 

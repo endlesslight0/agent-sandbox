@@ -30,7 +30,8 @@ enables cgo whenever a C compiler is installed, and agent-sandbox refuses to sta
 
 On macOS, `go install` builds a binary without the embedded Linux guest binary, so it cannot start a sandbox. Clone
 the repository and run `make install` (or `make build` and copy `dist/agent-sandbox`): on Apple silicon it first
-builds the linux/arm64 guest binary and embeds it in the darwin binary, so there is one file to install.
+builds the linux/arm64 guest binary and embeds it in the darwin binary, so there is one file to install. There the
+cgo check applies to the embedded guest binary, the one that runs in the sandbox.
 
 Tagged [releases](https://github.com/kubermatic-labs/agent-sandbox/releases) also publish a darwin/arm64 archive whose
 binary already embeds the guest binary, with a checksum file and a keyless Sigstore bundle signed by the release
@@ -241,7 +242,9 @@ OPENAI_API_KEY=sk-...
   running sandbox, so run `agent-sandbox stop` (or `--replace`) to pick up new values. On macOS each
   `container exec` session receives the values in its own process environment, with only the key names in argv;
   PID 1 and the allowlist proxy never receive them and no secrets file is created. Editing the file takes effect on
-  the next session without restarting; creating or deleting it likewise affects the next session.
+  the next session without restarting; creating or deleting it likewise affects the next session. An empty value
+  (`KEY=` or an empty Keychain item) is passed through as empty in both stores; a listed key that is missing or
+  unreadable stops the start.
 - On Linux, values are visible on the host to anyone who can run `podman inspect` as your user. On macOS the
   values are only in the exec process environment and are not written to disk by agent-sandbox.
 - Put only what the agents need there. Everything in it is readable by the agent (see
@@ -274,7 +277,7 @@ are bounded.
 | Command | |
 |---|---|
 | `agent-sandbox [-n NAME [--git MODE]] [--strict] [--gc] [--replace] [-- CMD ARGS...]` | run a session; the exit code is the command's; `--replace` replaces a running sandbox whose config, git mode, image or binary is out of date; `--git ro\|worktree` overrides `git` for this run (requires `-n`, never replaces a sandbox running in another mode) |
-| `agent-sandbox init [--base IMAGE] [--caches LIST]` | create `.agent-sandbox/{config.toml,Containerfile}` and trust them; `--base` sets `base` in `config.toml`; `--caches go,npm` sets `caches` (default: detected from `go.mod`/`go.work`, `package.json`, `requirements.txt`/`pyproject.toml`/`setup.py`/`setup.cfg`/`Pipfile` at the project root; `--caches=` for none) |
+| `agent-sandbox init [--base IMAGE] [--caches LIST]` | create `.agent-sandbox/{config.toml,Containerfile}` and trust them; `--base` sets `base` in `config.toml`; `--caches go,npm` sets `caches` (default: detected from `go.mod`/`go.work`, `package.json`, `requirements.txt`/`pyproject.toml`/`setup.py`/`setup.cfg`/`Pipfile` at the project root; `--caches=` for none); with the `go` cache the `Containerfile` installs Go from the base's packages and sets `ENV GOTOOLCHAIN=auto`, so the first build fetches it |
 | `agent-sandbox trust` | review `.agent-sandbox/` against the last approved version and approve it |
 | `agent-sandbox build [--no-cache] [--pull]` | rebuild images; `--pull` refreshes image and the agents |
 | `agent-sandbox status [--all]` | this project's sandboxes (`--all`: every project's, plus volumes) |

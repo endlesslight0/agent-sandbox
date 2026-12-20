@@ -3,9 +3,10 @@ package setup
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"k8c.io/agent-sandbox/internal/shellquote"
 )
 
 // CaseProbes detects the host's volumes and performs the APFS add. The app
@@ -17,18 +18,6 @@ type CaseProbes interface {
 	VolumeExists(name string) (bool, error)
 	AddVolume(ctx context.Context, container, name string) error
 	VolumeCaseSensitive(name string) (bool, error)
-}
-
-var bareArgRE = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-
-// shellQuote quotes one argument for display. Bare names stay bare; other
-// names are single-quoted, and each embedded single quote is written as
-// close-quote, backslash-quote, open-quote.
-func shellQuote(s string) string {
-	if bareArgRE.MatchString(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // CaseSensitivityStep is setup step 2 (spec 13.2): it explains the
@@ -98,7 +87,7 @@ func CaseSensitivityStep(ctx context.Context, o Options) error {
 					}
 					vol = vols[i]
 				}
-				return useCaseVolume(o, vol, "Case sensitivity: using "+vol, "none")
+				return useCaseVolume(o, vol, "Case sensitivity: using "+vol, "")
 			}
 			allowIndex = 1
 		default:
@@ -117,7 +106,6 @@ func CaseSensitivityStep(ctx context.Context, o Options) error {
 		default:
 			o.Prompter.Printf("  Runs in projects on this disk will be refused until one of the")
 			o.Prompter.Printf("  above is done; `agent-sandbox doctor` shows the status.")
-			o.Summary.Add("Case sensitivity: skipped", "none")
 			return nil
 		}
 	}
@@ -148,11 +136,11 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 		}
 		name = strings.TrimSpace(input)
 		if name == "" {
-			if attempt == 0 {
-				name = "Code"
-			} else {
-				return false, nil
+			if attempt > 0 {
+				o.Prompter.Printf("  A volume name cannot be empty; try again.")
+				continue
 			}
+			name = "Code"
 		}
 		attempt++
 		switch {
@@ -174,7 +162,7 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 		break
 	}
 
-	quoted := shellQuote(name)
+	quoted := shellquote.Quote(name)
 	cmd := fmt.Sprintf("diskutil apfs addVolume %s \"Case-sensitive APFS\" %s", container, quoted)
 	o.Prompter.Printf("  %s", cmd)
 	ok, err := o.Prompter.Confirm("Create it now?", false)
@@ -183,7 +171,6 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 	}
 	if !ok {
 		o.Prompter.Printf("  Nothing changed.")
-		o.Summary.Add("Case sensitivity: skipped (volume not created)", "none")
 		return true, nil
 	}
 	if err := o.CaseProbes.AddVolume(ctx, container, name); err != nil {
@@ -229,10 +216,10 @@ func createCaseVolume(ctx context.Context, o Options, container string) (bool, e
 }
 
 func quotedVolumePath(name string) string {
-	if bareArgRE.MatchString(name) {
+	if shellquote.Quote(name) == name {
 		return "/Volumes/" + name
 	}
-	return shellQuote("/Volumes/" + name)
+	return shellquote.Quote("/Volumes/" + name)
 }
 
 func caseVolumeSuccess(o Options, name string) (bool, error) {
@@ -242,13 +229,14 @@ func caseVolumeSuccess(o Options, name string) (bool, error) {
 	o.Prompter.Printf("  (it includes it by default; exclude it in System Settings if you do not want that).")
 	o.Prompter.Printf("  Existing projects stay where they are: move them there, or let agent-sandbox clone them.")
 	err := useCaseVolume(o, "/Volumes/"+name, "Case sensitivity: /Volumes/"+name,
-		"delete it with `diskutil apfs deleteVolume "+quotedVolumePath(name)+"` once it is empty (this erases it)")
+		"delete the volume with `diskutil apfs deleteVolume "+quotedVolumePath(name)+"` once it is empty (this erases it)")
 	return err == nil, err
 }
 
 // useCaseVolume records vol as projects_dir: a run in a project on the
-// case-insensitive disk then offers to clone it there.
-func useCaseVolume(o Options, vol, summary, undo string) error {
+// case-insensitive disk then offers to clone it there. The summary's undo
+// removes projects_dir, plus extraUndo when not empty.
+func useCaseVolume(o Options, vol, summary, extraUndo string) error {
 	applied, err := EditGlobalConfig(o.Paths, []ConfigEdit{{Key: "projects_dir", Value: strconv.Quote(vol)}}, o.Prompter)
 	if err != nil {
 		return err
@@ -260,6 +248,10 @@ func useCaseVolume(o Options, vol, summary, undo string) error {
 	}
 	o.Prompter.Printf("  Projects go to %s: running agent-sandbox in a project on the", vol)
 	o.Prompter.Printf("  case-insensitive disk offers to clone it there and continue.")
+	undo := "remove projects_dir from the global config"
+	if extraUndo != "" {
+		undo += "; " + extraUndo
+	}
 	o.Summary.Add(summary, undo)
 	return nil
 }

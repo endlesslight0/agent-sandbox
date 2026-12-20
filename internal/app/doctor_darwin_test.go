@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"k8c.io/agent-sandbox/internal/doctor"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/setup"
 )
 
@@ -26,7 +27,7 @@ func TestInspectSecretsKeepsModeForTheDoctorRow(t *testing.T) {
 	if !s.Present || s.Mode.Perm() != 0o644 || s.Err == nil {
 		t.Fatalf("inspectSecrets = %+v", s)
 	}
-	checks := doctor.Run(context.Background(), doctor.Probes{Secrets: s})
+	checks := doctor.Run(doctor.Probes{Secrets: s})
 	var row doctor.Check
 	for _, c := range checks {
 		if c.Name == "secrets.env" {
@@ -46,6 +47,17 @@ func TestInspectSecretsUsesTheCommandContext(t *testing.T) {
 	s := inspectSecrets(ctx, filepath.Join(t.TempDir(), "secrets.env"), "keychain", "agent-sandbox-test-unit", false)
 	if !errors.Is(s.Err, context.Canceled) {
 		t.Errorf("inspectSecrets with a cancelled context: Err = %v, want context.Canceled", s.Err)
+	}
+}
+
+// With the file store selected, an error listing the Keychain is kept: the
+// unselected store is checked for stranded keys too (spec 13.1).
+func TestInspectSecretsKeepsTheUnselectedStoreError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s := inspectSecrets(ctx, filepath.Join(t.TempDir(), "secrets.env"), "file", "agent-sandbox-test-unit", false)
+	if !errors.Is(s.UnselectedErr, context.Canceled) {
+		t.Errorf("UnselectedErr = %v, want context.Canceled", s.UnselectedErr)
 	}
 }
 
@@ -89,6 +101,24 @@ func TestInspectSeedRequiresAllClaudeOnboardingKeys(t *testing.T) {
 		if s := inspectSeed(dir); s.ClaudeOnboarding {
 			t.Errorf("%s: ClaudeOnboarding = true", partial)
 		}
+	}
+}
+
+// A declined permissive mode is reported as a decline, not a missing seed;
+// a mix with a still-permissive agent is not a decline (spec 13.1).
+func TestInspectSeedReportsADecline(t *testing.T) {
+	dir := t.TempDir()
+	if err := setup.SeedClaude(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if s := inspectSeed(dir); !s.PermissiveDeclined || s.ClaudePermissive {
+		t.Errorf("declined seed: %+v", s)
+	}
+	if err := setup.SeedOpenCode(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if s := inspectSeed(dir); s.PermissiveDeclined {
+		t.Errorf("mixed seed reported as declined: %+v", s)
 	}
 }
 
@@ -141,5 +171,19 @@ func TestKernelInstalledFollowsTheDefaultLink(t *testing.T) {
 	}
 	if !kernelInstalled(root, "arm64") {
 		t.Error("linked kernel reported missing")
+	}
+}
+
+// An engine that is not the Apple container client (wrapped or replaced)
+// makes the service start fail with an error, not a panic.
+func TestStartContainerServiceNeedsTheAppleClient(t *testing.T) {
+	start := startContainerService(nil, engine.Stdio{})
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panicked: %v", r)
+		}
+	}()
+	if err := start(context.Background()); err == nil {
+		t.Error("no error for a non-Apple engine")
 	}
 }

@@ -61,7 +61,7 @@ var (
 	envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	memoryRE = regexp.MustCompile(`^[0-9]+[bkmgBKMG]?$`)
 	// secretsStore are the credential backends; keychain is macOS only.
-	secretsStore = []string{"file", "keychain"}
+	secretsStore = []string{SecretsStoreFile, SecretsStoreKeychain}
 
 	domainRE = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
@@ -127,8 +127,19 @@ func (f *file) validate(path string, env Env, project bool) error {
 		errs = append(errs, fmt.Errorf("%s: %s: %s", path, key, fmt.Sprintf(format, a...)))
 	}
 
-	if project && f.AllowCaseInsensitiveFS != nil {
-		bad("allow_case_insensitive_fs", "is global only; a project cannot relax host protection")
+	if project {
+		if f.AllowCaseInsensitiveFS != nil {
+			bad("allow_case_insensitive_fs", "is global only; a project cannot relax host protection")
+		}
+		if f.SecretsStore != nil {
+			bad("secrets_store", "is global only; a project cannot choose the host credential store")
+		}
+		if f.KeychainPrompt != nil {
+			bad("keychain_prompt", "is global only")
+		}
+		if f.ProjectsDir != nil {
+			bad("projects_dir", "is global only")
+		}
 	}
 
 	for key, v := range map[string]*string{"git_user_name": f.GitUserName, "git_user_email": f.GitUserEmail} {
@@ -202,7 +213,7 @@ func (f *file) validate(path string, env Env, project bool) error {
 	if f.SecretsStore != nil {
 		if !slices.Contains(secretsStore, *f.SecretsStore) {
 			bad("secrets_store", "%q is not one of %s", *f.SecretsStore, strings.Join(secretsStore, ", "))
-		} else if *f.SecretsStore == "keychain" && hostOS() != "darwin" {
+		} else if *f.SecretsStore == SecretsStoreKeychain && hostOS() != "darwin" {
 			bad("secrets_store", "keychain is macOS only")
 		}
 	}

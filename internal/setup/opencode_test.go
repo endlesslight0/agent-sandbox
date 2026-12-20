@@ -189,6 +189,43 @@ func TestOpenCodeV1Import(t *testing.T) {
 	}
 }
 
+// An imported key that cannot be saved (here: too short) is a failure like
+// any other: print the reason without the value and fall back to the
+// hidden paste (spec 13.3 step 5).
+func TestOpenCodeImportSaveFailureFallsBackToPaste(t *testing.T) {
+	p := testPaths(t)
+	auth := filepath.Join(p.Home, ".local/share/opencode/auth.json")
+	if err := os.MkdirAll(filepath.Dir(auth), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const badKey = "oc-short"
+	b, _ := json.Marshal(map[string]any{"opencode-go": map[string]any{"type": "api", "key": badKey}})
+	if err := os.WriteFile(auth, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pr := &fakePrompter{confirms: []bool{true, true}, secrets: []string{testOpenCodeKey}}
+	out := &fakeOutput{handler: func([]string) ([]byte, error) { return nil, os.ErrNotExist }}
+	imported, err := OpenCodeStep(context.Background(), Options{
+		Paths: p, Prompter: pr, Output: out,
+		LookPath: func(string) (string, error) { return "", os.ErrNotExist },
+	})
+	if err != nil {
+		t.Fatalf("import save failure aborted setup: %v", err)
+	}
+	if imported {
+		t.Error("pasted key reported as imported")
+	}
+	if !strings.Contains(pr.out.String(), "Couldn't save the imported key") {
+		t.Errorf("no reason printed: %s", pr.out.String())
+	}
+	if strings.Contains(pr.out.String(), badKey) {
+		t.Error("output contains the imported key")
+	}
+	if !strings.Contains(string(mustRead(t, p.SecretsFile())), testOpenCodeKey) {
+		t.Error("pasted key not saved")
+	}
+}
+
 func TestOpenCodeUnknownFormatFallsBackToPaste(t *testing.T) {
 	skipWithoutSQLite3(t)
 	p := testPaths(t)

@@ -328,6 +328,40 @@ func TestScanTopLevelUpperCaseGitBesideGit(t *testing.T) {
 	}
 }
 
+// A top-level .GIT *file* pointing into the protected git dir is not a
+// submodule or worktree link: the gitdir exception applies to nested .git
+// files only, so a distinct top-level .GIT is reported (spec 7).
+func TestScanTopLevelUpperCaseGitFileIntoGitDir(t *testing.T) {
+	root := realTemp(t)
+	if !caseSensitiveDir(t, root) {
+		t.Skip("filesystem is case-insensitive; .GIT is an alias of .git there")
+	}
+	gitDir := filepath.Join(root, ".git")
+	mk(t, root, map[string]string{
+		".git/config": "",
+		".GIT":        "gitdir: " + gitDir + "\n",
+		"sub/.git":    "gitdir: " + filepath.Join(gitDir, "modules", "sub") + "\n",
+	})
+	in := Input{
+		Root: root, RootHadGit: true, GitDir: gitDir,
+		Deny:            []string{".git"},
+		Overlaid:        map[string]bool{gitDir: true},
+		CaseInsensitive: true,
+	}
+	got := Scan(in)
+	want := []Finding{{Path: filepath.Join(root, ".GIT"), Reason: reasonNestedGit}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("top-level .GIT file (-want +got):\n%s", diff)
+	}
+	// Without the beside .git, a sole .GIT file is reported the same way.
+	if err := os.RemoveAll(gitDir); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, Scan(in)); diff != "" {
+		t.Errorf("sole top-level .GIT file (-want +got):\n%s", diff)
+	}
+}
+
 // On a case-insensitive volume a nested ".GIT" is the same directory as
 // ".git" for host git and must be reported too.
 func TestScanNestedUpperCaseGitCaseInsensitive(t *testing.T) {

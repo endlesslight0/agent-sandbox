@@ -710,7 +710,7 @@ func (c Client) Stop(ctx context.Context, nameOrID string, timeout int) error {
 
 // Remove implements engine.Engine. A missing container is not an error.
 func (c Client) Remove(ctx context.Context, nameOrID string) error {
-	_, err := c.R.Output(ctx, "delete", "--force", nameOrID)
+	_, err := c.R.Output(ctx, RemoveArgs(nameOrID)...)
 	return ignoreNotFound(err, "container")
 }
 

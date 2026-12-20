@@ -14,6 +14,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,8 +56,9 @@ type Config struct {
 	// read-only-protected file. Changes are then detected after the session
 	// instead of prevented. Global only.
 	AllowCaseInsensitiveFS bool
-	// SecretsStore is "file" (default) or "keychain" (macOS only). Global
-	// only: a project cannot choose the host credential store.
+	// SecretsStore is SecretsStoreFile (default) or SecretsStoreKeychain
+	// (macOS only). Global only: a project cannot choose the host
+	// credential store.
 	SecretsStore string
 	// KeychainPrompt creates Keychain items with no trusted applications
 	// (macOS only). Global only.
@@ -76,8 +78,23 @@ func Defaults() Config {
 		Git:          "ro",
 		IdleTimeout:  10 * time.Minute,
 		Resources:    Resources{Memory: "8g", CPUs: 4, PIDs: 4096},
-		SecretsStore: "file",
+		SecretsStore: SecretsStoreFile,
 	}
+}
+
+// The secrets_store values (spec 13.3).
+const (
+	SecretsStoreFile     = "file"
+	SecretsStoreKeychain = "keychain" // macOS only
+)
+
+// SecretsStoreKind returns the selected credential store: kind, or the file
+// store when it is unset. It is the one place that defaults the kind.
+func SecretsStoreKind(kind string) string {
+	if kind == "" {
+		return SecretsStoreFile
+	}
+	return kind
 }
 
 // Env is the host context needed to validate a config.
@@ -114,15 +131,6 @@ func Load(globalPath, projectPath string, env Env) (Config, error) {
 		}
 		if err := f.validate(in.path, env, in.project); err != nil {
 			return Config{}, err
-		}
-		if in.project && f.SecretsStore != nil {
-			return Config{}, fmt.Errorf("%s: secrets_store is global only; a project cannot choose the host credential store", in.path)
-		}
-		if in.project && f.KeychainPrompt != nil {
-			return Config{}, fmt.Errorf("%s: keychain_prompt is global only", in.path)
-		}
-		if in.project && f.ProjectsDir != nil {
-			return Config{}, fmt.Errorf("%s: projects_dir is global only", in.path)
 		}
 		c.apply(f)
 	}
@@ -289,4 +297,15 @@ func appendUnique[T comparable](dst []T, src ...T) []T {
 		}
 	}
 	return dst
+}
+
+// QuoteStrings renders strings as the comma-separated items of a TOML-style
+// list (without the brackets), for the files init scaffolds and the trust
+// prompt.
+func QuoteStrings(vs []string) string {
+	quoted := make([]string, len(vs))
+	for i, v := range vs {
+		quoted[i] = strconv.Quote(v)
+	}
+	return strings.Join(quoted, ", ")
 }

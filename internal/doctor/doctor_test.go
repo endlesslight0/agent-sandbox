@@ -1,7 +1,6 @@
 package doctor
 
 import (
-	"context"
 	"errors"
 	"io/fs"
 	"strings"
@@ -37,7 +36,7 @@ func find(t *testing.T, checks []Check, name string) Check {
 }
 
 func TestRunAllOK(t *testing.T) {
-	checks := Run(context.Background(), okProbes())
+	checks := Run(okProbes())
 	if len(checks) != 14 {
 		t.Fatalf("checks = %d, want 14", len(checks))
 	}
@@ -103,6 +102,15 @@ func TestRunProblems(t *testing.T) {
 			p.Secrets.KeychainKeys = []string{"B"}
 			p.Secrets.Keys = []string{"A"}
 		}, "secrets store", Warn, "remove the unused keys", ""},
+		// The unselected store is inspected too: an error there means
+		// stranded keys could not be checked (spec 13.1).
+		"keychain unreadable, file selected": {func(p *Probes) {
+			p.Secrets.UnselectedErr = errors.New("security: keychain locked")
+		}, "secrets store", Warn, "", "couldn't check the Keychain: security: keychain locked"},
+		"file unreadable, keychain selected": {func(p *Probes) {
+			p.Secrets.Store = "keychain"
+			p.Secrets.UnselectedErr = errors.New("secrets.env: permission denied")
+		}, "secrets store", Warn, "", "couldn't check secrets.env: secrets.env: permission denied"},
 		"unreadable key": {func(p *Probes) { p.Secrets.Unreadable = []string{"CLAUDE_CODE_OAUTH_TOKEN"} }, "agent credentials", Warn, "agent-sandbox setup", ""},
 		"no seed":        {func(p *Probes) { p.Seed = Seed{} }, "home seed", Warn, "agent-sandbox setup", "onboarding"},
 		"allowlist misses hosts": {func(p *Probes) {
@@ -115,6 +123,11 @@ func TestRunProblems(t *testing.T) {
 			p.Project.HostsErr = errors.New("read failed")
 		}, "package hosts", Warn, "", "read failed"},
 		"no permissive": {func(p *Probes) { p.Seed.ClaudePermissive = false }, "home seed", Warn, "agent-sandbox setup", "permissive"},
+		// A deliberate decline is not a missing seed (spec 13.1).
+		"permissive declined": {func(p *Probes) {
+			p.Seed = Seed{ClaudeOnboarding: true, PermissiveDeclined: true}
+		}, "home seed", OK, "", "declined"},
+		"declined but onboarding missing": {func(p *Probes) { p.Seed = Seed{PermissiveDeclined: true} }, "home seed", Warn, "agent-sandbox setup", "onboarding"},
 		// The engine check (applecontainer.Check) and doctor share one
 		// version parser: a version Check refuses must not show as OK here.
 		"unparsable container minor": {func(p *Probes) { p.Container.Version = "2.beta" }, "container", Fail, "1.7.0", "2.beta"},
@@ -128,7 +141,7 @@ func TestRunProblems(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := okProbes()
 			tt.mutate(&p)
-			c := find(t, Run(context.Background(), p), tt.check)
+			c := find(t, Run(p), tt.check)
 			if c.Status != tt.status {
 				t.Errorf("%s status = %s, want %s (%s)", tt.check, c.Status, tt.status, c.Detail)
 			}
@@ -145,7 +158,7 @@ func TestRunProblems(t *testing.T) {
 func TestSecretsDetailsNeverContainValues(t *testing.T) {
 	p := okProbes()
 	p.Secrets.Keys = []string{"CLAUDE_CODE_OAUTH_TOKEN", "OPENCODE_API_KEY"}
-	checks := Run(context.Background(), p)
+	checks := Run(p)
 	c := find(t, checks, "secrets.env")
 	if !strings.Contains(c.Detail, "CLAUDE_CODE_OAUTH_TOKEN") || !strings.Contains(c.Detail, "OPENCODE_API_KEY") {
 		t.Errorf("detail lacks key names: %q", c.Detail)

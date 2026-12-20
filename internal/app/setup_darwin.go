@@ -41,7 +41,7 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 		return 1, err
 	}
 	e := newEngine()
-	checks := doctor.Run(ctx, setupProbes(ctx, p, e, cfgErr))
+	checks := doctor.Run(setupProbes(ctx, p, e, cfgErr))
 	failures, serviceStopped := doctor.Blocking(checks)
 	err = setup.Run(ctx, setup.Options{
 		Paths:           p,
@@ -50,18 +50,16 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 		Capture:         setup.ExecCapture{Out: out},
 		RuntimeFailures: failures,
 		ServiceStopped:  serviceStopped,
-		StartService: func(ctx context.Context) error {
-			return e.(applecontainer.Client).Start(ctx, engine.Stdio{In: os.Stdin, Out: out, Err: os.Stderr})
-		},
+		StartService:    startContainerService(e, engine.Stdio{In: os.Stdin, Out: out, Err: os.Stderr}),
 		RecheckRuntime: func(ctx context.Context) ([]doctor.Check, bool, error) {
-			failures, stopped := doctor.Blocking(doctor.Run(ctx, setupProbes(ctx, p, e, cfgErr)))
+			failures, stopped := doctor.Blocking(doctor.Run(setupProbes(ctx, p, e, cfgErr)))
 			return failures, stopped, nil
 		},
 		Volumes:              e,
 		CaseProbes:           caseProbes{home: p.Home, out: setup.ExecOutput{}},
 		AllowCaseInsensitive: cfg.AllowCaseInsensitiveFS,
 		Store:                store,
-		StoreKind:            cfg.SecretsStore,
+		StoreKind:            config.SecretsStoreKind(cfg.SecretsStore),
 		KeychainService:      secrets.ServiceFor(p),
 		KeychainPrompt:       cfg.KeychainPrompt,
 		BaseImage:            baseImageTag(ctx, e, p, cfg.Base),
@@ -73,4 +71,17 @@ func Setup(ctx context.Context, out io.Writer) (int, error) {
 		return 1, err
 	}
 	return 0, nil
+}
+
+// startContainerService starts the Apple container service through the
+// wrapper with inherited stdio. Like runtimeProbes it checks the engine type:
+// a wrapped or replaced engine is an error, not a panic.
+func startContainerService(e engine.Engine, stdio engine.Stdio) func(context.Context) error {
+	return func(ctx context.Context) error {
+		client, ok := e.(applecontainer.Client)
+		if !ok {
+			return errors.New("starting the container service needs the Apple container client")
+		}
+		return client.Start(ctx, stdio)
+	}
 }

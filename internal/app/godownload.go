@@ -10,12 +10,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 
-	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
@@ -37,7 +35,8 @@ func goDownloadStamp(dataDir, projectID string) string {
 
 // readModuleFile reads one of the agent's Go module files: a regular file, no
 // symlink at the final component, opened non-blocking so a FIFO or device can
-// neither block (a FIFO would hang the start) nor stream forever, and capped.
+// neither block (a FIFO would hang the start) nor stream forever, and capped:
+// a file over the cap is refused rather than hashed truncated.
 func readModuleFile(path string) ([]byte, error) {
 	const max = 64 << 20
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -52,7 +51,18 @@ func readModuleFile(path string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	return io.ReadAll(io.LimitReader(f, max))
+	tooLarge := fmt.Errorf("%s is too large (over %d MiB)", path, max>>20)
+	if fi.Size() > max {
+		return nil, tooLarge
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > max {
+		return nil, tooLarge // grew after the stat
+	}
+	return b, nil
 }
 
 // goDownloadNeeded reports whether the modules of the Go project in tree
@@ -181,27 +191,15 @@ func (e *env) goDownload(ctx context.Context, cfg config.Config, tree, image str
 		if b, err := os.ReadFile(stamp); err == nil && strings.TrimSpace(string(b)) == hash {
 			return nil
 		}
-		if runtime.GOOS == "darwin" {
-			// The go-mod cache is a host directory shared by the project's
-			// sandboxes: do not write it under a running session.
-			cs, err := e.pm.ListContainers(ctx, map[string]string{labels.ProjectID: e.proj.ID})
+		if why, err := e.goDownloadBusy(ctx); err != nil || why != "" {
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %v\n", err)
-				return nil
+				why = err.Error()
 			}
-			for _, c := range cs {
-				if c.State == "running" {
-					fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: sandbox %s of this project is running and uses the module cache; stop it to download them\n", c.Labels[labels.Name])
-					return nil
-				}
-			}
+			fmt.Fprintf(os.Stderr, "agent-sandbox: not downloading Go modules: %s\n", why)
+			return nil
 		}
 		fmt.Fprintln(os.Stderr, "agent-sandbox: downloading Go modules for allowlist mode (go mod download, proxy.golang.org only)")
-		args := sandbox.GoDownloadArgs(in)
-		if runtime.GOOS == "darwin" {
-			args = applecontainer.GoDownloadArgs(in)
-		}
-		if err := e.pm.Run(ctx, engine.RunSpec{Args: args}); err != nil {
+		if err := e.pm.Run(ctx, engine.RunSpec{Args: goDownloadArgs(in)}); err != nil {
 			fmt.Fprintf(os.Stderr, "agent-sandbox: downloading Go modules failed; the session starts anyway, and builds that need them will fail: %v\n", err)
 			return nil
 		}

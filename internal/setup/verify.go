@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/secrets"
 )
 
@@ -96,19 +97,18 @@ func (v *ContainerVerifier) Verify(ctx context.Context, agent, image string) ([]
 	defer func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanCancel()
-		_, _ = v.Runner.CombinedOutput(cleanCtx, nil, "container", "delete", "--force", name)
+		_, _ = v.Runner.CombinedOutput(cleanCtx, nil, "container", applecontainer.RemoveArgs(name)...)
 	}()
 
 	// The container is started without secrets; only the exec process gets
-	// the agent's key, by name in argv and value in its environment.
-	runArgs := []string{"run", "-d", "--name", name, "--network", "default", image, "sh", "-c", "sleep 3600"}
-	if _, err := v.Runner.CombinedOutput(runCtx, nil, "container", runArgs...); err != nil {
+	// the agent's key, by name in argv and value in its environment. The
+	// argv comes from the Apple container wrapper; this runner keeps setup's
+	// working directory and process-group bounds (spec 13.3).
+	if _, err := v.Runner.CombinedOutput(runCtx, nil, "container", applecontainer.VerifyRunArgs(name, image)...); err != nil {
 		return nil, err
 	}
-	args := []string{"exec", "--env", keyName, name}
-	args = append(args, cmd...)
 	env := []string{keyName + "=" + value}
-	return v.Runner.CombinedOutput(runCtx, env, "container", args...)
+	return v.Runner.CombinedOutput(runCtx, env, "container", applecontainer.VerifyExecArgs(name, keyName, cmd)...)
 }
 
 // classifyVerifyOutput turns a run into an outcome without keeping or

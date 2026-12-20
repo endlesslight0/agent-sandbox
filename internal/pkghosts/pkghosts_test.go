@@ -119,3 +119,44 @@ func TestShared(t *testing.T) {
 		}
 	}
 }
+
+// A symlinked parent directory is never followed either: an agent-made
+// requirements -> ~/somewhere must not make init read host files outside
+// the project (spec 4.5, component-wise no-follow).
+func TestScanIgnoresSymlinkedParentDirs(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	write(t, outside, "leak.txt", "-i https://leak.example/simple\n")
+	if err := os.Symlink(outside, filepath.Join(root, "requirements")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, outside, "config", "[remote \"origin\"]\n\turl = https://leak-git.example/x.git\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("Scan read through a symlinked directory: %q", names(got))
+	}
+}
+
+// In a linked worktree .git is a gitdir file; the remotes live in the
+// common dir's config, which is scanned too (spec 4.5).
+func TestScanLinkedWorktreeRemotes(t *testing.T) {
+	main := t.TempDir()
+	write(t, main, ".git/config", "[remote \"origin\"]\n\turl = https://git.wt.example/team/app.git\n")
+	write(t, main, ".git/worktrees/wt/commondir", "../..\n")
+	root := t.TempDir()
+	write(t, root, ".git", "gitdir: "+filepath.Join(main, ".git", "worktrees", "wt")+"\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "git.wt.example <" + filepath.Join(main, ".git", "config") + ">\n"
+	if names(got) != want {
+		t.Errorf("Scan = %q, want %q", names(got), want)
+	}
+}

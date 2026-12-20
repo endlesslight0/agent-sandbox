@@ -280,3 +280,46 @@ func TestValidateKeychainPrompt(t *testing.T) {
 		t.Errorf("keychain_prompt in a project config = %v, want global only", err)
 	}
 }
+
+func TestQuoteStrings(t *testing.T) {
+	if got := QuoteStrings([]string{"go", `a"b`}); got != `"go", "a\"b"` {
+		t.Errorf("QuoteStrings = %s", got)
+	}
+	if got := QuoteStrings(nil); got != "" {
+		t.Errorf("QuoteStrings(nil) = %q", got)
+	}
+}
+
+// The store kind is defaulted in one place: unset selects the file store.
+func TestSecretsStoreKind(t *testing.T) {
+	for in, want := range map[string]string{"": SecretsStoreFile, "file": SecretsStoreFile, "keychain": SecretsStoreKeychain} {
+		if got := SecretsStoreKind(in); got != want {
+			t.Errorf("SecretsStoreKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if Defaults().SecretsStore != SecretsStoreFile {
+		t.Errorf("default store = %q", Defaults().SecretsStore)
+	}
+}
+
+// Every global-only key is refused by the validation layer itself, so a
+// caller validating without Load gets the same rule (spec 3.1, 13.3).
+func TestValidateRefusesGlobalOnlyKeysInProject(t *testing.T) {
+	for key, line := range map[string]string{
+		"allow_case_insensitive_fs": `allow_case_insensitive_fs = true`,
+		"secrets_store":             `secrets_store = "file"`,
+		"keychain_prompt":           `keychain_prompt = false`,
+		"projects_dir":              `projects_dir = "/Volumes/cs"`,
+	} {
+		p := filepath.Join(t.TempDir(), "project.toml")
+		writeFile(t, p, line+"\n")
+		f, err := decodeFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.validate(p, Env{}, true)
+		if err == nil || !strings.Contains(err.Error(), key+": is global only") {
+			t.Errorf("%s in a project: validate = %v", key, err)
+		}
+	}
+}

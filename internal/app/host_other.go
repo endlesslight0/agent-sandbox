@@ -49,3 +49,10 @@ func (e *env) buildRun(rs *runState) error {
 	rs.execArgv = sandbox.ExecArgs(rs.execIn)
 	return nil
 }
+
+// goDownloadBusy never defers the download here: the go-mod cache is a
+// named volume, and the per-project lock serializes downloads (spec 4.5).
+func (e *env) goDownloadBusy(context.Context) (string, error) { return "", nil }
+
+// goDownloadArgs is the podman run of the Go module download.
+func goDownloadArgs(in sandbox.GoDownload) []string { return sandbox.GoDownloadArgs(in) }
