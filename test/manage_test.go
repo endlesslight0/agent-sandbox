@@ -29,7 +29,8 @@ func TestStatusAndStop(t *testing.T) {
 	out := e.mustRun(e.root, "", "status")
 	for _, name := range []string{"default", "dev"} {
 		f := row(out, name)
-		if len(f) != 7 || f[1] != "running" || f[4] != "no" || f[5] != "ro" || f[6] != e.root {
+		// NAME CONTAINER STATE UPTIME SESSIONS STALE GIT PROJECT
+		if len(f) != 8 || f[2] != "running" || f[4] != "0" || f[5] != "no" || f[6] != "ro" || f[7] != e.root {
 			t.Errorf("status row %s = %q\n%s", name, f, out)
 		}
 	}
@@ -57,7 +58,7 @@ func TestStatusCountsSessions(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	out := e.mustRun(e.root, "", "status")
 	wg.Wait()
-	if f := row(out, "default"); len(f) < 4 || f[3] != "1" {
+	if f := row(out, "default"); len(f) < 5 || f[4] != "1" {
 		t.Errorf("sessions while one runs: %q\n%s", f, out)
 	}
 }

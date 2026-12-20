@@ -4,116 +4,158 @@
 package podman
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
-	"os"
-	"os/exec"
-	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
+
+	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/initd"
+	"k8c.io/agent-sandbox/internal/labels"
 )
 
-// ExitError is a podman command that exited non-zero.
-type ExitError struct {
-	Args   []string
-	Code   int
-	Stderr string
-}
+// The engine seam's shared types; aliases keep the podman package's
+// historical names and the existing argv tests working.
+type (
+	ExitError = engine.ExitError
+	Stdio     = engine.Stdio
+	Runner    = engine.Runner
+	CLI       = engine.CLI
+	Container = engine.Container
+	Volume    = engine.Volume
+	Image     = engine.Image
+)
 
-func (e *ExitError) Error() string {
-	return fmt.Sprintf("podman %s: exit %d: %s", strings.Join(e.Args, " "), e.Code, strings.TrimSpace(e.Stderr))
-}
-
-// Stdio connects a streamed command to the terminal or buffers.
-type Stdio struct {
-	In  io.Reader
-	Out io.Writer
-	Err io.Writer
-}
-
-// Runner executes podman commands.
-type Runner interface {
-	// Output runs podman and returns its stdout. A non-zero exit is an *ExitError.
-	Output(ctx context.Context, args ...string) ([]byte, error)
-	// Stream runs podman attached to stdio and returns its exit code. The
-	// error is non-nil only if podman could not be run at all.
-	Stream(ctx context.Context, stdio Stdio, args ...string) (int, error)
-}
-
-// CLI runs the podman binary.
-type CLI struct {
-	Bin string // default "podman"
-}
-
-func (c CLI) bin() string {
-	if c.Bin == "" {
-		return "podman"
-	}
-	return c.Bin
-}
-
-// Output implements Runner.
-func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return out, &ExitError{Args: args, Code: ee.ExitCode(), Stderr: stderr.String()}
-	}
-	return out, err
-}
-
-// Stream implements Runner. It is meant for long-running interactive
-// commands: SIGINT and SIGQUIT reach podman directly through the terminal's
-// process group, so the wrapper ignores them; SIGTERM and SIGHUP are
-// forwarded. A podman killed by a signal reports 128+signal, like a shell.
-func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
-	cmd := exec.Command(c.bin(), args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.In, s.Out, s.Err
-
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP)
-	defer func() {
-		signal.Stop(sigs)
-		close(sigs)
-	}()
-
-	if err := cmd.Start(); err != nil {
-		return -1, err
-	}
-	go func() {
-		for sig := range sigs {
-			if sig == syscall.SIGTERM || sig == syscall.SIGHUP {
-				_ = cmd.Process.Signal(sig)
-			}
-		}
-	}()
-	err := cmd.Wait()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return 128 + int(ws.Signal()), nil
-		}
-		return ee.ExitCode(), nil
-	}
-	if err != nil {
-		return -1, err
-	}
-	return 0, nil
-}
-
-// Client offers typed podman operations on top of a Runner.
 type Client struct {
 	R Runner
+}
+
+// BuildArgs returns the podman build argv for spec.
+func BuildArgs(spec engine.BuildSpec) []string {
+	file := spec.File
+	if file == "" {
+		file = filepath.Join(spec.ContextDir, "Containerfile")
+	}
+	args := []string{"build", "--tag", spec.Tag, "--file", file}
+	// Build args before labels keeps the project build's historical argv
+	// order (the base build has none).
+	for _, b := range spec.BuildArgs {
+		args = append(args, "--build-arg", b)
+	}
+	args = append(args, labels.Args(spec.Labels)...)
+	switch {
+	case spec.Pull:
+		args = append(args, "--pull=always", "--no-cache")
+	case spec.NoCache:
+		args = append(args, "--no-cache")
+	}
+	return append(args, spec.ContextDir)
+}
+
+// VolumeInitArgs returns the one-shot podman run that gives a new volume to
+// the session user (spec 3.5): under keep-id a fresh volume belongs to
+// container root, and :U chowns it to --user. With a seedDir, its contents
+// are copied in.
+//
+// The init always leaves VolumeMarker behind. Podman chowns a volume that is
+// still empty to the user of the next container that mounts it, which is
+// the main container's --user 0:0, undoing :U (verified on podman 6.1).
+func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string {
+	args := []string{
+		"run", "--rm", "--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
+		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
+		"-v", volume + ":/v:U",
+	}
+	if seedDir == "" {
+		return append(args, image, "touch", "/v/"+engine.VolumeMarker)
+	}
+	return append(args, "-v", seedDir+":/seed:ro,Z", image,
+		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/"+engine.VolumeMarker)
+}
+
+// InitVolume implements engine.Engine with the one-shot volume init.
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, _ map[string]string, _ bool) error {
+	_, err := c.R.Output(ctx, VolumeInitArgs(volume, uid, gid, image, seedDir)...)
+	return err
+}
+
+// Name implements engine.Engine.
+func (c Client) Name() string { return "podman" }
+
+// Check implements engine.Engine: the CLI must be new enough.
+func (c Client) Check(ctx context.Context) error {
+	v, err := c.Version(ctx)
+	if err != nil {
+		return fmt.Errorf("podman is missing or not working: %w", err)
+	}
+	return CheckVersion(v)
+}
+
+// Build implements engine.Engine.
+func (c Client) Build(ctx context.Context, stdio Stdio, spec engine.BuildSpec) error {
+	code, err := c.R.Stream(ctx, stdio, BuildArgs(spec)...)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("podman build %s: exit %d", spec.Tag, code)
+	}
+	return nil
+}
+
+// Run implements engine.Engine.
+func (c Client) Run(ctx context.Context, spec engine.RunSpec) error {
+	_, err := c.R.Output(ctx, spec.Args...)
+	return err
+}
+
+// Exec implements engine.Engine.
+func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (int, error) {
+	return c.R.Stream(ctx, stdio, spec.Args...)
+}
+
+// ProbeReady implements engine.Engine with the ready-file check.
+func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
+	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
+	if err == nil {
+		return 0, nil
+	}
+	var ee *ExitError
+	if errors.As(err, &ee) {
+		return ee.Code, nil
+	}
+	if ctx.Err() != nil {
+		return -1, ctx.Err()
+	}
+	return -1, err
+}
+
+// SessionCount implements engine.Engine through podman top.
+func (c Client) SessionCount(ctx context.Context, nameOrID string) (int, error) {
+	ps, err := c.Top(ctx, nameOrID)
+	if err != nil {
+		return 0, err
+	}
+	return CountSessions(ps), nil
+}
+
+// CountSessions counts session processes in podman top output: everything
+// but PID 1 and the proxy, which run as nobody and 65533.
+func CountSessions(ps []Process) int {
+	n := 0
+	for _, p := range ps {
+		if p.PID == "1" || p.User == "nobody" || p.User == "65534" || p.User == "65533" {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // Version returns the podman client version, e.g. "6.1.3".
@@ -186,15 +228,6 @@ func (c Client) VolumeRemoveUnused(ctx context.Context, name string) error {
 }
 
 // Container is one entry of podman ps --format json.
-type Container struct {
-	ID        string            `json:"Id"`
-	Names     []string          `json:"Names"`
-	State     string            `json:"State"`
-	ExitCode  int               `json:"ExitCode"`
-	Labels    map[string]string `json:"Labels"`
-	StartedAt int64             `json:"StartedAt"` // unix seconds
-}
-
 // ListContainers returns all containers (running or not) carrying every label.
 func (c Client) ListContainers(ctx context.Context, labels map[string]string) ([]Container, error) {
 	args := []string{"ps", "--all", "--format", "json"}
@@ -249,11 +282,6 @@ func (c Client) Top(ctx context.Context, nameOrID string) ([]Process, error) {
 }
 
 // Volume is one entry of podman volume ls --format json.
-type Volume struct {
-	Name   string            `json:"Name"`
-	Labels map[string]string `json:"Labels"`
-}
-
 // ListVolumes returns the volumes carrying every label.
 func (c Client) ListVolumes(ctx context.Context, labels map[string]string) ([]Volume, error) {
 	args := []string{"volume", "ls", "--format", "json"}
@@ -271,24 +299,32 @@ func (c Client) ListVolumes(ctx context.Context, labels map[string]string) ([]Vo
 	return vs, nil
 }
 
-// Image is one entry of podman images --format json.
-type Image struct {
-	ID         string            `json:"Id"`
-	RepoTags   []string          `json:"RepoTags"`
-	Labels     map[string]string `json:"Labels"`
-	Containers int               `json:"Containers"` // containers using it, any state
-	Dangling   bool              `json:"Dangling"`
-}
-
 // ListImages returns all local images (not intermediate build layers).
+// podman images --format json leaves RepoTags null and lists the tags in
+// Names, together with any repo@digest references, which are not tags.
 func (c Client) ListImages(ctx context.Context) ([]Image, error) {
 	out, err := c.R.Output(ctx, "images", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
-	var is []Image
-	if err := json.Unmarshal(out, &is); err != nil {
+	var raw []struct {
+		Image
+		Names []string `json:"Names"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, fmt.Errorf("parsing podman images output: %w", err)
+	}
+	is := make([]Image, 0, len(raw))
+	for _, r := range raw {
+		im := r.Image
+		if len(im.RepoTags) == 0 {
+			for _, n := range r.Names {
+				if !strings.Contains(n, "@") {
+					im.RepoTags = append(im.RepoTags, n)
+				}
+			}
+		}
+		is = append(is, im)
 	}
 	return is, nil
 }

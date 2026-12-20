@@ -69,8 +69,8 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 			uptime, sessions := "-", "-"
 			if c.State == "running" {
 				uptime = formatUptime(time.Since(time.Unix(c.StartedAt, 0)))
-				if ps, err := e.pm.Top(ctx, c.ID); err == nil {
-					sessions = fmt.Sprint(countSessions(ps))
+				if n, err := e.pm.SessionCount(ctx, c.ID); err == nil {
+					sessions = fmt.Sprint(n)
 				}
 			}
 			stale := "no"
@@ -126,19 +126,6 @@ func (e *env) isStale(ctx context.Context, c podman.Container, binHash string) b
 	}
 	tags, err := e.pm.ImageTags(ctx, c.Labels[labels.ImageID])
 	return err != nil || len(tags) == 0
-}
-
-// countSessions counts session processes in podman top output: everything
-// but PID 1 and the proxy, which run as nobody and 65533.
-func countSessions(ps []podman.Process) int {
-	n := 0
-	for _, p := range ps {
-		if p.PID == "1" || p.User == "nobody" || p.User == "65534" || p.User == "65533" {
-			continue
-		}
-		n++
-	}
-	return n
 }
 
 func formatUptime(d time.Duration) string {

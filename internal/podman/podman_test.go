@@ -176,6 +176,9 @@ func TestManagementCommands(t *testing.T) {
 	if diff := cmp.Diff([]podman.Process{{PID: "1", User: "nobody"}, {PID: "7", User: "65533"}, {PID: "12", User: "kron"}}, ps); diff != "" {
 		t.Errorf("Top (-want +got):\n%s", diff)
 	}
+	if n, err := c.SessionCount(ctx, "c"); err != nil || n != 1 {
+		t.Errorf("SessionCount = %d, %v; want 1 (PID 1 and the proxy are not sessions)", n, err)
+	}
 	vs, err := c.ListVolumes(ctx, map[string]string{"k": "v"})
 	if err != nil || len(vs) != 1 || vs[0].Labels["id"] != "p-1" {
 		t.Errorf("ListVolumes = %+v, %v", vs, err)
@@ -196,7 +199,8 @@ func TestPruneCommands(t *testing.T) {
 	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
 		if args[0] == "images" {
 			return podmantest.Result{Out: `[{"Id":"abc","RepoTags":["localhost/asb-p-1:x"],"Labels":{"k":"v"},"Containers":2,"Size":5},
-				{"Id":"def","RepoTags":null,"Dangling":true}]`}
+				{"Id":"def","RepoTags":null,"Dangling":true},
+				{"Id":"ghi","RepoTags":null,"Names":["localhost/asb-p-2:y","docker.io/library/alpine@sha256:00"]}]`}
 		}
 		return podmantest.Result{}
 	}}
@@ -209,6 +213,7 @@ func TestPruneCommands(t *testing.T) {
 	want := []podman.Image{
 		{ID: "abc", RepoTags: []string{"localhost/asb-p-1:x"}, Labels: map[string]string{"k": "v"}, Containers: 2},
 		{ID: "def", Dangling: true},
+		{ID: "ghi", RepoTags: []string{"localhost/asb-p-2:y"}},
 	}
 	if diff := cmp.Diff(want, is); diff != "" {
 		t.Errorf("ListImages (-want +got):\n%s", diff)
@@ -226,5 +231,27 @@ func TestPruneCommands(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantCalls, f.Calls()); diff != "" {
 		t.Errorf("calls (-want +got):\n%s", diff)
+	}
+}
+
+func TestVolumeInitArgs(t *testing.T) {
+	got := podman.VolumeInitArgs("vol", 1000, 1001, "img", "")
+	want := []string{"run", "--rm", "--userns=keep-id", "--user", "1000:1001", "--network", "none",
+		"--cap-drop=all", "--security-opt", "no-new-privileges", "-v", "vol:/v:U", "img", "touch", "/v/.agent-sandbox-volume"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("no seed (-want +got):\n%s", diff)
+	}
+	got = podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1")
+	want = append(want[:len(want)-3], "-v", "/run/seed-1:/seed:ro,Z", "img",
+		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/.agent-sandbox-volume")
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("seed (-want +got):\n%s", diff)
+	}
+}
+
+func TestCountSessions(t *testing.T) {
+	ps := []podman.Process{{PID: "1", User: "nobody"}, {PID: "7", User: "65533"}, {PID: "12", User: "kron"}, {PID: "13", User: "kron"}, {PID: "20", User: "root"}}
+	if n := podman.CountSessions(ps); n != 3 {
+		t.Errorf("CountSessions = %d, want 3", n)
 	}
 }

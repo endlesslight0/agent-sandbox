@@ -142,7 +142,7 @@ func TestBuildArgs(t *testing.T) {
 		{BuildOptions{Pull: true}, []string{"--pull=always", "--no-cache", "/c"}},
 	} {
 		tt.want = slices.Concat([]string{"build", "--tag", "t", "--file", "/c/Containerfile"}, labels.Args(labels.BaseImage()), tt.want)
-		if got := BuildArgs("t", "/c", tt.opts); !slices.Equal(got, tt.want) {
+		if got := podman.BuildArgs(BuildSpec("t", "/c", tt.opts)); !slices.Equal(got, tt.want) {
 			t.Errorf("BuildArgs(%+v) = %q", tt.opts, got)
 		}
 	}
