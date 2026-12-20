@@ -71,10 +71,10 @@ func TestProjectBuildArgs(t *testing.T) {
 		"build", "--tag", "t", "--file", "/s/Containerfile", "--build-arg", "BASE_IMAGE=localhost/agent-sandbox-base:abc",
 	}
 	want = append(append(want, labels.Args(labels.ProjectImage("/src/p", "p-1"))...), "/s")
-	if diff := cmp.Diff(want, ProjectBuildArgs("t", in, BuildOptions{})); diff != "" {
+	if diff := cmp.Diff(want, podman.BuildArgs(ProjectBuildSpec("t", in, BuildOptions{}))); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)
 	}
-	if got := ProjectBuildArgs("t", in, BuildOptions{Pull: true}); got[len(got)-2] != "--no-cache" {
+	if got := podman.BuildArgs(ProjectBuildSpec("t", in, BuildOptions{Pull: true})); got[len(got)-2] != "--no-cache" {
 		t.Errorf("pull: %q", got)
 	}
 }
@@ -88,7 +88,7 @@ func TestEnsureProjectBuildsAndPrunes(t *testing.T) {
 		case "image":
 			return podmantest.Result{Code: 1}
 		case "images":
-			return podmantest.Result{Out: tag + "\nlocalhost/asb-p-1:old1\nlocalhost/asb-p-1:old2\n"}
+			return podmantest.Result{Out: `[{"Id":"i1","RepoTags":["` + tag + `","localhost/asb-p-1:old1","localhost/asb-p-1:old2"]}]`}
 		case "rmi":
 			if args[1] == "localhost/asb-p-1:old2" {
 				return podmantest.Result{Code: 2, Out: "image is in use by a container"}

@@ -12,6 +12,7 @@ import (
 	"golang.org/x/term"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/image"
@@ -26,7 +27,7 @@ type env struct {
 	paths paths.Paths
 	cwd   string
 	proj  project.Project
-	pm    podman.Client
+	pm    engine.Engine
 }
 
 // resolve finds the paths and the project for the current directory.
@@ -53,11 +54,7 @@ func resolve() (*env, error) {
 
 // prepare checks podman and creates the runtime dir.
 func (e *env) prepare(ctx context.Context) error {
-	v, err := e.pm.Version(ctx)
-	if err != nil {
-		return fmt.Errorf("podman is missing or not working: %w", err)
-	}
-	if err := podman.CheckVersion(v); err != nil {
+	if err := e.pm.Check(ctx); err != nil {
 		return err
 	}
 	return os.MkdirAll(e.paths.RuntimeDir, 0o700)

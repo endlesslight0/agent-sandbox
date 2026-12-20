@@ -69,8 +69,8 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 			uptime, sessions := "-", "-"
 			if c.State == "running" {
 				uptime = formatUptime(time.Since(time.Unix(c.StartedAt, 0)))
-				if ps, err := e.pm.Top(ctx, c.ID); err == nil {
-					sessions = fmt.Sprint(countSessions(ps))
+				if n, err := e.pm.SessionCount(ctx, c.ID); err == nil {
+					sessions = fmt.Sprint(n)
 				}
 			}
 			stale := "no"
