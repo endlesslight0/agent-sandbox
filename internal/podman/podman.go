@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -58,32 +60,131 @@ func BuildArgs(spec engine.BuildSpec) []string {
 	return append(args, spec.ContextDir)
 }
 
+// InitVolume implements engine.Engine with the podman one-shot volume init.
+// A volume whose marker exists is already initialized and is left alone;
+// this also covers interrupted starts from before the marker was checked.
+func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, l map[string]string, existing bool) error {
+	initialized, err := c.VolumeInitialized(ctx, volume)
+	if err != nil {
+		return err
+	}
+	if initialized {
+		return nil
+	}
+	return c.Run(ctx, engine.RunSpec{Args: VolumeInitArgs(volume, uid, gid, image, seedDir, existing, l)})
+}
+
+// VolumeInitialized reports whether the volume holds the init marker. The
+// rootless volume's mountpoint is accessible to the host user; checking it
+// avoids starting (and attaching) a container for every existing volume and
+// lets the caller skip staging the home seed for an initialized volume. The
+// marker must be a regular, non-symlink file.
+func (c Client) VolumeInitialized(ctx context.Context, volume string) (bool, error) {
+	out, err := c.R.Output(ctx, "volume", "inspect", "--format", "{{.Mountpoint}}", volume)
+	if err != nil {
+		return false, err
+	}
+	mp := strings.TrimSpace(string(out))
+	if mp == "" {
+		// Without a mountpoint we cannot prove the volume is initialized;
+		// initialize it (the next run can check the marker once it exists).
+		return false, nil
+	}
+	fi, err := os.Lstat(filepath.Join(mp, engine.VolumeMarker))
+	switch {
+	case err == nil:
+		return fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
+// volumeMarkerScript returns the shell script that restores the regular
+// volume marker. It removes any existing marker entry without following
+// symlinks: a symlink or non-directory is unlinked; a directory tree is made
+// owner-writable top-down (chmod u+rwx on each real directory before
+// descending) and emptied/removed with rm -f/rmdir, so a non-empty read-only
+// directory (0555/0000 and nested read-only directories) can still be removed
+// by the session user under --cap-drop=all. The marker is created last, after
+// any seed copy.
+func volumeMarkerScript(seed bool) string {
+	var b strings.Builder
+	b.WriteString("set -e\n")
+	if seed {
+		b.WriteString("cp -R --preserve=mode,timestamps /seed/. /v/\n")
+	}
+	b.WriteString(`repair_tree() {
+  chmod u+rwx "$1"
+  set -- "$1"/* "$1"/.[!.]* "$1"/..?*
+  while [ $# -gt 0 ]; do
+    if [ -L "$1" ] || [ ! -d "$1" ]; then
+      if [ -e "$1" ] || [ -L "$1" ]; then
+        rm -f "$1"
+      fi
+      shift
+      continue
+    fi
+    repair_tree "$1"
+    rmdir "$1"
+    shift
+  done
+}
+remove_marker() {
+  if [ -L "$1" ] || [ ! -d "$1" ]; then
+    rm -f "$1"
+    return
+  fi
+  repair_tree "$1"
+  rmdir "$1"
+}
+remove_marker /v/`)
+	b.WriteString(engine.VolumeMarker)
+	b.WriteString("\ntouch /v/")
+	b.WriteString(engine.VolumeMarker)
+	b.WriteString("\n")
+	return b.String()
+}
+
 // VolumeInitArgs returns the one-shot podman run that gives a new volume to
 // the session user (spec 3.5): under keep-id a fresh volume belongs to
 // container root, and :U chowns it to --user. With a seedDir, its contents
-// are copied in.
+// are copied in. Optional label maps are added as --label flags so a
+// leftover init container can be found and pruned.
 //
-// The init always leaves VolumeMarker behind. Podman chowns a volume that is
-// still empty to the user of the next container that mounts it, which is
-// the main container's --user 0:0, undoing :U (verified on podman 6.1).
-func VolumeInitArgs(volume string, uid, gid int, image, seedDir string) []string {
-	args := []string{
-		"run", "--rm", "--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
+// An existing volume (existing=true) is only repaired: it is mounted without
+// :U so existing files are not recursively chowned, the seed is never copied,
+// and the marker is restored. Both scripts remove any existing non-regular
+// marker entry (a directory or symlink) without following symlinks and repair
+// owner permissions top-down while removing a directory tree, so non-empty
+// read-only markers (0555/0000, nested read-only directories) are removable
+// as the session user under --cap-drop=all; the regular marker is written
+// last after the seed copy. Podman chowns a volume that is still empty to the
+// user of the next container that mounts it, which is the main container's
+// --user 0:0, undoing :U (verified on podman 6.1).
+func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, existing bool, l ...map[string]string) []string {
+	args := []string{"run", "--rm"}
+	for _, m := range l {
+		args = append(args, labels.Args(m)...)
+	}
+	mount := volume + ":/v:U"
+	if existing {
+		mount = volume + ":/v"
+	}
+	args = append(args,
+		"--userns=keep-id", "--user", fmt.Sprintf("%d:%d", uid, gid),
 		"--network", "none", "--cap-drop=all", "--security-opt", "no-new-privileges",
-		"-v", volume + ":/v:U",
+		"-v", mount,
+	)
+	seed := !existing && seedDir != ""
+	if seed {
+		args = append(args, "-v", seedDir+":/seed:ro,Z")
 	}
-	if seedDir == "" {
-		return append(args, image, "touch", "/v/"+engine.VolumeMarker)
-	}
-	return append(args, "-v", seedDir+":/seed:ro,Z", image,
-		"sh", "-c", "cp -R --preserve=mode,timestamps /seed/. /v/ && touch /v/"+engine.VolumeMarker)
+	return append(args, image, "sh", "-c", volumeMarkerScript(seed))
 }
 
-// InitVolume implements engine.Engine with the one-shot volume init.
-func (c Client) InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, _ map[string]string, _ bool) error {
-	_, err := c.R.Output(ctx, VolumeInitArgs(volume, uid, gid, image, seedDir)...)
-	return err
-}
+// VolumeRemoveUnused removes a named volume; podman refuses if a container
 
 // Name implements engine.Engine.
 func (c Client) Name() string { return "podman" }

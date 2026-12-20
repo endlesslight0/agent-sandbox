@@ -38,6 +38,9 @@ const (
 	Config = "agent-sandbox.config"
 	// Kind tells base and project images apart: KindBase or KindProject.
 	Kind = "agent-sandbox.kind"
+	// VolumeName is the volume a one-shot volume helper (init/migration)
+	// works on.
+	VolumeName = "agent-sandbox.volume"
 )
 
 // ManagedValue is the value of Managed.
@@ -102,4 +105,15 @@ func Args(l map[string]string) []string {
 		args = append(args, "--label", k+"="+l[k])
 	}
 	return args
+}
+
+// VolumeInit returns the labels of a volume's one-shot init container: the
+// volume's project labels plus VolumeName naming the volume it initializes.
+func VolumeInit(volume string, base map[string]string) map[string]string {
+	l := maps.Clone(base)
+	if l == nil {
+		l = map[string]string{}
+	}
+	l[VolumeName] = volume
+	return l
 }

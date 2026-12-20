@@ -59,6 +59,9 @@ func (w *world) handle(args []string) podmantest.Result {
 	case args[0] == "volume" && args[1] == "rm":
 		delete(w.volumes, args[len(args)-1])
 		return podmantest.Result{}
+	case args[0] == "volume" && args[1] == "inspect":
+		// The init marker is checked on this host mountpoint.
+		return podmantest.Result{Out: "/nonexistent-asb-volume-mountpoint\n"}
 	case args[0] == "run" && args[1] == "--rm":
 		if w.initFails {
 			return podmantest.Result{Code: 125, Out: "init failed"}
