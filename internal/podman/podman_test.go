@@ -278,6 +278,14 @@ func TestVolumeInitArgs(t *testing.T) {
 	checkArgv(t, podman.VolumeInitArgs("vol", 1000, 1001, "img", "/run/seed-1", true), existingPrefix, false)
 }
 
+// Host-directory volumes are Apple container's; podman keeps named volumes.
+func TestCopyVolumeToDirRefuses(t *testing.T) {
+	err := (podman.Client{}).CopyVolumeToDir(context.Background(), "vol", "/tmp/staging", "img", nil)
+	if err == nil || !strings.Contains(err.Error(), "named volumes") {
+		t.Errorf("CopyVolumeToDir = %v, want the named-volume refusal", err)
+	}
+}
+
 func TestCountSessions(t *testing.T) {
 	ps := []podman.Process{{PID: "1", User: "nobody"}, {PID: "7", User: "65533"}, {PID: "12", User: "kron"}, {PID: "13", User: "kron"}, {PID: "20", User: "root"}}
 	if n := podman.CountSessions(ps); n != 3 {

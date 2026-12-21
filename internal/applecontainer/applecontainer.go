@@ -461,6 +461,14 @@ func (c Client) InitVolume(context.Context, string, int, int, string, string, ma
 	return errors.New("apple container: runtime named volumes are not used; home and cache state are host directories")
 }
 
+// CopyVolumeToDir implements engine.Engine. Migrating an old named volume to
+// a host directory runs through a labelled one-shot helper that is not wired
+// into the Apple lowering yet, so this fails closed instead of leaving a
+// partially copied volume behind.
+func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
+	return errors.New("apple container: migrating a named volume to a host directory is not available yet")
+}
+
 // VolumeExists implements engine.Engine. Only a "not found" diagnostic means
 // missing; any other inspect failure is an error.
 func (c Client) VolumeExists(ctx context.Context, name string) (bool, error) {

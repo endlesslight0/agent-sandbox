@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -277,6 +278,37 @@ func TestVolumeInitFailureRemovesVolume(t *testing.T) {
 	}
 	if len(f.CallsWith("run", "-d")) != 0 {
 		t.Error("container started despite volume init failure")
+	}
+}
+
+// A plan can mix host-backed volumes (Apple) with runtime named volumes;
+// ensureVolumes routes each to its own lifecycle.
+func TestEnsureVolumesSelectsHostAndRuntimeVolumes(t *testing.T) {
+	p := hostProject(t)
+	dataDir := hostTempDir(t)
+	home, _ := hostVolumes(t, dataDir, p, true, true)
+	w := &world{}
+	s, f, _ := newSandbox(t, w)
+	s.DataDir = dataDir
+	s.VolumeLabels = labels.Volume(p)
+	s.Volumes = []mounts.Volume{home, {Name: "asb-x-go-mod"}}
+	if err := s.ensureVolumes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home.Dir, engine.VolumeMarker)); err != nil {
+		t.Errorf("host volume not prepared: %v", err)
+	}
+	if !w.volumes["asb-x-go-mod"] {
+		t.Error("runtime volume not created")
+	}
+	creates := f.CallsWith("volume", "create")
+	if len(creates) != 1 || !slices.Contains(creates[0], "asb-x-go-mod") {
+		t.Errorf("runtime volume creates = %q, want only the runtime volume", creates)
+	}
+	for _, call := range f.CallsWith("run", "--rm") {
+		if slices.Contains(call, home.Name) {
+			t.Errorf("host-backed volume %s ran the runtime volume init: %q", home.Name, call)
+		}
 	}
 }
 
