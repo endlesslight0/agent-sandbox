@@ -37,6 +37,9 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	if err != nil {
 		return Mount{}, fmt.Errorf("src %q: %w", m.Src, err)
 	}
+	// Canonical resolves the on-disk case and macOS firmlink aliases, so a
+	// protected path cannot be reached under another spelling.
+	real = fspath.Canonical(real)
 	if err := checkSrc(real, !m.RO, env); err != nil {
 		return Mount{}, fmt.Errorf("src %q (resolves to %s): %w", m.Src, real, err)
 	}
@@ -66,7 +69,8 @@ func expandHome(p, home string) (string, error) {
 }
 
 func checkSrc(real string, rw bool, env Env) error {
-	home := fspath.Real(env.Home)
+	real = fspath.Canonical(real)
+	home := fspath.Canonical(fspath.Real(env.Home))
 	if real == "/" || real == home {
 		return errors.New("mounting / or $HOME is not allowed")
 	}
@@ -84,7 +88,7 @@ func checkSrc(real string, rw bool, env Env) error {
 		if !filepath.IsAbs(d) {
 			continue
 		}
-		if fspath.Within(real, fspath.Real(d)) {
+		if fspath.Within(real, fspath.Canonical(fspath.Real(d))) {
 			return fmt.Errorf("%s is protected", d)
 		}
 	}
@@ -92,7 +96,7 @@ func checkSrc(real string, rw bool, env Env) error {
 		if !filepath.IsAbs(d) {
 			continue
 		}
-		if fspath.Overlap(real, fspath.Real(d)) {
+		if fspath.Overlap(real, fspath.Canonical(fspath.Real(d))) {
 			return fmt.Errorf("it overlaps %s; the project is mounted already, and mounting its parents or parts separately would bypass the read-only overlays", d)
 		}
 	}
@@ -105,7 +109,7 @@ func checkSrc(real string, rw bool, env Env) error {
 			if !filepath.IsAbs(d) {
 				continue
 			}
-			if fspath.Overlap(real, fspath.Real(d)) {
+			if fspath.Overlap(real, fspath.Canonical(fspath.Real(d))) {
 				return fmt.Errorf("read-write mount overlaps $PATH directory %s", d)
 			}
 		}
@@ -114,18 +118,33 @@ func checkSrc(real string, rw bool, env Env) error {
 }
 
 func checkDst(dst string, env Env) error {
-	if dst == "/" || dst == env.Home {
+	raw := filepath.Clean(dst)
+	canonical := fspath.Canonical(dst)
+	home := fspath.Canonical(fspath.Real(env.Home))
+	rawHome := fspath.Canonical(filepath.Clean(env.Home))
+	if canonical == "/" || canonical == home || canonical == rawHome {
 		return errors.New("must not replace / or the home volume")
 	}
-	if env.ProjectRoot != "" && fspath.Within(dst, env.ProjectRoot) {
+	if env.ProjectRoot != "" && fspath.Within(canonical, fspath.Canonical(fspath.Real(env.ProjectRoot))) {
 		return errors.New("must not shadow files of the project mount")
 	}
-	if env.DataDir != "" && fspath.Within(dst, env.DataDir) {
+	if env.DataDir != "" && fspath.Within(canonical, fspath.Canonical(fspath.Real(env.DataDir))) {
 		return errors.New("must not shadow the agent-sandbox data dir (worktrees are mounted from there)")
 	}
-	// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
-	// shadows the reserved path too (a host dir on /run could hold a stale
-	// /run/asb/ready that lets a session start before the network rules).
+	if err := checkReserved(raw); err != nil {
+		return err
+	}
+	if canonical != raw {
+		return checkReserved(canonical)
+	}
+	return nil
+}
+
+// checkReserved refuses a destination on, under or above a reserved path.
+// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
+// shadows the reserved path too (a host dir on /run could hold a stale
+// /run/asb/ready that lets a session start before the network rules).
+func checkReserved(dst string) error {
 	for _, r := range reservedDsts {
 		if fspath.Overlap(dst, r) {
 			return fmt.Errorf("%s is reserved by agent-sandbox", r)

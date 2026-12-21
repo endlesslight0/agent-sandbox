@@ -170,6 +170,13 @@ mounts = [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
 	if !strings.Contains(out.String(), "has not been approved yet") || !strings.Contains(out.String(), "[y/N]") {
 		t.Errorf("prompt output:\n%s", out.String())
 	}
+	out.Reset()
+	if _, err := PromptContext(c, root, "  allow_case_insensitive_fs = true (global)\n", strings.NewReader("n\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "allow_case_insensitive_fs = true (global)") {
+		t.Errorf("prompt context missing:\n%s", out.String())
+	}
 }
 
 func TestSummaryBadTOML(t *testing.T) {

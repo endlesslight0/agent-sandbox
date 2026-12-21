@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"golang.org/x/term"
 
@@ -14,6 +16,7 @@ import (
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/initd"
@@ -25,6 +28,14 @@ import (
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
+
+// hostGitDirs is hostgit.GitDirs, injectable in tests to assert the project's
+// git directories are resolved once for the case gate.
+var hostGitDirs = hostgit.GitDirs
+
+// postScanLockTimeout bounds the wait for the project state lock: the wrapper
+// ignores signals while the scan runs, so it must not block forever.
+const postScanLockTimeout = 15 * time.Second
 
 // RunOptions are the main command's arguments.
 type RunOptions struct {
@@ -77,6 +88,14 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		}
 		cfg.Git = o.Git
 	}
+	gitDir, caseDirs, err := projectGitDirs(proj.Root)
+	if err != nil {
+		return 1, err
+	}
+	caseFold, err := e.caseGate(cfg, caseDirs)
+	if err != nil {
+		return 1, err
+	}
 	statePath := scan.StatePath(p.DataDir, proj.ID)
 	if o.Strict || cfg.Strict {
 		recorded, err := scan.Load(statePath)
@@ -107,9 +126,30 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	}
 	first := o
 	first.GC = false
-	t, err := e.checkTree(ctx, first, cfg, false)
+	t, err := e.checkTree(ctx, first, cfg, false, gitDir)
 	if err != nil {
 		return 1, err
+	}
+	if cfg.Git == "worktree" {
+		wtFold, err := e.caseGate(cfg, []string{t.tree, t.gitDir})
+		if err != nil {
+			return 1, err
+		}
+		caseFold = caseFold || wtFold
+	}
+	// With the opt-in on a case-insensitive volume, compare the protected
+	// files against the baseline the user accepted, not against the start of
+	// this session: a background or concurrent session must not become the
+	// next baseline. The first run after trust records the baseline.
+	// Deleting the findings file after a run that reported a change is the
+	// user's acceptance: the next startup snapshots the current state.
+	baselinePath := ""
+	var baseline *scan.Baseline
+	if caseFold {
+		baselinePath = scan.TreeBaselinePath(p.DataDir, proj.ID, proj.Root, t.tree)
+		if baseline, err = e.initBaseline(ctx, statePath, baselinePath, t.tree, t.denyPresent); err != nil {
+			return 1, err
+		}
 	}
 	hasSecrets, err := config.CheckSecrets(p.SecretsFile())
 	if err != nil {
@@ -171,7 +211,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			}
 			pass.GC = true
 		}
-		checked, err := e.checkTree(ctx, pass, cfg, true)
+		checked, err := e.checkTree(ctx, pass, cfg, true, gitDir)
 		if err != nil {
 			return nil, "", err
 		}
@@ -239,12 +279,19 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return code, err
 	}
-	e.postScan(ctx, container, scan.Input{
-		Root:       t.tree,
-		RootHadGit: proj.HasGit,
-		GitDir:     t.gitDir,
-		Deny:       t.deny,
-	}, plan, statePath)
+	e.postScan(ctx, container, caseScan{
+		in: scan.Input{
+			Root:            t.tree,
+			RootHadGit:      proj.HasGit,
+			GitDir:          t.gitDir,
+			Deny:            t.deny,
+			CaseInsensitive: caseFold,
+		},
+		plan:         plan,
+		statePath:    statePath,
+		baselinePath: baselinePath,
+		baseline:     baseline,
+	})
 	return code, nil
 }
 
@@ -263,13 +310,8 @@ type checkedTree struct {
 // no agent of this sandbox runs, or for comparing with a running sandbox.
 // With prepare, missing core.hooksPath and git config include paths are
 // created empty; the compare pass must not do that while an agent may run.
-func (e *env) checkTree(ctx context.Context, o RunOptions, cfg config.Config, prepare bool) (checkedTree, error) {
-	t := checkedTree{tree: e.proj.Root}
-	gitDir, _, _, err := hostgit.GitDirs(e.proj.Root)
-	if err != nil {
-		return checkedTree{}, err
-	}
-	t.gitDir = gitDir
+func (e *env) checkTree(ctx context.Context, o RunOptions, cfg config.Config, prepare bool, gitDir string) (checkedTree, error) {
+	t := checkedTree{tree: e.proj.Root, gitDir: gitDir}
 	if cfg.Git == "worktree" {
 		wt, err := e.ensureWorktree(ctx, o, cfg, !prepare)
 		if err != nil {
@@ -279,6 +321,7 @@ func (e *env) checkTree(ctx context.Context, o RunOptions, cfg config.Config, pr
 		t.gitMount = &mounts.GitMount{GitDir: wt.GitDir, AdminDir: wt.AdminDir, ConfigWorktree: wt.ConfigWorktree}
 		t.gitEnv = sandbox.GitSessionEnv(o.Name, cfg.GitUserName, cfg.GitUserEmail)
 	}
+	var err error
 	if t.deny, err = e.denyList(cfg, t.tree, prepare); err != nil {
 		return checkedTree{}, err
 	}
@@ -385,32 +428,229 @@ func gitIncludes(rels []string, tree string, deny []string, prepare bool) ([]str
 	return out, nil
 }
 
+// caseScan bundles the per-tree scan state and baseline update that postScan
+// needs after a session.
+type caseScan struct {
+	in           scan.Input
+	plan         mounts.Plan
+	statePath    string
+	baselinePath string
+	baseline     *scan.Baseline
+}
+
+// initBaseline loads the tree's protected-file baseline under the per-project
+// state lock, records one on the first run or after the user deleted the
+// findings file following a reported change, and adds protected files that
+// appeared since the baseline was recorded while keeping old keys so their
+// deletion is still reported.
+func (e *env) initBaseline(ctx context.Context, statePath, baselinePath, tree string, deny []string) (*scan.Baseline, error) {
+	unlock, err := scan.LockStateContext(ctx, statePath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	baseline, err := scan.LoadBaseline(baselinePath)
+	if err != nil {
+		return nil, fmt.Errorf("reading protected-file baseline: %w", err)
+	}
+	findingsExist := false
+	if _, statErr := os.Stat(statePath); statErr == nil {
+		findingsExist = true
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, fmt.Errorf("checking scan findings: %w", statErr)
+	}
+	if baseline == nil || scan.AcceptAfterReview(baseline, findingsExist) {
+		files, err := scan.Snapshot(tree, deny)
+		if err != nil {
+			return nil, fmt.Errorf("recording protected files: %w", err)
+		}
+		baseline = &scan.Baseline{Files: files}
+		if err := scan.SaveBaseline(baselinePath, *baseline); err != nil {
+			return nil, fmt.Errorf("saving protected-file baseline: %w", err)
+		}
+		return baseline, nil
+	}
+	current, err := scan.Snapshot(tree, deny)
+	if err != nil {
+		return nil, fmt.Errorf("recording protected files: %w", err)
+	}
+	if files, changed := scan.MergePresent(baseline.Files, current); changed {
+		baseline = &scan.Baseline{Files: files, Findings: baseline.Findings}
+		if err := scan.SaveBaseline(baselinePath, *baseline); err != nil {
+			return nil, fmt.Errorf("saving protected-file baseline: %w", err)
+		}
+	}
+	return baseline, nil
+}
+
 // postScan runs the post-session scan (spec 7) and records and prints its
-// findings. Failures are warnings: the session has already run.
-func (e *env) postScan(ctx context.Context, container string, in scan.Input, plan mounts.Plan, statePath string) {
+// findings. Failures are warnings: the session has already run. The
+// protected-file snapshot/compare and all findings/baseline updates happen
+// under the per-project state lock, serialized with every other session.
+func (e *env) postScan(ctx context.Context, container string, cs caseScan) {
 	overlaid := map[string]bool{}
 	dsts, err := e.pm.MountDestinations(ctx, container)
 	if err != nil { // the sandbox is gone; fall back to this run's plan
-		for _, m := range plan.Mounts {
+		for _, m := range cs.plan.Mounts {
 			dsts = append(dsts, m.Dst)
 		}
 	}
 	for _, d := range dsts {
 		overlaid[d] = true
 	}
+	in := cs.in
 	in.Overlaid = overlaid
-	current := scan.Scan(in)
-	recorded, err := scan.Load(statePath)
+	scanned := scan.Scan(in)
+	snap := cs.baselinePath != ""
+	// Serialize with other sessions of the project: a clean scan must never
+	// load or replace a baseline another session just marked, or delete a
+	// finding it wrote.
+	unlock, err := scan.LockStateWithin(cs.statePath, postScanLockTimeout)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agent-sandbox: reading %s: %v\n", statePath, err)
+		current := append([]scan.Finding{}, scanned...)
+		if snap {
+			if after, serr := scan.Snapshot(cs.in.Root, cs.in.Deny); serr != nil {
+				fmt.Fprintf(os.Stderr, "agent-sandbox: recording protected files after the session: %v\n", serr)
+			} else if cs.baseline != nil {
+				current = append(current, scan.Compare(cs.baseline.Files, after)...)
+			}
+		}
+		fmt.Fprintf(os.Stderr, "agent-sandbox: locking %s: %v\n", cs.statePath, err)
+		if len(current) > 0 {
+			fmt.Fprint(os.Stderr, scan.Warning(current, cs.statePath))
+		}
+		return
+	}
+	defer unlock()
+	var extra []scan.Finding
+	var after map[string]scan.FileState
+	if snap {
+		var serr error
+		after, serr = scan.Snapshot(cs.in.Root, cs.in.Deny)
+		if serr != nil {
+			fmt.Fprintf(os.Stderr, "agent-sandbox: recording protected files after the session: %v\n", serr)
+			after = nil
+		} else if cs.baseline != nil {
+			extra = scan.Compare(cs.baseline.Files, after)
+		}
+	}
+	current := append(scanned, extra...)
+	recorded, err := scan.Load(cs.statePath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: reading %s: %v\n", cs.statePath, err)
+		if len(current) > 0 {
+			fmt.Fprint(os.Stderr, scan.Warning(current, cs.statePath))
+		}
+		// Do not replace or remove a findings file we could not read.
+		return
 	}
 	all := scan.Merge(recorded, current)
-	if err := scan.Save(statePath, all); err != nil {
+	saved := true
+	if err := scan.Save(cs.statePath, all); err != nil {
 		fmt.Fprintf(os.Stderr, "agent-sandbox: recording scan findings: %v\n", err)
+		saved = false
 	}
 	if len(all) > 0 {
-		fmt.Fprint(os.Stderr, scan.Warning(all, statePath))
+		fmt.Fprint(os.Stderr, scan.Warning(all, cs.statePath))
+		// Remember that this run reported a finding of this tree, including
+		// scan-only findings (a newly created deny-list path or nested .git).
+		// If the user then deletes the findings file, the next startup
+		// accepts the current protected files as the baseline; a clean
+		// session does not need this marker because it replaces the baseline
+		// below. Only findings of this session mark this tree's baseline:
+		// findings recorded for other trees must not pin it. A findings file
+		// that could not be saved must not mark the baseline as reported.
+		if saved && len(current) > 0 && cs.baselinePath != "" {
+			cur := cs.baseline
+			if loaded, lerr := scan.LoadBaseline(cs.baselinePath); lerr != nil {
+				fmt.Fprintf(os.Stderr, "agent-sandbox: reading protected-file baseline: %v\n", lerr)
+			} else if loaded != nil {
+				cur = loaded
+			}
+			if cur != nil && !cur.Findings {
+				marked := *cur
+				marked.Findings = true
+				if err := scan.SaveBaseline(cs.baselinePath, marked); err != nil {
+					fmt.Fprintf(os.Stderr, "agent-sandbox: saving protected-file baseline: %v\n", err)
+				}
+			}
+		}
 	}
+	// A clean session of this tree accepts its current protected files as
+	// the new baseline, even if another tree still has recorded findings.
+	// Reload the persisted baseline under the lock first: if a concurrent
+	// session marked a finding of this tree (Findings=true), keep that
+	// marker rather than replacing it with a clean baseline.
+	if saved && len(current) == 0 && cs.baselinePath != "" && after != nil {
+		loaded, lerr := scan.LoadBaseline(cs.baselinePath)
+		switch {
+		case lerr != nil:
+			fmt.Fprintf(os.Stderr, "agent-sandbox: reading protected-file baseline: %v\n", lerr)
+		case loaded != nil && loaded.Findings:
+			// Another session reported a finding for this tree; preserve
+			// its acceptance marker until the user reviews the findings.
+		default:
+			if err := scan.SaveBaseline(cs.baselinePath, scan.Baseline{Files: after}); err != nil {
+				fmt.Fprintf(os.Stderr, "agent-sandbox: saving protected-file baseline: %v\n", err)
+			}
+		}
+	}
+}
+
+// projectGitDirs looks up the project's git directories once and returns the
+// git dir alongside the case-gate directories derived from the same lookup,
+// so a concurrent .git change cannot make the case gate and mount/scan use
+// different git dirs.
+func projectGitDirs(root string) (string, []string, error) {
+	gitDir, _, ok, err := hostGitDirs(root)
+	if err != nil {
+		return "", nil, err
+	}
+	return gitDir, projectCaseDirsFor(root, gitDir, ok), nil
+}
+
+// projectCaseDirsFor returns the project root and its main .git directory
+// (when present), so the case gate covers the main .git in both git modes
+// (spec 7). A .git file's pointed-to git dir is included only when it
+// exists as a directory: a dangling .git file target is skipped here instead
+// of making the macOS pathconf case probe fail with ENOENT before prepare;
+// git inside the sandbox will still report the repository as broken.
+func projectCaseDirsFor(root, gitDir string, ok bool) []string {
+	dirs := []string{root}
+	if ok && gitDir != "" {
+		if fi, err := os.Stat(gitDir); err == nil && fi.IsDir() {
+			dirs = append(dirs, gitDir)
+		}
+	}
+	return dirs
+}
+
+// checkCaseGate enforces the case-insensitivity gate over dirs and every
+// read-write config mount. caseFold is true when the opt-in is set too: on a
+// case-sensitive volume the opt-in still enables the case-folded scan and
+// protected-file baseline (spec 7).
+func checkCaseGate(cfg config.Config, dirs []string, detect func(string) (bool, error)) (bool, error) {
+	if err := fspath.CheckCaseSensitive(caseDirs(cfg, dirs), cfg.AllowCaseInsensitiveFS, detect); err != nil {
+		return false, err
+	}
+	return cfg.AllowCaseInsensitiveFS, nil
+}
+
+func (e *env) caseGate(cfg config.Config, dirs []string) (bool, error) {
+	return checkCaseGate(cfg, dirs, hostfs.CaseSensitive)
+}
+
+// caseDirs returns the paths whose case-insensitivity matters: the project,
+// worktree and main .git, plus read-write mounts. Read-only directory mounts
+// are enforced at the dentry; staged file copies are private read-only dirs.
+func caseDirs(cfg config.Config, dirs []string) []string {
+	all := slices.Clone(dirs)
+	for _, m := range cfg.Mounts {
+		if !m.RO {
+			all = append(all, m.Src)
+		}
+	}
+	return all
 }
 
 // ensureWorktree creates or resumes the sandbox's worktree (spec 5.3) under

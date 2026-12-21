@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/hostgit"
 )
 
@@ -31,11 +32,15 @@ type Input struct {
 	GitDir     string          // the protected top-level git dir, "" if none
 	Deny       []string        // deny-list entries, root-relative
 	Overlaid   map[string]bool // absolute paths overlaid read-only in the sandbox
+	// CaseInsensitive matches each deny-list component case-insensitively,
+	// so a planted ".ENVRC" is found next to an overlaid ".envrc" (spec 7).
+	CaseInsensitive bool
 }
 
 const (
-	reasonNestedGit   = "nested .git: git run here on the host uses its config and hooks"
-	reasonUnprotected = "deny-list path not protected read-only in the running sandbox"
+	reasonNestedGit     = "nested .git: git run here on the host uses its config and hooks"
+	reasonUnprotected   = "deny-list path not protected read-only in the running sandbox"
+	reasonSymlinkParent = "deny-list path is reached through a symlink; host tools follow it"
 )
 
 // skipDirs are not descended into (spec 7).
@@ -59,9 +64,11 @@ func Scan(in Input) []Finding {
 			return nil
 		}
 		name := d.Name()
-		if name == ".git" {
+		isGit := name == ".git" || (in.CaseInsensitive && strings.EqualFold(name, ".git"))
+		if isGit {
+			top := isExpectedTopGit(p, in.Root, topGit, in.CaseInsensitive, in.RootHadGit)
 			switch {
-			case p == topGit && in.RootHadGit:
+			case top:
 			case d.Type().IsRegular() && pointsInto(p, in.GitDir):
 				// A submodule or worktree .git file into the protected git dir.
 			default:
@@ -77,13 +84,62 @@ func Scan(in Input) []Finding {
 		}
 		return nil
 	})
+	rootDir, rootErr := hostfs.OpenDirTrusted(in.Root)
+	if rootErr == nil {
+		defer func() { _ = rootDir.Close() }()
+	} else if _, ok := found[in.Root]; !ok {
+		found[in.Root] = "could not be scanned: " + rootErr.Error()
+	}
 	for _, rel := range in.Deny {
-		p := filepath.Join(in.Root, rel)
-		if _, err := os.Lstat(p); err != nil || in.Overlaid[p] {
-			continue
-		}
-		if _, ok := found[p]; !ok {
-			found[p] = reasonUnprotected
+		orig := filepath.Join(in.Root, rel)
+		candidates := denyCandidates(in.Root, rel, in.CaseInsensitive)
+		seen := map[string]bool{}
+		var seenIDs []hostfs.FileID
+		for _, p := range candidates {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			if rootDir == nil {
+				continue
+			}
+			relPath, err := filepath.Rel(in.Root, p)
+			if err != nil {
+				continue
+			}
+			info, err := rootDir.StatRel(relPath)
+			if err != nil {
+				continue
+			}
+			if info.ParentSymlink != "" {
+				if _, ok := found[p]; !ok {
+					found[p] = reasonSymlinkParent
+				}
+				if _, ok := found[orig]; !ok {
+					found[orig] = reasonSymlinkParent
+				}
+				continue
+			}
+			if !info.Exists() {
+				continue
+			}
+			duplicate := false
+			for _, prev := range seenIDs {
+				if prev == info.ID {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
+				continue
+			}
+			seenIDs = append(seenIDs, info.ID)
+			if overlayCovers(in.Overlaid, p, info, in.CaseInsensitive) {
+				continue
+			}
+			if _, ok := found[p]; !ok {
+				found[p] = reasonUnprotected
+			}
 		}
 	}
 	out := make([]Finding, 0, len(found))
@@ -92,6 +148,159 @@ func Scan(in Input) []Finding {
 	}
 	slices.SortFunc(out, func(a, b Finding) int { return strings.Compare(a.Path, b.Path) })
 	return out
+}
+
+// denyCandidates returns the case-folded on-disk spellings of rel (when
+// caseInsensitive), followed by the exact configured spelling. The exact
+// spelling is always included, even when folding fails or finds nothing: a
+// failed fold must not silently disable the deny-list check. It comes last so
+// that on a case-insensitive filesystem the actual dentry name is reported
+// first; the caller dedupes by path and file identity.
+func denyCandidates(root, rel string, caseInsensitive bool) []string {
+	var out []string
+	if caseInsensitive {
+		out = foldPaths(root, rel)
+	}
+	return append(out, filepath.Join(root, rel))
+}
+
+// foldPaths returns every existing path under root whose components match
+// rel case-insensitively. On a case-sensitive filesystem distinct-case
+// siblings (.envrc and .ENVRC) can coexist, and both must be checked. Every
+// step enumerates and descends through pinned no-follow directory descriptors.
+// It is best-effort discovery: it returns nothing on a failed enumeration and
+// stops the walk on an unreadable directory, but denyCandidates keeps the
+// exact configured spelling in the check either way.
+func foldPaths(root, rel string) []string {
+	comps, err := hostfs.RelComponents(rel)
+	if err != nil {
+		return nil
+	}
+	rootDir, err := hostfs.OpenDirTrusted(root)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rootDir.Close() }()
+	var out []string
+	var walk func(d *hostfs.Dir, path string, i int)
+	walk = func(d *hostfs.Dir, path string, i int) {
+		names, err := d.Names()
+		if err != nil {
+			return
+		}
+		for _, name := range names {
+			if !strings.EqualFold(name, comps[i]) {
+				continue
+			}
+			info, err := d.StatInfo(name)
+			if err != nil || !info.Exists() {
+				continue
+			}
+			p := filepath.Join(path, name)
+			if i == len(comps)-1 {
+				out = append(out, p)
+				continue
+			}
+			if info.Kind == hostfs.KindSymlink {
+				// Do not enter the symlink target, but keep the in-tree
+				// deny path candidate so Scan reports that component as a
+				// symlinked parent rather than silently treating it absent.
+				rest := append([]string{p}, comps[i+1:]...)
+				out = append(out, filepath.Join(rest...))
+				continue
+			}
+			if info.Kind != hostfs.KindDir {
+				continue
+			}
+			child, err := d.OpenDir(name)
+			if err != nil {
+				continue
+			}
+			walk(child, p, i+1)
+			_ = child.Close()
+		}
+	}
+	walk(rootDir, rootDir.Path(), 0)
+	return out
+}
+
+// overlayCovers reports whether any overlay path protects p. Overlay keys may
+// use a different case spelling of the same file on a case-insensitive
+// volume, or the case-folded spelling when the overlay was created from the
+// deny-list path while the on-disk dentry has another case. File identity
+// (same device and inode, looked up without following symlinks) is
+// authoritative when both paths exist, so distinct-case siblings on a
+// case-sensitive filesystem are not treated as covered by each other. info is
+// p's no-follow stat result when already known (KindMissing to look it up).
+func overlayCovers(overlaid map[string]bool, p string, info hostfs.StatInfo, caseInsensitive bool) bool {
+	if len(overlaid) == 0 {
+		return false
+	}
+	cleanP := filepath.Clean(p)
+	if overlaid[p] || overlaid[cleanP] {
+		return true
+	}
+	if !caseInsensitive {
+		return false
+	}
+	if !info.Exists() {
+		var err error
+		info, err = hostfs.StatAbsNoFollow(cleanP)
+		if err != nil || !info.Exists() {
+			return false
+		}
+	}
+	for o := range overlaid {
+		oi, err := hostfs.StatAbsNoFollow(o)
+		exists := err == nil && oi.Exists()
+		if strings.EqualFold(filepath.Clean(o), cleanP) {
+			// The overlay protects p only when both spellings exist and
+			// refer to the same inode. A missing overlay key does not cover
+			// a distinct case sibling on a case-sensitive filesystem.
+			if exists && oi.ID == info.ID {
+				return true
+			}
+			continue
+		}
+		if exists && oi.ID == info.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// isExpectedTopGit reports whether p is the project's expected top-level git
+// entry. A differently cased top-level entry (.GIT) is accepted only when the
+// filesystem really maps it to the same directory entry as .git (a
+// case-insensitive alias). A sole .GIT on a case-sensitive filesystem, even
+// with the case-insensitive opt-in, and a .GIT beside a distinct .git are not
+// the expected repository and are reported. The root is opened with a
+// no-follow final component and the entries are compared through pinned
+// descriptor identities.
+func isExpectedTopGit(p, root, topGit string, caseInsensitive, rootHadGit bool) bool {
+	if !rootHadGit {
+		return false
+	}
+	if p == topGit {
+		return true
+	}
+	if !caseInsensitive || filepath.Dir(p) != root || !strings.EqualFold(filepath.Base(p), ".git") {
+		return false
+	}
+	d, err := hostfs.OpenDirTrusted(root)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = d.Close() }()
+	pi, err := d.StatRel(filepath.Base(p))
+	if err != nil || !pi.Exists() {
+		return false
+	}
+	ti, err := d.StatRel(filepath.Base(topGit))
+	if err != nil || !ti.Exists() {
+		return false
+	}
+	return pi.ID == ti.ID
 }
 
 // pointsInto reports whether the .git file at p points into gitDir.
@@ -103,7 +312,7 @@ func pointsInto(p, gitDir string) bool {
 	if err != nil {
 		return false
 	}
-	return fspath.Within(fspath.Real(target), fspath.Real(gitDir))
+	return fspath.Within(fspath.Canonical(fspath.Real(target)), fspath.Canonical(fspath.Real(gitDir)))
 }
 
 // StatesDir holds one state dir per project, named by project ID.
@@ -196,6 +405,6 @@ func Warning(fs []Finding, statePath string) string {
 	for _, f := range fs {
 		fmt.Fprintf(&b, "  %s\n      %s\n", f.Path, f.Reason)
 	}
-	fmt.Fprintf(&b, "Once reviewed, delete the paths or %s. With --strict, agent-sandbox refuses to start until then.\n", statePath)
+	fmt.Fprintf(&b, "Once reviewed, fix or delete the paths. Deleting %s clears the findings and accepts the current protected-file state; other findings may reappear while their path exists. With --strict, agent-sandbox refuses to start while findings remain.\n", statePath)
 	return b.String()
 }
