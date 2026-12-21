@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"k8c.io/agent-sandbox/internal/config"
 )
 
@@ -32,8 +34,12 @@ func (o *Options) defaults() {
 }
 
 // Main runs PID 1 and returns its exit code. Messages go to log, which ends
-// up in podman logs.
+// up in the engine's logs.
 func Main(o Options, log io.Writer) int {
+	return finish(o.Profile, run(o, log), log)
+}
+
+func run(o Options, log io.Writer) int {
 	o.defaults()
 	if os.Getpid() != 1 {
 		fmt.Fprintln(log, "agent-sandbox _init: must run as PID 1 of a sandbox container")
@@ -63,7 +69,7 @@ func setup(o Options, log io.Writer) (int, error) {
 	if err := o.Validate(); err != nil {
 		return 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(o.ReadyFile), 0o755); err != nil {
+	if err := ensureReadyDir(filepath.Dir(o.ReadyFile)); err != nil {
 		return 0, err
 	}
 	ready, err := os.OpenFile(o.ReadyFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
@@ -71,6 +77,13 @@ func setup(o Options, log io.Writer) (int, error) {
 		return 0, fmt.Errorf("creating %s: %w", o.ReadyFile, err)
 	}
 	defer func() { _ = ready.Close() }()
+	// 0. Apple container has no --hostname flag: set it here while PID 1
+	// still has CAP_SYS_ADMIN (podman sets it on Linux).
+	if o.Hostname != "" {
+		if err := unix.Sethostname([]byte(o.Hostname)); err != nil {
+			return 0, fmt.Errorf("setting the hostname: %w", err)
+		}
+	}
 	// 1. Network rules. Open mode has none.
 	if o.Network != "open" {
 		in, err := netInputs(o)
@@ -99,11 +112,16 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, err
 		}
 	}
-	// 3. Drop privileges for good.
+	// 3. Guest-side read-only overlays. Apple container cannot bind single
+	// files from the host; these run while PID 1 still has CAP_SYS_ADMIN.
+	if err := applyBinds(o.RoBinds, o.RoBindFrom, o.LockAncestors, o.RoRuntime); err != nil {
+		return 0, fmt.Errorf("applying read-only binds: %w", err)
+	}
+	// 4. Drop privileges for good.
 	if err := DropPrivileges(NobodyID, NobodyID); err != nil {
 		return 0, fmt.Errorf("dropping privileges: %w", err)
 	}
-	// 4. Ready, last.
+	// 5. Ready, last.
 	if err := markReady(ready); err != nil {
 		return 0, fmt.Errorf("writing %s: %w", o.ReadyFile, err)
 	}
@@ -248,4 +266,22 @@ func reap(proxyPID int) bool {
 			proxyDied = true
 		}
 	}
+}
+
+// ensureReadyDir creates the ready file's directory and makes it
+// world-searchable: the readiness probe runs as nobody (spec 4.2) and must
+// traverse it, whatever the container's umask. A non-directory (including a
+// symlink) is refused instead of chmod'ing through it.
+func ensureReadyDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	return os.Chmod(dir, 0o755)
 }

@@ -20,8 +20,8 @@ func TestMainRefusesOutsidePID1(t *testing.T) {
 	}
 }
 
-// The wrapper waits for a non-empty ready file (test -s): _init creates it
-// empty first and marks it only after the privilege drop.
+// The wrapper waits for a non-empty regular ready file (_ready): _init
+// creates it empty first and marks it only after the privilege drop.
 func TestMarkReadyMakesFileNonEmpty(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "ready")
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
@@ -36,5 +36,50 @@ func TestMarkReadyMakesFileNonEmpty(t *testing.T) {
 	}
 	if fi, _ := os.Stat(p); fi.Size() == 0 {
 		t.Error("still empty after markReady")
+	}
+}
+
+// The ready directory must be traversable by the nobody probe even when it
+// already exists with a restrictive mode (MkdirAll is umask-masked and does
+// not change an existing directory).
+func TestEnsureReadyDirIsSearchable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "asb")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureReadyDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(dir); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o755 {
+		t.Errorf("mode = %v, want 0755", fi.Mode().Perm())
+	}
+	// A missing directory is created searchable too.
+	nested := filepath.Join(t.TempDir(), "a", "b")
+	if err := ensureReadyDir(nested); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(nested); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o755 {
+		t.Errorf("created mode = %v, want 0755", fi.Mode().Perm())
+	}
+	// A symlink is refused, and its target's mode is not changed.
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureReadyDir(link); err == nil {
+		t.Error("ensureReadyDir followed a symlink")
+	}
+	if fi, err := os.Stat(target); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o700 {
+		t.Errorf("symlink target mode changed: %v, want 0700", fi.Mode().Perm())
 	}
 }
