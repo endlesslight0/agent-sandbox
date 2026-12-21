@@ -104,6 +104,8 @@ func MapWorkdir(cwd, root, mountedRoot string) string {
 // anything above it, or anything overlapping a protected directory. home and
 // root must be real paths.
 func CheckRoot(root, home string, protected []string) error {
+	root = fspath.Canonical(root)
+	home = fspath.Canonical(home)
 	if strings.ContainsAny(root, ":,") {
 		return fmt.Errorf("project root %s contains ':' or ',', which podman mount syntax cannot express", root)
 	}
@@ -111,7 +113,7 @@ func CheckRoot(root, home string, protected []string) error {
 		return fmt.Errorf("project root %s is $HOME or above it; run agent-sandbox inside a project (a .git in $HOME, such as a dotfiles repo, also causes this)", root)
 	}
 	for _, d := range protected {
-		if fspath.Overlap(root, fspath.Real(d)) {
+		if fspath.Overlap(root, fspath.Canonical(fspath.Real(d))) {
 			return fmt.Errorf("project root %s overlaps protected directory %s", root, d)
 		}
 	}

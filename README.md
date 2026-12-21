@@ -129,9 +129,20 @@ git_user_name  = ""                 # worktree mode commit identity, default "ag
 git_user_email = ""                 # default "agent-sandbox@localhost"
 ```
 
+`allow_case_insensitive_fs = true` is **global only** (`~/.config/agent-sandbox/config.toml`) and off by default. On
+macOS, where the default APFS volume is case-insensitive, a differently cased write (`.ENVRC`) can modify a
+read-only-protected file (`.envrc`). agent-sandbox refuses to start when the project, the worktree, the main `.git` or
+a read-write `mounts` source is on a case-insensitive volume, unless this opt-in is set. With the opt-in, protected
+files are hashed before each session and changes are reported afterwards; each mounted tree (the project root or each
+worktree) keeps its own baseline, and the post-session scan matches the deny-list and nested `.GIT` case-insensitively.
+Deleting the findings file after reviewing accepts the current protected-file state as the next baseline. A project
+config setting this key is an error.
+
 `mounts` refuses anything that would undo the sandbox: `/`, `$HOME`, system dirs, `$XDG_RUNTIME_DIR` (the podman
 socket), `~/.ssh`, `~/.gnupg`, `~/.config`, podman's storage, parents of the project, and read-write mounts of
-dotfiles or `$PATH` directories.
+dotfiles or `$PATH` directories. On macOS it treats case variants and `/System/Volumes/Data` firmlink spellings of
+protected paths, `$HOME`, the config/data/runtime directories, the project and its data dir as the same path;
+destination paths are validated canonicalized but returned as the configured clean expanded spelling.
 
 `~/.config/agent-sandbox/home/`, if it exists, is copied into each new home volume (agent settings, a
 `.claude.json` with onboarding done, a `.gitconfig`). `~/.config/agent-sandbox/base/<distro>/Containerfile`
@@ -152,8 +163,10 @@ RUN dnf -y install golang && dnf clean all
 
 `.agent-sandbox/` comes with the repository, so it is untrusted until you approve it. When it is new or changed,
 agent-sandbox shows a diff and the security-relevant settings and asks; without a terminal it refuses with
-`run 'agent-sandbox trust'`. The project image is built and `config.toml` is read from the approved copy, never
-from the live directory. Symlinks are not allowed in `.agent-sandbox/`.
+`run 'agent-sandbox trust'`. When `allow_case_insensitive_fs = true` is set in the global config, the prompt also shows
+that global opt-in and its consequence (detection after the session instead of prevention). The project image is built
+and `config.toml` is read from the approved copy, never from the live directory. Symlinks are not allowed in
+`.agent-sandbox/`.
 
 ## Network modes
 
@@ -197,7 +210,8 @@ starting.
 agent-sandbox scans the project for nested `.git` directories (their config and hooks would run when you `cd` there)
 and for protected files the agent created, prints a warning, and records the findings in
 `~/.local/share/agent-sandbox/state/<project>/findings`. Inspect or delete the paths; delete the findings file once
-reviewed. With `--strict` or `strict = true`, agent-sandbox refuses to start while findings remain.
+reviewed (with `allow_case_insensitive_fs`, this also accepts the current protected-file state as the next baseline).
+With `--strict` or `strict = true`, agent-sandbox refuses to start while findings remain.
 
 ## Cleaning up
 
@@ -229,6 +243,8 @@ names their project IDs and keeps them, and `--all-projects` removes them.
 agent-sandbox narrows what an agent can do; it does not make running one risk-free.
 
 - Kernel and podman escapes are out of scope. The layers are rootless podman, user namespaces, seccomp and SELinux.
+- macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
+  a differently cased name. This is detected after the session, not prevented.
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` mode it can send them anywhere. They are
   shared by all projects, so a leaked token is a leak for all of them.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example

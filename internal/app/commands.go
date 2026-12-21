@@ -66,7 +66,7 @@ func Trust(_ context.Context) error {
 	if !interactive() {
 		return fmt.Errorf("approving %s needs a terminal", dir)
 	}
-	ok, err := trust.Prompt(c, e.proj.Root, os.Stdin, os.Stderr)
+	ok, err := trust.PromptContext(c, e.proj.Root, e.trustPromptContext(), os.Stdin, os.Stderr)
 	if err != nil {
 		return err
 	}

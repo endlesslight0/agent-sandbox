@@ -92,7 +92,7 @@ func (e *env) checkTrust() (trust.State, error) {
 	if !interactive() {
 		return 0, errUntrusted
 	}
-	ok, err := trust.Prompt(c, e.proj.Root, os.Stdin, os.Stderr)
+	ok, err := trust.PromptContext(c, e.proj.Root, e.trustPromptContext(), os.Stdin, os.Stderr)
 	if err != nil {
 		return 0, err
 	}
@@ -103,6 +103,16 @@ func (e *env) checkTrust() (trust.State, error) {
 		return 0, fmt.Errorf("recording approval: %w", err)
 	}
 	return trust.Trusted, nil
+}
+
+// trustPromptContext returns the global-only settings shown alongside the
+// project config diff in both the implicit run prompt and `agent-sandbox
+// trust` (spec 3.4).
+func (e *env) trustPromptContext() string {
+	if g, err := e.loadConfig(trust.Implicit); err == nil && g.AllowCaseInsensitiveFS {
+		return "  allow_case_insensitive_fs = true (global): protected files on a case-insensitive volume are hashed before the session and changes are reported afterwards, not prevented.\n"
+	}
+	return ""
 }
 
 // projectConfig is the project config file to load for a checkTrust state:

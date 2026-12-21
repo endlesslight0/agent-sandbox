@@ -280,6 +280,40 @@ func TestVolumeInitFailureRemovesVolume(t *testing.T) {
 	}
 }
 
+// The one-shot volume init container carries the volume's project labels plus
+// VolumeName naming the volume it initializes.
+func TestVolumeInitContainerGetsLabels(t *testing.T) {
+	w := &world{}
+	s, f, _ := newSandbox(t, w)
+	if _, err := s.Exec(context.Background(), execArgv); err != nil {
+		t.Fatal(err)
+	}
+	inits := f.CallsWith("run", "--rm")
+	if len(inits) != 2 {
+		t.Fatalf("volume inits = %d, want 2", len(inits))
+	}
+	for i, name := range []string{"asb-x-home", "asb-x-go-mod"} {
+		want := labels.VolumeInit(name, s.VolumeLabels)
+		got := map[string]string{}
+		for j := 0; j+1 < len(inits[i]); j++ {
+			if inits[i][j] == "--label" {
+				k, v, ok := strings.Cut(inits[i][j+1], "=")
+				if ok {
+					got[k] = v
+				}
+			}
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Errorf("init %s label %s = %q, want %q: %q", name, k, got[k], v, inits[i])
+			}
+		}
+		if got[labels.VolumeName] != name {
+			t.Errorf("init %s volume label = %q, want %q", name, got[labels.VolumeName], name)
+		}
+	}
+}
+
 func TestHomeSeedIsStagedAndCleanedUp(t *testing.T) {
 	w := &world{}
 	s, f, _ := newSandbox(t, w)

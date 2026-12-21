@@ -313,7 +313,7 @@ func (s *Sandbox) initVolume(ctx context.Context, v mounts.Volume) error {
 		defer cleanup()
 		seed = dir
 	}
-	err := s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, nil, false)
+	err := s.Engine.InitVolume(ctx, v.Name, s.UID, s.GID, s.VolumeImage, seed, labels.VolumeInit(v.Name, s.VolumeLabels), false)
 	return err
 }
 

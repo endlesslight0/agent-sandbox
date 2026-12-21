@@ -223,6 +223,9 @@ git_user_name  = ""                 # worktree mode commit identity; default "ag
 git_user_email = ""                 # default "agent-sandbox@localhost"
 ```
 
+`allow_case_insensitive_fs` is global only (`~/.config/agent-sandbox/config.toml`) and off by default; setting it in a
+project config is an error. It controls the macOS case-insensitive volume gate and detection described in section 7.
+
 The built-in global defaults for `allow_domains` cover only the agent API and auth endpoints: `api.anthropic.com`,
 `claude.ai`, `console.anthropic.com` (Claude Code); `api.openai.com`, `auth.openai.com`, `chatgpt.com` (codex);
 `opencode.ai`, `models.dev` (opencode's service and model catalog). They live in `internal/config/domains.go`.
@@ -245,12 +248,18 @@ Validation:
   - the mount is read-write and `src` is a dotfile under `$HOME` or lies inside a dot-directory under `$HOME`
     (`~/.bashrc`, `~/.profile`, `~/.local/bin`, ...), or overlaps a directory on the host `$PATH` (`~/bin`);
   - it contains `:` or `,`.
+  On macOS source and destination comparisons resolve the on-disk case and the `/System/Volumes/Data` firmlink
+  spelling (the bare Data-volume root and its `/System`/`/System/Volumes` ancestors are treated as `/`), so another
+  spelling of a protected path, `$HOME`, a config/data/runtime directory, the project or its data dir is refused too.
+  The resolved source is returned; the destination is validated through a canonicalized copy but returned as its clean
+  expanded spelling (the guest filesystem is case-sensitive).
 - `mounts[].dst` must be absolute after `~` expansion. It must not be `/` or `$HOME` (the home volume), must not lie
   inside the project root or the agent-sandbox data dir (worktrees are mounted from there), and must neither lie inside
   nor contain `/usr/local/bin/agent-sandbox`, `/cache`, `/run/asb`, `/proc`, `/sys` or `/dev`: a mount on `/run`
   could hold a stale `/run/asb/ready` and let a session start before the network rules are applied.
 - `env` must not set reserved keys: `HOME`, `PATH`, `USER`, `GIT_CONFIG_*`, `HTTP_PROXY`, `HTTPS_PROXY`,
   `http_proxy`, `https_proxy`, `NO_PROXY`, `no_proxy`, or any env var a cache preset sets.
+- `allow_case_insensitive_fs` is global only; setting it in a project config is an error (macOS).
 
 ### 3.2 Secrets
 
@@ -321,7 +330,8 @@ Build output is streamed to the terminal. A failed build exits non-zero and neve
 - If the hash is missing or different:
   - TTY: show a unified diff against the snapshot (everything is new on first sight), print a summary of the
     security-relevant settings (`network`, `allow_cidrs`, `allow_domains`, `git`, `mounts`, `readonly`, `env`,
-    `worktree_copy`, the Containerfile) and ask `y/N`. On yes, update the store.
+    `worktree_copy`, the Containerfile, and the global-only `allow_case_insensitive_fs`) and ask `y/N`. On yes,
+    update the store.
   - No TTY: exit 1 with `untrusted sandbox config; run 'agent-sandbox trust'`.
 - The prompt needs a terminal on both stdin and stderr.
 - `agent-sandbox trust` runs the same prompt explicitly.
@@ -716,6 +726,30 @@ protected.
   committing, or opening the project in an editor.
 - With `--strict`, or `strict = true` in config, refuse to start while that state file lists paths that still exist.
 
+**Case-insensitive volumes (macOS).** Default APFS is case-insensitive: the dentry of `.envrc` is the same for
+`.ENVRC`, so a read-only bind does not stop a differently cased write. agent-sandbox refuses to start when the
+project, the worktree, the main `.git` or a read-write `mounts` source is on a case-insensitive volume, unless the
+global-only `allow_case_insensitive_fs = true` is set. The gate resolves the main `.git` through `hostgit.GitDirs`
+once per run; a `.git` file's gitdir target is checked when it exists as a directory. With the opt-in, protected
+files (existing regular files in the resolved deny-list) are hashed (sha256 and mode bits) before the session and
+changes are reported after it. Each mounted tree keeps its own persisted baseline under
+`state/<project>/case-baseline` (project root) or `state/<project>/case-baseline-<sha256(tree)[:16]>` (worktree), so
+worktrees never compare against each other; protected files that appear later are merged into the baseline without
+losing old keys, and deleting the findings file after a reported change is the user's acceptance of the current
+state. Baseline and findings updates are serialized with the per-project state lock; a clean session reloads the
+baseline under the lock and preserves a concurrent session's `Findings` marker, and a scan-load error never removes
+the findings file. With the opt-in, the post-session scan matches deny-list components and nested `.GIT` entries
+case-insensitively (EqualFold), checks the exact configured spelling and every case-folded sibling path, and treats a
+top-level `.GIT` as expected only when it and `.git` are the same no-follow directory entry; an overlay covers a
+folded path only when both spellings refer to the same device and inode. Snapshots and folded discovery walk pinned
+no-follow directory descriptors, skip symlinks and non-regular entries, and report deny-list paths reached through a
+symlinked parent component as findings without following them. `hostfs.CaseSensitive` uses `pathconf(_PC_CASE_SENSITIVE)`
+(no cgo; the constant is 11) and accepts only 0/1 as definite answers, falling back to a read-only case-swapped name
+probe that fails closed at mount boundaries or when no component has a letter. `fspath.Canonical` resolves on-disk
+case and `/System/Volumes/Data` firmlinks only when both spellings resolve to the same file (`os.SameFile` on the
+deepest existing components). The macOS opt-in is a documented residual risk (section 11), not equivalent
+protection.
+
 ## 8. Code layout
 
 ```
@@ -812,6 +846,8 @@ The README states these plainly:
 - `restricted` and `allowlist` block the host's addresses as of sandbox start. An address the host gains later (a VPN
   coming up, another network) is reachable from a running sandbox until it is restarted.
 - Deny-list paths that did not exist at container start are not protected; the post-session scan only detects them.
+- macOS with `allow_case_insensitive_fs = true`: a protected file on a case-insensitive volume can be modified through
+  a differently cased name; agent-sandbox detects this after the session, it does not prevent it.
 - An approved project Containerfile runs its `RUN` steps on the host with podman's default (unrestricted) build
   network. The trust prompt says so; review it like any script you run.
 - The agent can change any project file, including build scripts, `Makefile`, `package.json` scripts and test code
