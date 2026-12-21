@@ -21,7 +21,7 @@ type mountinfoEntry struct {
 // mount point (fail closed).
 func parseMountinfo(data []byte) map[string]mountinfoEntry {
 	mounted := map[string]mountinfoEntry{}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 5 {
 			continue
