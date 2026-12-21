@@ -1,6 +1,8 @@
 package flock
 
 import (
+	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -67,4 +69,35 @@ func TestSharedAndTryLock(t *testing.T) {
 		t.Fatal("second TryLock succeeded")
 	}
 	u()
+}
+
+// LockContext waits for a lock but gives up when its context ends.
+func TestLockContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "l")
+	unlock, err := Lock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := LockContext(ctx, path); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("held lock: %v, want the context error", err)
+	}
+	unlock()
+	unlock, err = LockContext(context.Background(), path)
+	if err != nil {
+		t.Fatalf("free lock: %v", err)
+	}
+	unlock()
+}
+
+// A cancelled context never acquires even a free lock.
+func TestLockContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	path := filepath.Join(t.TempDir(), "l")
+	if unlock, err := LockContext(ctx, path); err == nil {
+		unlock()
+		t.Error("acquired a lock with a cancelled context")
+	}
 }

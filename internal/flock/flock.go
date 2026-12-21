@@ -2,11 +2,13 @@
 package flock
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 // Lock blocks until it holds an exclusive flock on path, creating the file and
@@ -29,6 +31,29 @@ func TryLock(path string) (unlock func(), ok bool, err error) {
 		return nil, false, nil
 	}
 	return unlock, err == nil, err
+}
+
+// LockContext is Lock, but it gives up when ctx is done: it polls a
+// non-blocking lock, so a caller waiting on a startup that may be wedged can
+// still be interrupted (Ctrl-C/SIGTERM) instead of blocking forever.
+func LockContext(ctx context.Context, path string) (func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("waiting for lock %s: %w", path, err)
+		}
+		unlock, ok, err := TryLock(path)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for lock %s: %w", path, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 func lock(path string, how int) (func(), error) {
