@@ -24,6 +24,7 @@ type Sandbox struct {
 	Log    io.Writer    // wrapper messages and logs of failed containers
 
 	Container string            // container name
+	DataDir   string            // data dir; holds host-backed volumes on Apple container
 	Lookup    map[string]string // labels identifying this sandbox
 	RunArgv   []string          // podman run argv (RunArgs)
 	LockDir   string            // holds <container>.lock
@@ -281,10 +282,17 @@ func (s *Sandbox) running(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// ensureVolumes creates missing volumes and gives them to the session user.
-// A volume whose init fails is removed again, so it is retried next time.
+// ensureVolumes prepares every project volume: host-backed directories on
+// Apple container, or runtime named volumes on podman. A runtime volume
+// whose init fails is removed again, so it is retried next time.
 func (s *Sandbox) ensureVolumes(ctx context.Context) error {
 	for _, v := range s.Volumes {
+		if v.Dir != "" {
+			if err := s.ensureHostVolume(ctx, v); err != nil {
+				return err
+			}
+			continue
+		}
 		ok, err := s.Engine.VolumeExists(ctx, v.Name)
 		if err != nil {
 			return err
@@ -298,6 +306,22 @@ func (s *Sandbox) ensureVolumes(ctx context.Context) error {
 		if err := s.initVolume(ctx, v); err != nil {
 			_ = s.Engine.VolumeRemove(ctx, v.Name)
 			return fmt.Errorf("initializing volume %s: %w", v.Name, err)
+		}
+	}
+	return nil
+}
+
+// removeVolumeHelpers force-removes one-shot helper containers (such as a
+// migration helper) left behind for volume. The caller holds the volume lock,
+// so any such container is stale and may still be holding the volume.
+func (s *Sandbox) removeVolumeHelpers(ctx context.Context, volume string) error {
+	cs, err := s.Engine.ListContainers(ctx, labels.VolumeInit(volume, s.VolumeLabels))
+	if err != nil {
+		return err
+	}
+	for _, c := range cs {
+		if err := s.Engine.Remove(ctx, c.ID); err != nil {
+			return fmt.Errorf("removing leftover volume helper for %s: %w", volume, err)
 		}
 	}
 	return nil

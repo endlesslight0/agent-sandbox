@@ -773,6 +773,17 @@ func TestInitVolumeRefuses(t *testing.T) {
 		t.Errorf("InitVolume = %v, want the host-directory refusal", err)
 	}
 }
+
+// Migrating an old named volume needs the labelled one-shot helper, which is
+// not wired into the Apple lowering yet; refuse rather than copy partially.
+func TestCopyVolumeToDirRefuses(t *testing.T) {
+	c := applecontainer.Client{}
+	err := c.CopyVolumeToDir(context.Background(), "vol", "/tmp/staging", "img", nil)
+	if err == nil || !strings.Contains(err.Error(), "host directory") {
+		t.Errorf("CopyVolumeToDir = %v, want the fail-closed refusal", err)
+	}
+}
+
 func networkJSON(name, subnet, gw string, l map[string]string) string {
 	return `{"id":"` + name + `","configuration":{"name":"` + name + `","mode":"nat","labels":` + labelsJSON(l) +
 		`},"status":{"ipv4Gateway":"` + gw + `","ipv4Subnet":"` + subnet + `"}}`

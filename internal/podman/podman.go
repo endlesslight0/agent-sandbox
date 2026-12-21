@@ -317,6 +317,12 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 	return err
 }
 
+// CopyVolumeToDir implements engine.Engine. Podman keeps named volumes
+// (spec 3.5), so host-directory migration is refused.
+func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
+	return errors.New("podman uses named volumes, not host-directory volume migration")
+}
+
 // VolumeRemove force-removes a named volume. Force also removes every
 // container that uses it: only for volumes no container can use yet.
 func (c Client) VolumeRemove(ctx context.Context, name string) error {
