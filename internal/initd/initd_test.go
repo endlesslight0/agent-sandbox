@@ -81,6 +81,26 @@ func TestSessionsMain(t *testing.T) {
 	}
 }
 
+func TestParseExit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		logs string
+		code int
+		ok   bool
+	}{
+		"last marker wins":  {"x\n" + FormatExit(0) + "\n" + FormatExit(3) + "\n", 3, true},
+		"no trailing nl":    {"rules\n" + FormatExit(7), 7, true},
+		"no marker":         {"agent-sandbox _init: network rules:\n", 0, false},
+		"empty":             {"", 0, false},
+		"not at line start": {"echo " + FormatExit(9) + "\n", 0, false},
+		"garbage code":      {ExitMarker + "x\n", 0, false},
+	} {
+		code, ok := ParseExit([]byte(tc.logs))
+		if code != tc.code || ok != tc.ok {
+			t.Errorf("%s: ParseExit = %d, %v; want %d, %v", name, code, ok, tc.code, tc.ok)
+		}
+	}
+}
+
 func TestIdleTracker(t *testing.T) {
 	start := time.Unix(1000, 0)
 	tr := idleTracker{timeout: 10 * time.Second, lastActive: start}
@@ -112,22 +132,42 @@ func TestIdleTrackerNeverUsed(t *testing.T) {
 func TestValidate(t *testing.T) {
 	for _, ok := range []Options{
 		{Network: "open", Idle: time.Minute, UID: 1000},
+		{Network: "open", Profile: "pasta", Idle: time.Minute, UID: 1000},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, AllowCIDRs: []string{"10.0.0.1", "fd00::/8"}},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, HostAddrs: []string{"198.51.100.7/24", "2001:db8::5/64"}},
 		{Network: "allowlist", Idle: time.Minute, UID: 1000, AllowDomains: []string{"api.anthropic.com"}},
+		{Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb-my-project"},
+		{Network: "restricted", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/home/u/.claude"}},
+		{Network: "restricted", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/src/proj/.claude/hooks"}},
+		{Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"/p/.git"}, RoBindFrom: []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}}},
 	} {
 		if err := ok.Validate(); err != nil {
 			t.Errorf("valid options %+v: %v", ok, err)
 		}
 	}
 	for name, o := range map[string]Options{
-		"bad allow cidr":  {Network: "restricted", Idle: time.Minute, UID: 1000, AllowCIDRs: []string{"10.0.0.0/33"}},
-		"bad host addr":   {Network: "restricted", Idle: time.Minute, UID: 1000, HostAddrs: []string{"198.51.100.7"}},
-		"proxy uid":       {Network: "allowlist", Idle: time.Minute, UID: ProxyID},
-		"unknown network": {Network: "wide", Idle: time.Minute, UID: 1000},
-		"no idle":         {Network: "open", UID: 1000},
-		"root uid":        {Network: "open", Idle: time.Minute},
-		"nobody uid":      {Network: "open", Idle: time.Minute, UID: NobodyID},
+		"bad allow cidr":        {Network: "restricted", Idle: time.Minute, UID: 1000, AllowCIDRs: []string{"10.0.0.0/33"}},
+		"bad host addr":         {Network: "restricted", Idle: time.Minute, UID: 1000, HostAddrs: []string{"198.51.100.7"}},
+		"proxy uid":             {Network: "allowlist", Idle: time.Minute, UID: ProxyID},
+		"unknown network":       {Network: "wide", Idle: time.Minute, UID: 1000},
+		"unknown profile":       {Network: "open", Profile: "wide", Idle: time.Minute, UID: 1000},
+		"vmnet unsupported":     {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000},
+		"no idle":               {Network: "open", UID: 1000},
+		"root uid":              {Network: "open", Idle: time.Minute},
+		"nobody uid":            {Network: "open", Idle: time.Minute, UID: NobodyID},
+		"hostname space":        {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb my"},
+		"hostname dot":          {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb.example"},
+		"hostname long":         {Network: "open", Idle: time.Minute, UID: 1000, Hostname: strings.Repeat("a", 64)},
+		"hostname dash":         {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "-asb"},
+		"ro-bind relative":      {Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"p/.git"}},
+		"ro-bind-from relative": {Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "src", Dst: "/p/.envrc"}}},
+		"ro-bind-from no dst":   {Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "/run/asb-files/0"}}},
+		"lock ancestor root":    {Network: "open", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/"}},
+		"lock ancestor rel":     {Network: "open", Idle: time.Minute, UID: 1000, LockAncestors: []string{"rel/path"}},
+		"lock ancestor clean":   {Network: "open", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/home/u/../u/.claude"}},
+		"ro runtime root":       {Network: "open", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/"}},
+		"ro runtime rel":        {Network: "open", Idle: time.Minute, UID: 1000, RoRuntime: []string{"rel/path"}},
+		"ro runtime clean":      {Network: "open", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/../u/.claude"}},
 	} {
 		if err := o.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)

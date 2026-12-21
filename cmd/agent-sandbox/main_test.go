@@ -13,6 +13,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/app"
 	"k8c.io/agent-sandbox/internal/image"
+	"k8c.io/agent-sandbox/internal/initd"
 )
 
 type recorder struct {
@@ -222,5 +223,45 @@ func TestPruneWithoutKindShowsHelp(t *testing.T) {
 	}
 	if len(r.calls) != 0 || !strings.Contains(out.String(), "Usage:") || !strings.Contains(out.String(), "--all-projects") {
 		t.Errorf("calls %q, output:\n%s", r.calls, out.String())
+	}
+}
+
+// Every _init argument error is _init output: the Apple wrapper will read the
+// exit status from the last log line, so an error before initd.Main still
+// logs the error and, on the vmnet profile, ends with the marker, whatever the
+// flag and wherever --net-profile appears.
+func TestPID1ArgumentErrorsKeepExitMarker(t *testing.T) {
+	for _, args := range [][]string{
+		{"_init", "--net-profile=vmnet", "--ro-bind-from=/a:/x:/b"},
+		{"_init", "--net-profile=vmnet", "--ro-bind-from=relative:/x"},
+		{"_init", "--net-profile=vmnet", "--idle=bogus"},
+		{"_init", "--idle=bogus", "--net-profile=vmnet"},
+		{"_init", "--net-profile", "vmnet", "--uid", "x"},
+		{"_init", "--bogus", "--net-profile=vmnet"},
+		{"_init", "--net-profile=vmnet", "positional"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(args, &stderr, (&recorder{}).cmds()); code != 1 {
+			t.Errorf("%q: exit %d, want 1; stderr %q", args, code, stderr.String())
+		}
+		if !strings.HasSuffix(stderr.String(), "\n"+initd.FormatExit(1)+"\n") {
+			t.Errorf("%q: stderr %q does not end with the exit marker", args, stderr.String())
+		}
+		if !strings.HasPrefix(stderr.String(), "agent-sandbox _init: ") || strings.Contains(stderr.String(), "agent-sandbox: ") {
+			t.Errorf("%q: stderr %q is not only _init's own error line", args, stderr.String())
+		}
+	}
+	// Podman reports the exit code itself: no marker off the vmnet profile.
+	for _, args := range [][]string{
+		{"_init", "--idle=bogus"},
+		{"_init", "--net-profile=pasta", "--ro-bind-from=/a:/x:/b"},
+	} {
+		var stderr bytes.Buffer
+		if code := run(args, &stderr, (&recorder{}).cmds()); code != 1 {
+			t.Errorf("%q: exit %d, want 1; stderr %q", args, code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), initd.ExitMarker) || !strings.HasPrefix(stderr.String(), "agent-sandbox _init: ") {
+			t.Errorf("%q: stderr %q, want only the error line", args, stderr.String())
+		}
 	}
 }

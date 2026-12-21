@@ -244,24 +244,18 @@ removed, nor anything without agent-sandbox's labels, nor worktrees.`,
 }
 
 // newPID1Cmd is the container's PID 1 (spec 4.2). Hidden: users never run it.
+// Its flags are parsed by initd.MainArgs, not cobra, so every argument error
+// is _init output, including the exit marker on the vmnet profile.
 func newPID1Cmd(code *int) *cobra.Command {
-	var o initd.Options
-	cmd := &cobra.Command{
-		Use:    "_init",
-		Hidden: true,
-		Args:   cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			*code = initd.Main(o, cmd.ErrOrStderr())
+	return &cobra.Command{
+		Use:                "_init [flags]",
+		Hidden:             true,
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			*code = initd.MainArgs(args, cmd.ErrOrStderr())
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&o.Network, "network", "", "network mode")
-	cmd.Flags().DurationVar(&o.Idle, "idle", 0, "exit after this long without a session")
-	cmd.Flags().IntVar(&o.UID, "uid", 0, "host uid the sessions run as")
-	cmd.Flags().StringArrayVar(&o.AllowCIDRs, "allow-cidr", nil, "extra reachable CIDR")
-	cmd.Flags().StringArrayVar(&o.AllowDomains, "allow-domain", nil, "allowlist mode: allowed host")
-	cmd.Flags().StringArrayVar(&o.HostAddrs, "host-addr", nil, "host interface address (addr/bits) to block in restricted rules")
-	return cmd
 }
 
 // newSessionsCmd prints the sandbox's session count. Hidden: the Apple
