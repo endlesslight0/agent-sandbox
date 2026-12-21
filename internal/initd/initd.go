@@ -39,8 +39,8 @@ const (
 // Options are the _init flags plus test hooks.
 type Options struct {
 	Network string
-	// Profile selects DNS handling: "" or "pasta" (Linux). "vmnet" (Apple
-	// container) is not supported yet and is refused by Validate.
+	// Profile selects DNS handling: "" or "pasta" (Linux), "vmnet" (Apple
+	// container's own network).
 	Profile      string
 	Idle         time.Duration
 	UID          int      // host uid the sessions run as
@@ -64,6 +64,9 @@ type Options struct {
 	// has no --hostname, so this gives the guest the name podman's
 	// --hostname gives a Linux sandbox. Empty leaves the hostname alone.
 	Hostname string
+	// VmnetGateway is the gateway of the sandbox's own Apple container
+	// network, the vmnet profile's only DNS forwarder (required there).
+	VmnetGateway string
 
 	ReadyFile  string        // default ReadyFile
 	ProcDir    string        // default /proc
@@ -71,8 +74,8 @@ type Options struct {
 	Interval   time.Duration // session scan interval, default 5s
 }
 
-// Validate checks the flags. Network modes and profiles that this build
-// cannot enforce are refused, never run unfiltered.
+// Validate checks the flags. Network modes that this build cannot enforce
+// are refused, never run unfiltered.
 func (o Options) Validate() error {
 	switch o.Network {
 	case "open", "restricted", "allowlist":
@@ -80,9 +83,7 @@ func (o Options) Validate() error {
 		return fmt.Errorf("unknown network mode %q", o.Network)
 	}
 	switch o.Profile {
-	case "", "pasta":
-	case "vmnet":
-		return errors.New("--net-profile vmnet is not supported yet")
+	case "", "pasta", "vmnet":
 	default:
 		return fmt.Errorf("unknown network profile %q", o.Profile)
 	}
@@ -121,6 +122,14 @@ func (o Options) Validate() error {
 		if err := validateCleanAbsDir("ro-runtime", p); err != nil {
 			return err
 		}
+	}
+	switch {
+	case o.Profile == "vmnet":
+		if a, err := netip.ParseAddr(o.VmnetGateway); err != nil || !a.Is4() {
+			return fmt.Errorf("--vmnet-gateway %q: the vmnet profile needs the network's IPv4 gateway", o.VmnetGateway)
+		}
+	case o.VmnetGateway != "":
+		return errors.New("--vmnet-gateway is only for the vmnet profile")
 	}
 	if o.Hostname != "" && !hostnameRE.MatchString(o.Hostname) {
 		return fmt.Errorf("--hostname %q: want a DNS label (lowercase letters, digits and '-', at most 63)", o.Hostname)

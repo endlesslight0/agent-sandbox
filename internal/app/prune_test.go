@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/podman"
@@ -237,5 +240,155 @@ func TestPruneBaseNeedsImages(t *testing.T) {
 	err := Prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Volumes: true}, Base: true}, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), "--base") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// Prune passes each network's complete expected labels.Network set to
+// NetworkRemove; a foreign-labelled network with the project's name is kept
+// by the planner as incomplete ownership metadata and never deleted.
+func TestPruneNetworkUsesExpectedLabels(t *testing.T) {
+	const root = "/src/apple-net"
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	containerName := project.ContainerName(p.ID, "default")
+	ctrLabels, _ := json.Marshal(labels.Container(p, "default", "ro", "img", ""))
+	networkJSON := func(l map[string]string) string {
+		lb, _ := json.Marshal(l)
+		return `[{"id":"` + containerName + `","configuration":{"name":"` + containerName + `","labels":` + string(lb) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`
+	}
+	for name, networkLabels := range map[string]map[string]string{
+		"owned": labels.Network(p, "default"),
+		"foreign": {
+			labels.Managed: labels.ManagedValue, labels.Project: "/src/other",
+			labels.ProjectID: p.ID, labels.Name: "default",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			deleteCalls := 0
+			f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+				switch {
+				case args[0] == "list":
+					return applecontainertest.Result{Out: `[{"id":` + strconv.Quote(containerName) + `,"configuration":{"labels":` + string(ctrLabels) + `},"status":{"state":"exited"}}]`}
+				case args[0] == "volume" && args[1] == "list":
+					return applecontainertest.Result{Out: "[]"}
+				case args[0] == "image" && args[1] == "list":
+					return applecontainertest.Result{Out: "[]"}
+				case args[0] == "network" && args[1] == "list":
+					return applecontainertest.Result{Out: networkJSON(networkLabels)}
+				case args[0] == "network" && args[1] == "inspect":
+					return applecontainertest.Result{Out: networkJSON(networkLabels)}
+				case args[0] == "network" && args[1] == "delete":
+					deleteCalls++
+					return applecontainertest.Result{}
+				}
+				return applecontainertest.Result{}
+			}}
+			e := &env{
+				paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+				proj:  p,
+				pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+			}
+			var out, log bytes.Buffer
+			err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Containers: true}},
+				&out, &log, func(int) (bool, error) { return true, nil })
+			if name == "owned" {
+				if err != nil {
+					t.Fatalf("prune owned network: %v\n%s", err, log.String())
+				}
+				if deleteCalls != 1 {
+					t.Errorf("owned network delete calls = %d, want 1", deleteCalls)
+				}
+				if !strings.Contains(out.String(), "removed network "+containerName) {
+					t.Errorf("output lacks removed network:\n%s", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prune with foreign-labelled network: %v\n%s", err, log.String())
+			}
+			if deleteCalls != 0 {
+				t.Errorf("foreign network deleted %d times", deleteCalls)
+			}
+			if !strings.Contains(out.String(), "network labels are incomplete") || !strings.Contains(out.String(), "network") {
+				t.Errorf("plan output lacks incomplete-label keep:\n%s", out.String())
+			}
+			if strings.Contains(out.String(), "removed network "+containerName) {
+				t.Errorf("foreign network reported removed:\n%s", out.String())
+			}
+		})
+	}
+}
+
+// A failed container removal blocks its project's network removal: the
+// container may still exist, so prune keeps the network conservatively.
+func TestPruneKeepsNetworkOnContainerFailure(t *testing.T) {
+	const root = "/src/apple-net-fail"
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	containerName := project.ContainerName(p.ID, "default")
+	ctrLabels, _ := json.Marshal(labels.Container(p, "default", "ro", "img", ""))
+	netLabels, _ := json.Marshal(labels.Network(p, "default"))
+	netDelete := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: `[{"id":` + strconv.Quote(containerName) + `,"configuration":{"labels":` + string(ctrLabels) + `},"status":{"state":"exited"}}]`}
+		case args[0] == "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: delete failed"}
+		case args[0] == "volume" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: `[{"id":` + strconv.Quote(containerName) + `,"configuration":{"name":` + strconv.Quote(containerName) + `,"labels":` + string(netLabels) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		case args[0] == "network" && args[1] == "delete":
+			netDelete++
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		proj:  p,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	var out, log bytes.Buffer
+	err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Containers: true}},
+		&out, &log, func(int) (bool, error) { return true, nil })
+	if err == nil {
+		t.Fatalf("prune succeeded despite container removal failure\n%s", log.String())
+	}
+	if netDelete != 0 {
+		t.Errorf("network delete called %d times after failed container removal", netDelete)
+	}
+	if strings.Contains(out.String(), "removed network") {
+		t.Errorf("prune reported a network removal it did not do:\n%s", out.String())
+	}
+	if !strings.Contains(log.String(), "kept network") {
+		t.Errorf("log lacks kept network:\n%s", log.String())
+	}
+}
+
+func TestPruneNetworkListError(t *testing.T) {
+	const root = "/src/apple-net-err"
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Code: 1, Out: "Error: network list failed"}
+		case args[0] == "volume" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		}
+		return applecontainertest.Result{Out: "[]"}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		proj:  p,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.prune(context.Background(), PruneOptions{Kinds: prune.Kinds{Containers: true}},
+		&bytes.Buffer{}, &bytes.Buffer{}, func(int) (bool, error) { return true, nil })
+	if err == nil || !strings.Contains(err.Error(), "network list failed") {
+		t.Errorf("err = %v, want network list failure", err)
 	}
 }

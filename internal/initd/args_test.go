@@ -16,7 +16,7 @@ func TestParseArgs(t *testing.T) {
 		"--ro-bind=/p/.git", "--ro-bind-from=/run/asb-files/0:/p/.envrc",
 		"--ro-bind-from=/run/asb-files/1:/p/.mcp.json",
 		"--lock-ancestor=/p", "--ro-runtime=/p/.git",
-		"--hostname=asb-x",
+		"--hostname=asb-x", "--vmnet-gateway=192.168.64.1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +27,7 @@ func TestParseArgs(t *testing.T) {
 		RoBinds:       []string{"/p/.git"},
 		RoBindFrom:    []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}, {Src: "/run/asb-files/1", Dst: "/p/.mcp.json"}},
 		LockAncestors: []string{"/p"}, RoRuntime: []string{"/p/.git"},
-		Hostname: "asb-x",
+		Hostname: "asb-x", VmnetGateway: "192.168.64.1",
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("ParseArgs (-want +got):\n%s", diff)

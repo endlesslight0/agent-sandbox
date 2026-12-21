@@ -71,7 +71,7 @@ func newFlagSet(o *Options) *pflag.FlagSet {
 	fs.SetOutput(io.Discard)
 	fs.SortFlags = false
 	fs.StringVar(&o.Network, "network", "", "network mode")
-	fs.StringVar(&o.Profile, "net-profile", "", "DNS profile: pasta (Linux); vmnet (Apple container) is not supported yet")
+	fs.StringVar(&o.Profile, "net-profile", "", "DNS profile: pasta (Linux) or vmnet (Apple container)")
 	fs.DurationVar(&o.Idle, "idle", 0, "exit after this long without a session")
 	fs.IntVar(&o.UID, "uid", 0, "host uid the sessions run as")
 	fs.StringArrayVar(&o.AllowCIDRs, "allow-cidr", nil, "extra reachable CIDR")
@@ -82,6 +82,7 @@ func newFlagSet(o *Options) *pflag.FlagSet {
 	fs.StringArrayVar(&o.LockAncestors, "lock-ancestor", nil, "guest directory to make a mountpoint so a protected overlay's parent cannot be renamed")
 	fs.StringArrayVar(&o.RoRuntime, "ro-runtime", nil, "runtime read-only directory mount target to verify before the privilege drop")
 	fs.StringVar(&o.Hostname, "hostname", "", "guest hostname, set before the privilege drop (Apple container)")
+	fs.StringVar(&o.VmnetGateway, "vmnet-gateway", "", "gateway of the sandbox's Apple container network, its only DNS forwarder")
 	return fs
 }
 

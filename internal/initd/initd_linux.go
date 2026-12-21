@@ -234,7 +234,11 @@ func netInputs(o Options) (NetInputs, error) {
 	if err != nil {
 		return NetInputs{}, fmt.Errorf("reading interface addresses: %w", err)
 	}
-	in := NetInputs{Resolvers: ParseResolvConf(rc), OnLink: onLink}
+	in := NetInputs{Profile: o.Profile, Resolvers: ParseResolvConf(rc), OnLink: onLink}
+	if o.VmnetGateway != "" {
+		// Validate checked it; the rules fail closed if it is missing.
+		in.Gateway, _ = netip.ParseAddr(o.VmnetGateway)
+	}
 	for _, c := range o.AllowCIDRs {
 		p, err := config.ParseCIDR(c)
 		if err != nil {

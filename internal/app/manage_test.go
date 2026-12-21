@@ -17,6 +17,7 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/paths"
@@ -167,5 +168,247 @@ func TestDetectCaches(t *testing.T) {
 	}
 	if got := detectCaches(root); got != nil {
 		t.Errorf("detectCaches(dir package.json) = %q", got)
+	}
+}
+
+func containerListJSON(cs ...engine.Container) string {
+	rows := make([]map[string]any, 0, len(cs))
+	for _, c := range cs {
+		rows = append(rows, map[string]any{
+			"id":            c.ID,
+			"configuration": map[string]any{"labels": c.Labels},
+			"status":        map[string]any{"state": c.State},
+		})
+	}
+	b, _ := json.Marshal(rows)
+	return string(b)
+}
+
+// Stopping an Apple container sandbox removes its own network with the full
+// labels.Network expectation derived from the container labels.
+func TestStopContainerRemovesNetwork(t *testing.T) {
+	const name = "asb-p-default"
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	netLabels, _ := json.Marshal(labels.Network(proj, "default"))
+	c := engine.Container{
+		ID: name, Names: []string{name}, State: "running",
+		Labels: labels.Container(proj, "default", "ro", "img", ""),
+	}
+	deleteCalls := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: containerListJSON(c)}
+		case args[0] == "stop", args[0] == "delete":
+			return applecontainertest.Result{}
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":` + string(netLabels) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		case args[0] == "network" && args[1] == "delete":
+			deleteCalls++
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	if err := e.stopContainer(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if deleteCalls != 1 {
+		t.Errorf("network delete calls = %d, want 1", deleteCalls)
+	}
+}
+
+// A failed container removal must not touch the network while the container
+// may still exist.
+func TestStopContainerKeepsNetworkWhenRemoveFails(t *testing.T) {
+	const name = "asb-p-default"
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	c := engine.Container{
+		ID: name, Names: []string{name}, State: "running",
+		Labels: labels.Container(proj, "default", "ro", "img", ""),
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[0] {
+		case "list":
+			return applecontainertest.Result{Out: containerListJSON(c)}
+		case "stop":
+			return applecontainertest.Result{}
+		case "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: delete failed"}
+		case "network":
+			return applecontainertest.Result{Code: 1, Out: "network should not be touched"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.stopContainer(context.Background(), c)
+	if err == nil || !strings.Contains(err.Error(), "delete failed") {
+		t.Errorf("err = %v, want the delete error", err)
+	}
+	if calls := f.CallsWith("network"); len(calls) != 0 {
+		t.Errorf("network touched while container remained: %q", calls)
+	}
+}
+
+// Stopping removes a sandbox's network only when the network carries the
+// container's complete labels.Network expectation.
+func TestStopContainerRefusesForeignOrIncompleteNetworkLabels(t *testing.T) {
+	const name = "asb-p-default"
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	foreign := labels.Network(project.Project{Root: "/src/other", ID: "other-99999999"}, "default")
+	foreignJSON, _ := json.Marshal(foreign)
+	for caseName, tc := range map[string]struct {
+		networkJSON string
+		container   engine.Container
+	}{
+		"foreign network": {
+			networkJSON: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":` + string(foreignJSON) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`,
+			container: engine.Container{
+				ID: name, Names: []string{name}, State: "running",
+				Labels: labels.Container(proj, "default", "ro", "img", ""),
+			},
+		},
+		"incomplete container labels": {
+			container: engine.Container{
+				ID: name, Names: []string{name}, State: "running",
+				Labels: map[string]string{labels.Managed: labels.ManagedValue},
+			},
+		},
+	} {
+		t.Run(caseName, func(t *testing.T) {
+			deleteCalls := 0
+			f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+				switch {
+				case args[0] == "list":
+					return applecontainertest.Result{Out: containerListJSON(tc.container)}
+				case args[0] == "stop", args[0] == "delete":
+					return applecontainertest.Result{}
+				case args[0] == "network" && args[1] == "inspect":
+					return applecontainertest.Result{Out: tc.networkJSON}
+				case args[0] == "network" && args[1] == "delete":
+					deleteCalls++
+					return applecontainertest.Result{}
+				}
+				return applecontainertest.Result{}
+			}}
+			e := &env{
+				paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+				pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+			}
+			err := e.stopContainer(context.Background(), tc.container)
+			if err == nil || !strings.Contains(err.Error(), "labels") {
+				t.Errorf("err = %v, want labels refusal", err)
+			}
+			if deleteCalls != 0 {
+				t.Errorf("network deleted %d times", deleteCalls)
+			}
+		})
+	}
+}
+
+// A container without a name cannot identify its network; stop refuses
+// rather than silently leaking it.
+func TestStopContainerRefusesNamelessContainer(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: "should not be called"}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.stopContainer(context.Background(), engine.Container{ID: "c1"})
+	if err == nil || !strings.Contains(err.Error(), "no name") {
+		t.Errorf("err = %v, want nameless refusal", err)
+	}
+	if calls := f.Calls(); len(calls) != 0 {
+		t.Errorf("engine called for nameless container: %q", calls)
+	}
+}
+
+// An already-stopped container is removed without calling Stop, and its
+// network goes with it.
+func TestStopContainerSkipsStopForStoppedContainer(t *testing.T) {
+	const name = "asb-p-default"
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	c := engine.Container{
+		ID: name, Names: []string{name}, State: "stopped",
+		Labels: labels.Container(proj, "default", "ro", "img", ""),
+	}
+	netLabels, _ := json.Marshal(labels.Network(proj, "default"))
+	stopCalls, deleteCalls, netDeletes := 0, 0, 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: containerListJSON(c)}
+		case args[0] == "stop":
+			stopCalls++
+			return applecontainertest.Result{}
+		case args[0] == "delete":
+			deleteCalls++
+			return applecontainertest.Result{}
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":` + string(netLabels) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		case args[0] == "network" && args[1] == "delete":
+			netDeletes++
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	if err := e.stopContainer(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if stopCalls != 0 || deleteCalls != 1 || netDeletes != 1 {
+		t.Errorf("calls: stop=%d delete=%d network delete=%d; want 0, 1, 1", stopCalls, deleteCalls, netDeletes)
+	}
+}
+
+// If the container disappeared before the lock was taken, stop removes its
+// network without touching a container that no longer exists.
+func TestStopContainerRemovesNetworkWhenContainerGone(t *testing.T) {
+	const name = "asb-p-default"
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	c := engine.Container{
+		ID: name, Names: []string{name}, State: "running",
+		Labels: labels.Container(proj, "default", "ro", "img", ""),
+	}
+	netLabels, _ := json.Marshal(labels.Network(proj, "default"))
+	netDeletes := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":` + string(netLabels) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		case args[0] == "network" && args[1] == "delete":
+			netDeletes++
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	if err := e.stopContainer(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	if calls := f.CallsWith("stop"); len(calls) != 0 {
+		t.Errorf("stop called for gone container: %q", calls)
+	}
+	if calls := f.CallsWith("delete"); len(calls) != 0 {
+		t.Errorf("delete called for gone container: %q", calls)
+	}
+	if netDeletes != 1 {
+		t.Errorf("network delete calls = %d, want 1", netDeletes)
 	}
 }

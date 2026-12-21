@@ -16,6 +16,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
@@ -182,10 +183,107 @@ func Stop(ctx context.Context, name string, all bool, out io.Writer) error {
 }
 
 func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
-	if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
+	if len(c.Names) == 0 || c.Names[0] == "" {
+		return fmt.Errorf("container %s has no name; refusing to stop it without serializing with its start", c.ID)
+	}
+	name := c.Names[0]
+	// Serialize with a concurrent start of the same sandbox: run holds this
+	// lock from its network ensure through the container start, so stop
+	// cannot tear down what is being started. The wait honours the
+	// command's context, so Ctrl-C/SIGTERM ends it instead of blocking.
+	unlock, err := flock.LockContext(ctx, filepath.Join(e.paths.RuntimeDir, name+".lock"))
+	if err != nil {
 		return err
 	}
-	return e.pm.Remove(ctx, c.ID)
+	defer unlock()
+	// The caller listed before the lock: a concurrent start may have
+	// replaced the container since, and acting on the stale ID could remove
+	// a fresh container the listing called stopped.
+	cur, cerr := e.currentContainer(ctx, c)
+	if cerr != nil {
+		// Presence is unknown: never touch the network.
+		return cerr
+	}
+	if cur != nil {
+		c = *cur
+	} else {
+		c = engine.Container{Names: []string{name}, Labels: c.Labels}
+	}
+	var errs []error
+	if c.ID != "" && c.State == "running" {
+		if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	gone := c.ID == ""
+	if !gone {
+		if err := e.pm.Remove(ctx, c.ID); err != nil {
+			errs = append(errs, err)
+			present, perr := e.containerPresent(ctx, c.ID, name)
+			if perr != nil {
+				errs = append(errs, perr)
+			} else {
+				gone = !present
+			}
+		} else {
+			gone = true
+		}
+	}
+	// The network is Apple container's, the sandbox's own, named after it,
+	// and is removed only when the container is actually gone.
+	if gone {
+		if err := e.pm.NetworkRemove(ctx, name, containerNetworkLabels(c)); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// currentContainer returns the container that now carries c's ID or name,
+// or nil when it is gone. It runs under the caller's sandbox lock, so the
+// answer cannot change while stop acts on it.
+func (e *env) currentContainer(ctx context.Context, c engine.Container) (*engine.Container, error) {
+	name := ""
+	if len(c.Names) > 0 {
+		name = c.Names[0]
+	}
+	filter := map[string]string{}
+	if c.Labels[labels.ProjectID] != "" && c.Labels[labels.Name] != "" {
+		filter = labels.Lookup(c.Labels[labels.ProjectID], c.Labels[labels.Name])
+	}
+	cs, err := e.pm.ListContainers(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	for i := range cs {
+		if cs[i].ID == c.ID || (name != "" && len(cs[i].Names) > 0 && cs[i].Names[0] == name) {
+			return &cs[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// containerPresent reports whether a container with id or name still exists.
+func (e *env) containerPresent(ctx context.Context, id, name string) (bool, error) {
+	cs, err := e.pm.ListContainers(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cs {
+		if c.ID == id || c.ID == name || slices.Contains(c.Names, id) || slices.Contains(c.Names, name) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// containerNetworkLabels returns the full labels.Network expectation for the
+// network named after c. Missing container labels stay empty so NetworkRemove
+// refuses to delete a network whose ownership cannot be proven.
+func containerNetworkLabels(c engine.Container) map[string]string {
+	return labels.Network(
+		project.Project{Root: c.Labels[labels.Project], ID: c.Labels[labels.ProjectID]},
+		c.Labels[labels.Name])
 }
 
 // WorktreeList shows this project's sandbox worktrees (spec 5.3).

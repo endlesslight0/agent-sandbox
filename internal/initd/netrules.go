@@ -43,6 +43,13 @@ const (
 
 // NetInputs are what _init reads from the container before building rules.
 type NetInputs struct {
+	// Profile selects the DNS forwarder: "" or "pasta" on Linux (169.254/16),
+	// "vmnet" on macOS (Gateway).
+	Profile string
+	// Gateway is the vmnet profile's DNS forwarder: the gateway (the Mac) of
+	// the sandbox's own Apple container network, passed by the host
+	// (--vmnet-gateway). Unused by other profiles.
+	Gateway    netip.Addr
 	Resolvers  []netip.Addr   // nameservers from /etc/resolv.conf
 	OnLink     []netip.Prefix // prefixes of every interface except lo
 	AllowCIDRs []netip.Prefix // allow_cidrs
@@ -115,14 +122,9 @@ func mustPrefixes(ss ...string) []netip.Prefix {
 // lo, NDP, DNS to pasta's resolver, allow_cidrs, then reject the private
 // set, the on-link prefixes and the host's own addresses and prefixes. The chain policy accepts everything else.
 func RestrictedRules(in NetInputs) ([]Rule, error) {
-	var dns []netip.Addr
-	for _, r := range in.Resolvers {
-		if r.Is4() && pastaDNS.Contains(r) && !slices.Contains(dns, r) {
-			dns = append(dns, r)
-		}
-	}
-	if len(dns) == 0 {
-		return nil, fmt.Errorf("no link-local nameserver (pasta's DNS forwarder) in resolv.conf among %v", in.Resolvers)
+	dns, err := dnsForwarders(in)
+	if err != nil {
+		return nil, err
 	}
 
 	rules := []Rule{{OIF: "lo", Verdict: Accept}}
@@ -150,6 +152,41 @@ func RestrictedRules(in NetInputs) ([]Rule, error) {
 		rules = append(rules, Rule{Dst: p, Verdict: Reject})
 	}
 	return rules, nil
+}
+
+// dnsForwarders selects the nameservers whose port 53 is reachable. It fails
+// closed: no forwarder means no rules, and no session.
+func dnsForwarders(in NetInputs) ([]netip.Addr, error) {
+	var dns []netip.Addr
+	switch in.Profile {
+	case "", "pasta":
+		for _, r := range in.Resolvers {
+			if r.Is4() && pastaDNS.Contains(r) && !slices.Contains(dns, r) {
+				dns = append(dns, r)
+			}
+		}
+		if len(dns) == 0 {
+			return nil, fmt.Errorf("no link-local nameserver (pasta's DNS forwarder) in resolv.conf among %v", in.Resolvers)
+		}
+	case "vmnet":
+		// The gateway of the sandbox's own network is the Mac and the DNS
+		// forwarder. Only port 53 to it is accepted before the private-range
+		// rejects, which also cover the rest of the network.
+		if !in.Gateway.IsValid() || !in.Gateway.Is4() {
+			return nil, fmt.Errorf("the vmnet profile needs the network's IPv4 gateway, got %v", in.Gateway)
+		}
+		for _, r := range in.Resolvers {
+			if r == in.Gateway && !slices.Contains(dns, r) {
+				dns = append(dns, r)
+			}
+		}
+		if len(dns) == 0 {
+			return nil, fmt.Errorf("no vmnet gateway nameserver (%s) in resolv.conf among %v", in.Gateway, in.Resolvers)
+		}
+	default:
+		return nil, fmt.Errorf("unknown network profile %q", in.Profile)
+	}
+	return dns, nil
 }
 
 // AllowlistRules builds the allowlist-mode rules (spec 4.4): loopback and
@@ -195,6 +232,7 @@ func normalize(p netip.Prefix) netip.Prefix {
 	return p.Masked()
 }
 
+// prefixMask returns a byte mask with the first bits bits set.
 func prefixMask(bits, n int) []byte {
 	m := make([]byte, n)
 	for i := range m {

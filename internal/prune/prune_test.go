@@ -2,10 +2,12 @@ package prune
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
@@ -226,5 +228,147 @@ func TestMakeIgnoresMismatchedRoot(t *testing.T) {
 	p := Make(inv, Options{Kinds: Kinds{Volumes: true}, Scope: ScopeOrphaned, Exists: exists})
 	if len(p.Remove) != 0 || len(p.Unknown) != 1 {
 		t.Errorf("plan = %+v", p)
+	}
+}
+func net(root, name string) engine.Network {
+	p := project.Project{Root: root, ID: project.ComputeID(root)}
+	return engine.Network{Name: "asb-" + p.ID + "-" + name, Labels: labels.Network(p, name)}
+}
+
+// Apple container sandboxes each have a network named after the container.
+// It goes with its container, after it; one left without a container (a
+// crash between the two removals) goes too. A container that stays keeps
+// its network, without listing it.
+func TestMakeNetworks(t *testing.T) {
+	inv := inventory()
+	inv.Networks = []engine.Network{
+		net(liveRoot, "default"), net(liveRoot, "dev"), net(liveRoot, "old"),
+		net(goneRoot, "default"),
+		{Name: "someone-else", Labels: map[string]string{"x": "y"}},
+	}
+	for _, tc := range []struct {
+		name   string
+		opts   Options
+		remove []string
+		keep   []string
+	}{
+		{
+			name:   "project: running sandbox keeps its network",
+			opts:   Options{Containers: true, ProjectID: live},
+			remove: []string{"container asb-" + live + "-dev", "network asb-" + live + "-dev", "network asb-" + live + "-old"},
+			keep:   []string{"container asb-" + live + "-default: running; --force stops it, ending its sessions"},
+		},
+		{
+			name: "project forced",
+			opts: Options{Containers: true, ProjectID: live, Force: true},
+			remove: []string{
+				"container asb-" + live + "-default [stop]", "container asb-" + live + "-dev",
+				"network asb-" + live + "-default", "network asb-" + live + "-dev", "network asb-" + live + "-old",
+			},
+		},
+		{
+			name:   "orphaned",
+			opts:   Options{Containers: true, Scope: ScopeOrphaned},
+			remove: []string{"container asb-" + gone + "-default", "network asb-" + gone + "-default"},
+		},
+		{
+			name:   "volumes only: networks untouched",
+			opts:   Options{Volumes: true, Scope: ScopeOrphaned},
+			remove: []string{},
+			keep: []string{
+				"volume asb-" + gone + "-go-mod: a sandbox of this project still exists; prune containers too",
+				"volume asb-" + gone + "-home: a sandbox of this project still exists; prune containers too",
+			},
+		},
+	} {
+		tc.opts.Exists = exists
+		p := Make(inv, tc.opts)
+		if diff := cmp.Diff(tc.remove, render(p.Remove)); diff != "" {
+			t.Errorf("%s: remove (-want +got):\n%s", tc.name, diff)
+		}
+		if diff := cmp.Diff(append([]string{}, tc.keep...), render(p.Keep)); diff != "" {
+			t.Errorf("%s: keep (-want +got):\n%s", tc.name, diff)
+		}
+	}
+}
+
+// Every Network removal item carries the complete expected labels.Network set
+// for its project root and sandbox name; a network with incomplete ownership
+// metadata is kept rather than deleted.
+func TestMakeNetworkLabelsAndUnknownRoot(t *testing.T) {
+	inv := inventory()
+	inv.Networks = []engine.Network{net(liveRoot, "default")}
+	p := Make(inv, Options{Containers: true, ProjectID: live, Force: true})
+	found := false
+	for _, it := range p.Remove {
+		if it.Kind != Network {
+			continue
+		}
+		found = true
+		want := labels.Network(project.Project{Root: liveRoot, ID: live}, "default")
+		if diff := cmp.Diff(want, it.NetworkLabels); diff != "" {
+			t.Errorf("network NetworkLabels (-want +got):\n%s", diff)
+		}
+	}
+	if !found {
+		t.Fatal("owned network not selected for removal")
+	}
+
+	// A network whose project root is unknown (only managed + ID + name) is
+	// kept conservatively under --all-projects: NetworkRemove could not prove
+	// ownership without the root label.
+	bad := engine.Network{Name: "asb-" + live + "-default", Labels: map[string]string{
+		labels.Managed: labels.ManagedValue, labels.ProjectID: live, labels.Name: "default",
+	}}
+	plan := Make(Inventory{Networks: []engine.Network{bad}}, Options{
+		Containers: true, Scope: ScopeAll,
+	})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 1 || !strings.Contains(plan.Keep[0].Reason, "incomplete") {
+		t.Errorf("unknown-root network plan = remove %+v keep %+v", plan.Remove, plan.Keep)
+	}
+
+	// A name/label mismatch is kept too.
+	wrongName := net(liveRoot, "other")
+	wrongName.Name = "asb-" + live + "-default"
+	plan = Make(Inventory{Networks: []engine.Network{wrongName}}, Options{
+		Containers: true, Scope: ScopeAll,
+	})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 1 || !strings.Contains(plan.Keep[0].Reason, "incomplete") {
+		t.Errorf("mismatched network name plan = remove %+v keep %+v", plan.Remove, plan.Keep)
+	}
+
+	// The network's own labels must carry the complete labels.Network set
+	// matching the root supplied by another object (here a container): a
+	// missing managed label, missing project root or foreign root is kept.
+	for name, netLabels := range map[string]map[string]string{
+		"missing managed": {labels.Project: liveRoot, labels.ProjectID: live, labels.Name: "default"},
+		"missing project": {labels.Managed: labels.ManagedValue, labels.ProjectID: live, labels.Name: "default"},
+		"foreign project": {
+			labels.Managed: labels.ManagedValue, labels.Project: "/src/other",
+			labels.ProjectID: live, labels.Name: "default",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv := inventory()
+			inv.Networks = []engine.Network{{
+				Name:   "asb-" + live + "-default",
+				Labels: netLabels,
+			}}
+			plan := Make(inv, Options{Containers: true, ProjectID: live, Force: true})
+			for _, it := range plan.Remove {
+				if it.Kind == Network {
+					t.Errorf("planned network removal with incomplete own labels: %+v", it)
+				}
+			}
+			found := false
+			for _, it := range plan.Keep {
+				if it.Kind == Network && strings.Contains(it.Reason, "incomplete") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("network not kept with incomplete-label reason: keep %+v", plan.Keep)
+			}
+		})
 	}
 }

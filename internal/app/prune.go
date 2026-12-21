@@ -110,15 +110,27 @@ func (e *env) prune(ctx context.Context, o PruneOptions, out, log io.Writer, con
 		now[itemKey(it)] = it
 	}
 	failed := 0
+	blocked := map[string]bool{} // project ID -> a container may still remain
 	for _, listed := range plan.Remove {
 		it, ok := now[itemKey(listed)]
 		if !ok {
 			fmt.Fprintf(log, "agent-sandbox: kept %s %s: it changed since it was listed\n", listed.Kind, listed.Name)
 			continue
 		}
+		if blocked[it.ProjectID] && it.Kind == prune.Network {
+			fmt.Fprintf(log, "agent-sandbox: kept %s %s: a container of this project could not be removed\n", it.Kind, it.Name)
+			continue
+		}
 		if err := e.pruneItem(ctx, it); err != nil {
 			fmt.Fprintf(log, "agent-sandbox: could not remove %s %s: %v\n", it.Kind, it.Name, err)
 			failed++
+			if it.Kind == prune.Container {
+				// Any failed container removal blocks its project's
+				// network even if the container no longer appears in the
+				// listing: the removal may have partially succeeded and the
+				// network is kept conservatively.
+				blocked[it.ProjectID] = true
+			}
 			continue
 		}
 		fmt.Fprintf(out, "removed %s %s\n", it.Kind, it.Name)
@@ -137,6 +149,9 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 		return inv, err
 	}
 	if inv.Volumes, err = e.pm.ListVolumes(ctx, labels.Owned()); err != nil {
+		return inv, err
+	}
+	if inv.Networks, err = e.pm.ListNetworks(ctx, labels.Owned()); err != nil {
 		return inv, err
 	}
 	if inv.Images, err = e.pm.ListImages(ctx); err != nil {
@@ -190,6 +205,8 @@ func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 			}
 		}
 		return e.pm.Remove(ctx, it.Ref)
+	case prune.Network:
+		return e.pm.NetworkRemove(ctx, it.Ref, it.NetworkLabels)
 	case prune.Volume:
 		return e.pm.VolumeRemoveUnused(ctx, it.Ref)
 	case prune.Image:
