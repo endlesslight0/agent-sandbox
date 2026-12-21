@@ -43,6 +43,19 @@ var CachePresets = map[string][]CacheVolume{
 	"pip": {{Suffix: "pip", Dst: "/cache/pip", EnvVar: "PIP_CACHE_DIR"}},
 }
 
+// VolumeSuffixes returns home plus every cache volume suffix, sorted. It is
+// the set of directory names under a project's host volume store.
+func VolumeSuffixes() []string {
+	out := []string{"home"}
+	for _, vols := range CachePresets {
+		for _, v := range vols {
+			out = append(out, v.Suffix)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 var (
 	envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	memoryRE = regexp.MustCompile(`^[0-9]+[bkmgBKMG]?$`)
