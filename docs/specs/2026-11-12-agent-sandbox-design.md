@@ -134,7 +134,15 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
    - exited (idle exit, `_init` failure, crash): if its exit code is non-zero, print its `podman logs`; remove it and
      continue as if absent;
    - absent: ensure the project volumes exist (section 3.5), `podman run` (section 4.1), then wait for ready
-     (section 4.2).
+     (section 4.2). Right before `podman run`, still under the lock and with no container of this sandbox left, step
+     3 and the deny-list and worktree admin checks (sections 5.2, 5.3) run again and the mount plan is rebuilt from
+     them. The first pass ran while the old sandbox's agent may still have been running (a `--replace`, or a
+     sandbox that went idle since), and those `lstat` checks could have been raced: a file swapped for a symlink
+     after the check would be bind-mounted, exposing its target. The first pass therefore creates nothing on the
+     host: missing `core.hooksPath` directories and git config include files are only created in the second pass.
+     Step 6 is also serialized per project by `flock` on
+     `$XDG_RUNTIME_DIR/agent-sandbox/project-<project-id>.lock`, including the retry below, so no new sandbox of the
+     project can start between the `--gc` symlink check and `git gc`.
 7. Release the lock. `podman exec` the command (section 4.3).
 8. After the exec returns, run the post-session scan (section 7) and exit with the command's exit code.
 
@@ -542,13 +550,33 @@ the host commit (which in `ro` mode is where commits happen), and `mise`/editors
 project root, as git does), not just the effective one: over-approximating is the safe side. A configured hooks
 directory that does not exist yet is created empty on the host, so it can be overlaid: host git runs whatever would
 appear there. Every `include.path` and `includeIf.*.path` target from any level that resolves inside the project
-is added as well, unless an entry already covers it: host git reads those files, so a writable one could set
-`core.fsmonitor`, `core.pager` or an alias that runs on the host. A missing include target is created empty for the
-same reason.
+is added as well, unless an entry covers it (an existing one, or a missing one that creating the target
+materializes): host git reads those files, so a writable one could
+set `core.fsmonitor`, `core.pager` or an alias that runs on the host. A missing include target is created empty for
+the same reason, including one under a missing deny-list entry: creating it also creates that entry, whose overlay
+then covers the include (which is therefore not mounted a second time). An include target under an existing covering
+entry is not created: the overlay already blocks it. Every include target, covered or not, is subject to the symlink
+rule below, since the overlay of a covering entry would follow a symlink beneath it. A relative include in an
+included file resolves against that file's path as written, up to its last slash, as git does.
+
+"Resolves inside the project" is checked by walking the path one component at a time, as the kernel does, and
+never cleaning it first: `tools/../hooks` is not `hooks` once `tools` is a symlink. Relative values and `~/` are
+joined without cleaning too. Outside the project the walk follows every symlink, so an absolute path through a
+link, or a `~/` path under a symlinked `$HOME` (`/home -> /var/home`), still reaches the project, and host git
+follows the link. Inside the project nothing is followed and the rest of the path is kept as written, so an
+in-project symlink on the way (`tools/hooks` with `tools -> /elsewhere`, written as is, via a symlinked `$HOME`, or via
+an outside link to `tools`) is refused by the symlink rule below. The agent could retarget that symlink, so it must
+not be dropped as "outside". A `..` inside the project is resolved only where the agent cannot redirect it: at the
+project root, whose parent lies outside, and right after `<root>/.git` when that is a real directory (always overlaid
+read-only, and a mount point, so the agent can neither change nor replace it; this covers `include.path =
+../.gitconfig` in `.git/config`). Any other `..` below the root refuses the run: the agent could replace the component
+before it with a symlink, and host git would follow it to a path nothing protects.
 
 A deny-list path reached through a symlink (the path itself or a parent) is refused and the sandbox does not start.
-A bind mount follows symlinks, so overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside the
-sandbox, and the symlink itself could not be protected.
+Each component is checked with `lstat`, so a symlinked parent is refused even when its target does not exist: the
+agent could create the target later. A bind mount follows symlinks, so overlaying `.envrc -> ~/.ssh/id_ed25519` would
+expose the target inside the sandbox, and the symlink itself could not be protected. Deny-list entries are
+project-relative: an absolute or `..` entry is refused.
 
 `readonly` from the config extends the list. Paths that do not exist are skipped. This is a known gap: the agent can
 create them, and newly created files are not protected. The post-session scan (section 7) reports any deny-list path
@@ -568,11 +596,20 @@ that exists but was not overlaid, so creation is at least detected. Document the
    symlinks the agent committed, so an entry whose destination is or lies under a symlink in the checkout is refused
    with a warning, and all writes go through an `os.Root` at the worktree.
 3. If the main config has `extensions.worktreeConfig=true`, create an empty `.git/worktrees/<name>/config.worktree`
-   so it can be overlaid read-only.
+   so it can be overlaid read-only. It is created with `O_EXCL|O_NOFOLLOW`, so it is never created through a symlink.
 
 Worktree mode needs the main checkout: `<root>/.git` must be a directory. Creation runs under a per-sandbox lock so
 parallel invocations do not race on `git worktree add`. The admin dir is taken from the worktree's `.git` file and
 must lie directly under `<root>/.git/worktrees/`.
+
+The admin dir is writable in the sandbox (see the table below), and host git reads its files, which are also
+bind-mount sources. These must be regular files, not symlinks (checked with `lstat`): the worktree's `.git` file,
+`commondir`, `gitdir` and, if present, `config.worktree`. The admin dir must be a directory and neither be nor lie
+under a symlink. A bind mount follows symlinks, so a `config.worktree -> ~/.ssh/id_ed25519` the agent planted would
+otherwise expose its target in the next container. The check runs before host git touches an existing worktree, and
+again before mounting. A failure refuses the run. Before git, a missing admin dir or file is left to the registration
+check below, which suggests `git worktree prune`, but every admin file that exists is still checked, so deleting one
+does not skip the others; the check after git requires them.
 
 If the worktree directory exists but git does not know it, or the reverse: error, suggest `git worktree prune`, and
 never delete anything.
@@ -609,7 +646,12 @@ config is not used: the run fails and asks to stop the sandbox first.
 **Fails cleanly:** `git stash` (shared `refs/stash`), tags, branches outside `asb/`, submodule operations, repack/gc.
 
 **Residual risk** (document it): the agent can overwrite or delete loose objects the host has not packed yet. A
-`--gc` flag runs `git gc` on the host before starting, which shrinks this window to zero.
+`--gc` flag runs `git gc` on the host before starting, which shrinks this window to zero. It runs after the admin
+check above, in the second pass once any old container of this sandbox is stopped (and a reused running sandbox is
+refused instead), and is refused while any sandbox of the project is running or if anything under
+`<root>/.git/worktrees/` is a symlink: gc reads and rewrites files in every worktree's admin dir (reflogs, through
+lock files that follow symlinks), and each sandbox's agent can write its own. Taking a project-wide start lock around
+the check and gc keeps a new sandbox from starting in between.
 
 **Review:** branch `asb/<name>` is visible on the host immediately, and `git worktree list` shows the worktree.
 
@@ -705,7 +747,12 @@ internal/hostgit     # hardened host git runner, .git/config parser (hooksPath, 
 - project root discovery (a `.git` dir, a `.git` file, none), ID hashing, cwd mapping;
 - config merging, validation and mount-source refusal (including symlink tricks, ancestors of the project root and
   data dir, `$XDG_RUNTIME_DIR`, rw dotfiles under `$HOME`), reserved `env` keys;
-- `.git/config` parsing: `core.hooksPath` (relative, absolute, via `[include]`), include targets inside the project, `extensions.refStorage`;
+- `.git/config` parsing: `core.hooksPath` (relative, absolute, via `[include]`, through a symlink or a symlinked
+  `$HOME`, an in-project symlink reached through either, `..` at the root, after `.git`, below the root, or after an
+  outside symlink), include targets inside the project,
+  `extensions.refStorage`;
+- deny-list resolution: absolute and `..` entries, a symlink at any component (including a dangling one);
+- worktree admin files: a symlinked `.git` file, admin dir, `commondir`, `gitdir` or `config.worktree` is refused;
 - trust hashing (order, mode and content sensitivity) and the snapshot diff;
 - mount plans: golden files of the full `podman run` argv for ro and worktree mode, for each network mode;
 - nftables rulesets: golden per mode, including `allow_cidrs`, on-link prefixes (IPv4 and global IPv6), resolver
@@ -729,7 +776,10 @@ each escape attempt must fail.
 - write to `.git/hooks/x`, `.git/config`, `.claude/settings.json`, `.agent-sandbox/config.toml`;
 - worktree mode: update `refs/heads/main`, write `objects/info/alternates` (in a repo that had no `objects/info/`
   before), edit `worktrees/<name>/commondir`, edit the worktree `.git` file; a commit on `asb/<name>` succeeds and is
-  visible on the host; a reftable repo is refused;
+  visible on the host; a reftable repo is refused; a `config.worktree` symlink planted in the admin dir refuses the
+  next run instead of exposing its target;
+- a `core.hooksPath` that reaches the project through a symlink is protected; a deny-list path under a dangling
+  symlinked parent refuses the run;
 - an `_init` failure leaves logs that the wrapper prints;
 - `sudo` and setuid binaries do not raise privileges;
 - the idle timeout removes the container; 5 parallel invocations produce exactly one container;

@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"golang.org/x/term"
 
@@ -93,28 +92,22 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		return 1, err
 	}
 
-	// The mounted tree: the project root, or the sandbox's worktree.
-	tree := proj.Root
-	gitDir, _, _, err := hostgit.GitDirs(proj.Root)
-	if err != nil {
-		return 1, err
-	}
-	var gitMount *mounts.GitMount
-	var gitEnv []string
-	if cfg.Git == "worktree" {
-		wt, err := e.ensureWorktree(ctx, o, cfg)
-		if err != nil {
+	// The mounted tree and its checked deny-list, and the run input built
+	// from them. They are computed here, to compare with a running sandbox,
+	// and again by sb.Replan right before podman run, once no container of
+	// this sandbox runs: the agent of a replaced sandbox could otherwise race
+	// these Lstat checks (spec 2.4). Except when it creates a fresh
+	// worktree, this first pass must not create host files: its checks can
+	// run while an old (or reused) sandbox's agent is still active.
+	gcDone := !o.GC || cfg.Git != "worktree"
+	if o.GC && cfg.Git == "worktree" {
+		if err := e.refuseGCWhileRunning(ctx); err != nil {
 			return 1, err
 		}
-		tree, gitDir = wt.Path, wt.GitDir
-		gitMount = &mounts.GitMount{GitDir: wt.GitDir, AdminDir: wt.AdminDir, ConfigWorktree: wt.ConfigWorktree}
-		gitEnv = sandbox.GitSessionEnv(o.Name, cfg.GitUserName, cfg.GitUserEmail)
 	}
-	deny, err := e.denyList(cfg, tree)
-	if err != nil {
-		return 1, err
-	}
-	denyPresent, err := mounts.ResolveDeny(tree, deny)
+	first := o
+	first.GC = false
+	t, err := e.checkTree(ctx, first, cfg, false)
 	if err != nil {
 		return 1, err
 	}
@@ -134,10 +127,6 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("staging the agent-sandbox binary: %w", err)
 	}
-	plan, err := mounts.Build(mounts.Input{Root: tree, Deny: denyPresent, Worktree: gitMount, ID: proj.ID, Home: p.Home, Binary: binPath, Config: cfg})
-	if err != nil {
-		return 1, err
-	}
 
 	// The host's own addresses, blocked inside the sandbox (spec 4.4): pasta
 	// connects from the host, so they would reach host services.
@@ -150,34 +139,51 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if hasSecrets {
 		envFile = p.SecretsFile()
 	}
-	runIn := sandbox.RunInput{
-		Container: container,
-		Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
-		Hostname:  project.Hostname(proj.Root),
-		Resources: cfg.Resources,
-		Mounts:    plan.Mounts,
-		EnvFile:   envFile,
-		Image:     im.tag,
-		Command:   sandbox.InitCommand(cfg, os.Getuid(), hostAddrs),
+	var plan mounts.Plan
+	var runIn sandbox.RunInput
+	assemble := func() error {
+		var err error
+		plan, err = mounts.Build(mounts.Input{Root: t.tree, Deny: t.denyPresent, Worktree: t.gitMount, ID: proj.ID, Home: p.Home, Binary: binPath, Config: cfg})
+		if err != nil {
+			return err
+		}
+		runIn = sandbox.RunInput{
+			Container: container,
+			Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
+			Hostname:  project.Hostname(proj.Root),
+			Resources: cfg.Resources,
+			Mounts:    plan.Mounts,
+			EnvFile:   envFile,
+			Image:     im.tag,
+			Command:   sandbox.InitCommand(cfg, os.Getuid(), hostAddrs),
+		}
+		return nil
 	}
-	runArgv := sandbox.RunArgs(runIn)
-
-	command := o.Cmd
-	if len(command) == 0 {
-		command = cfg.Command
+	if err := assemble(); err != nil {
+		return 1, err
 	}
-	if len(command) == 0 {
-		command = []string{"bash", "-l"}
+	replan := func(ctx context.Context) ([]string, string, error) {
+		pass := o
+		pass.GC = false
+		if !gcDone {
+			if err := e.refuseGCWhileRunning(ctx); err != nil {
+				return nil, "", err
+			}
+			pass.GC = true
+		}
+		checked, err := e.checkTree(ctx, pass, cfg, true)
+		if err != nil {
+			return nil, "", err
+		}
+		if pass.GC {
+			gcDone = true
+		}
+		t = checked
+		if err := assemble(); err != nil {
+			return nil, "", err
+		}
+		return sandbox.RunArgs(runIn), sandbox.ConfigHash(runIn), nil
 	}
-	execArgv := sandbox.ExecArgs(sandbox.ExecInput{
-		Container: container,
-		UID:       os.Getuid(),
-		GID:       os.Getgid(),
-		Workdir:   workdir(e.cwd, proj.Root, tree),
-		TTY:       term.IsTerminal(int(os.Stdin.Fd())),
-		Env:       sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, gitEnv)),
-		Cmd:       command,
-	})
 
 	sb := &sandbox.Sandbox{
 		Engine:       e.pm,
@@ -185,9 +191,10 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		Log:          os.Stderr,
 		Container:    container,
 		Lookup:       labels.Lookup(proj.ID, o.Name),
-		RunArgv:      runArgv,
+		RunArgv:      sandbox.RunArgs(runIn),
 		LockDir:      p.RuntimeDir,
 		PruneLock:    p.PruneLock(),
+		ProjectLock:  filepath.Join(p.RuntimeDir, "project-"+proj.ID+".lock"),
 		Volumes:      plan.Volumes,
 		VolumeLabels: labels.Volume(proj),
 		VolumeImage:  im.base,
@@ -201,45 +208,116 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		GitOverride:  o.Git != "",
 		ConfigHash:   sandbox.ConfigHash(runIn),
 		Replace:      o.Replace,
+		Replan:       replan,
 	}
 	if err := sb.Ensure(ctx); err != nil {
 		return 1, err
 	}
 	releasePrune()
+	if o.GC && !gcDone {
+		return 1, fmt.Errorf("refusing --gc: sandbox %s is already running; stop it first", container)
+	}
+
+	// After Ensure: Replan may have rebuilt the plan.
+	command := o.Cmd
+	if len(command) == 0 {
+		command = cfg.Command
+	}
+	if len(command) == 0 {
+		command = []string{"bash", "-l"}
+	}
+	execArgv := sandbox.ExecArgs(sandbox.ExecInput{
+		Container: container,
+		UID:       os.Getuid(),
+		GID:       os.Getgid(),
+		Workdir:   workdir(e.cwd, proj.Root, t.tree),
+		TTY:       term.IsTerminal(int(os.Stdin.Fd())),
+		Env:       sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, t.gitEnv)),
+		Cmd:       command,
+	})
 	code, err := sb.Exec(ctx, execArgv)
 	if err != nil {
 		return code, err
 	}
 	e.postScan(ctx, container, scan.Input{
-		Root:       tree,
+		Root:       t.tree,
 		RootHadGit: proj.HasGit,
-		GitDir:     gitDir,
-		Deny:       deny,
+		GitDir:     t.gitDir,
+		Deny:       t.deny,
 	}, plan, statePath)
 	return code, nil
 }
 
+// checkedTree is the mounted tree, the project root or the sandbox's
+// worktree, and its deny-list, checked on the host.
+type checkedTree struct {
+	tree, gitDir string
+	gitMount     *mounts.GitMount
+	gitEnv       []string
+	deny         []string // every entry, for the post-session scan
+	denyPresent  []string // the entries that exist, checked: no symlinks
+}
+
+// checkTree ensures the worktree in worktree mode and resolves the
+// deny-list. It Lstats the mount sources, so its result is only valid while
+// no agent of this sandbox runs, or for comparing with a running sandbox.
+// With prepare, missing core.hooksPath and git config include paths are
+// created empty; the compare pass must not do that while an agent may run.
+func (e *env) checkTree(ctx context.Context, o RunOptions, cfg config.Config, prepare bool) (checkedTree, error) {
+	t := checkedTree{tree: e.proj.Root}
+	gitDir, _, _, err := hostgit.GitDirs(e.proj.Root)
+	if err != nil {
+		return checkedTree{}, err
+	}
+	t.gitDir = gitDir
+	if cfg.Git == "worktree" {
+		wt, err := e.ensureWorktree(ctx, o, cfg, !prepare)
+		if err != nil {
+			return checkedTree{}, err
+		}
+		t.tree, t.gitDir = wt.Path, wt.GitDir
+		t.gitMount = &mounts.GitMount{GitDir: wt.GitDir, AdminDir: wt.AdminDir, ConfigWorktree: wt.ConfigWorktree}
+		t.gitEnv = sandbox.GitSessionEnv(o.Name, cfg.GitUserName, cfg.GitUserEmail)
+	}
+	if t.deny, err = e.denyList(cfg, t.tree, prepare); err != nil {
+		return checkedTree{}, err
+	}
+	if t.denyPresent, err = mounts.ResolveDeny(t.tree, t.deny); err != nil {
+		return checkedTree{}, err
+	}
+	return t, nil
+}
+
 // denyList is the built-in deny-list plus core.hooksPath targets and git
-// config include files inside the project, and config readonly. A hooksPath directory that does not exist yet
-// is created empty, so it can be overlaid: git on the host runs whatever the
-// agent would put there.
-func (e *env) denyList(cfg config.Config, tree string) ([]string, error) {
+// config include files inside the project, and config readonly. With
+// prepare, a hooksPath directory that does not exist yet is created empty, so
+// it can be overlaid: git on the host runs whatever the agent would put there.
+func (e *env) denyList(cfg config.Config, tree string, prepare bool) ([]string, error) {
 	gitCfg, err := hostgit.RepoConfig(tree, hostgit.Env{Home: e.paths.Home, ConfigHome: e.paths.ConfigHome})
 	if err != nil {
 		return nil, fmt.Errorf("reading git config: %w", err)
 	}
-	hooks := hostgit.HooksPathsInside(gitCfg, tree, e.paths.Home)
+	hooks, err := hostgit.HooksPathsInside(gitCfg, tree, e.paths.Home)
+	if err != nil {
+		return nil, err
+	}
 	for _, rel := range hooks {
 		dir := filepath.Join(tree, rel)
-		if fspath.Real(dir) != dir {
+		if _, err := mounts.ExistsNoSymlink(tree, rel); err != nil {
 			return nil, fmt.Errorf("core.hooksPath %s is a symlink or lies under one; agent-sandbox cannot protect it read-only", dir)
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("creating core.hooksPath %s: %w", dir, err)
+		if prepare {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("creating core.hooksPath %s: %w", dir, err)
+			}
 		}
 	}
 	deny := mounts.DenyList(hooks, cfg.ReadOnly)
-	includes, err := gitIncludes(hostgit.IncludesInside(gitCfg, tree), tree, deny)
+	inside, err := hostgit.IncludesInside(gitCfg, tree)
+	if err != nil {
+		return nil, err
+	}
+	includes, err := gitIncludes(inside, tree, deny, prepare)
 	if err != nil {
 		return nil, err
 	}
@@ -247,29 +325,60 @@ func (e *env) denyList(cfg config.Config, tree string) ([]string, error) {
 }
 
 // gitIncludes returns the git config include targets inside the project
-// that no deny-list entry covers yet. A missing target is created empty, so
-// it can be overlaid: host git reads whatever would appear there.
-func gitIncludes(rels []string, tree string, deny []string) ([]string, error) {
-	var out []string
-	for _, rel := range rels {
-		path := filepath.Join(tree, rel)
-		if slices.ContainsFunc(deny, func(d string) bool { return fspath.Within(path, filepath.Join(tree, d)) }) {
-			continue
-		}
-		if fspath.Real(path) != path {
-			return nil, fmt.Errorf("git config include %s is a symlink or lies under one; agent-sandbox cannot protect it read-only", path)
-		}
+// that no deny-list entry covers yet. With prepare, a missing target is
+// created empty, so it can be overlaid: host git reads whatever would appear
+// there. A target under a missing covering entry is created too (which also
+// creates that entry, so its overlay covers the target and it is not added
+// again); a target under an existing covering entry is already covered.
+// Every target is checked for symlinks, covered or not: the overlay of a
+// covering entry follows a symlink below it.
+func gitIncludes(rels []string, tree string, deny []string, prepare bool) ([]string, error) {
+	create := func(path string) error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return nil, fmt.Errorf("creating git config include %s: %w", path, err)
+			return fmt.Errorf("creating git config include %s: %w", path, err)
 		}
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 		switch {
 		case err == nil:
-			if err := f.Close(); err != nil {
+			return f.Close()
+		case errors.Is(err, fs.ErrExist):
+			return nil
+		default:
+			return fmt.Errorf("creating git config include %s: %w", path, err)
+		}
+	}
+	var out []string
+	for _, rel := range rels {
+		path := filepath.Join(tree, rel)
+		if _, err := mounts.ExistsNoSymlink(tree, rel); err != nil {
+			return nil, fmt.Errorf("git config include %s is a symlink or lies under one; agent-sandbox cannot protect it read-only", path)
+		}
+		covered, existing := false, false
+		for _, d := range deny {
+			d = filepath.Join(tree, d)
+			if !fspath.Within(path, d) {
+				continue
+			}
+			covered = true
+			if _, err := os.Lstat(d); err == nil {
+				existing = true
+				break
+			}
+		}
+		if covered {
+			// A missing covering entry is materialized by creating the
+			// target, so ResolveDeny will overlay the entry and cover it.
+			if prepare && !existing {
+				if err := create(path); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if prepare {
+			if err := create(path); err != nil {
 				return nil, err
 			}
-		case !errors.Is(err, fs.ErrExist):
-			return nil, fmt.Errorf("creating git config include %s: %w", path, err)
 		}
 		out = append(out, rel)
 	}
@@ -306,26 +415,20 @@ func (e *env) postScan(ctx context.Context, container string, in scan.Input, pla
 
 // ensureWorktree creates or resumes the sandbox's worktree (spec 5.3) under
 // a lock, so parallel invocations do not race on git worktree add.
-func (e *env) ensureWorktree(ctx context.Context, o RunOptions, cfg config.Config) (worktree.Worktree, error) {
+func (e *env) ensureWorktree(ctx context.Context, o RunOptions, cfg config.Config, readOnly bool) (worktree.Worktree, error) {
 	unlock, err := flock.Lock(filepath.Join(e.paths.RuntimeDir, "worktree-"+e.proj.ID+"-"+o.Name+".lock"))
 	if err != nil {
 		return worktree.Worktree{}, err
 	}
 	defer unlock()
-	git := hostgit.Runner{}
-	if o.GC {
-		// Packing the loose objects closes the window in which the agent
-		// could overwrite them (spec 5.3, residual risk).
-		if _, err := git.Run(ctx, e.proj.Root, "gc", "--quiet"); err != nil {
-			return worktree.Worktree{}, fmt.Errorf("git gc: %w", err)
-		}
-	}
-	wt, err := worktree.Ensure(ctx, git, worktree.Input{
+	wt, err := worktree.Ensure(ctx, hostgit.Runner{}, worktree.Input{
 		Root:      e.proj.Root,
 		ProjectID: e.proj.ID,
 		Name:      o.Name,
 		DataDir:   e.paths.DataDir,
 		Home:      e.paths.Home,
+		GC:        o.GC,
+		ReadOnly:  readOnly,
 		Copy:      cfg.WorktreeCopy,
 		Log:       os.Stderr,
 	})
@@ -336,6 +439,29 @@ func (e *env) ensureWorktree(ctx context.Context, o RunOptions, cfg config.Confi
 		fmt.Fprintf(os.Stderr, "agent-sandbox: created worktree %s on branch %s\n", wt.Path, wt.Branch)
 	}
 	return wt, nil
+}
+
+// refuseGCWhileRunning refuses git gc while any sandbox of this project is
+// running: each sandbox's agent can write its own worktree admin dir, so it
+// could race the symlink check and git gc. Callers hold the project start
+// lock (Sandbox.ProjectLock), so no other sandbox can start between the
+// check and gc.
+func (e *env) refuseGCWhileRunning(ctx context.Context) error {
+	cs, err := e.pm.ListContainers(ctx, map[string]string{labels.ProjectID: e.proj.ID})
+	if err != nil {
+		return err
+	}
+	for _, c := range cs {
+		if c.State != "running" {
+			continue
+		}
+		name := c.Labels[labels.Name]
+		if name == "" {
+			name = c.ID
+		}
+		return fmt.Errorf("refusing git gc: sandbox %s of this project is running; stop it first", name)
+	}
+	return nil
 }
 
 // workdir maps cwd into the mounted tree, falling back to the tree's root

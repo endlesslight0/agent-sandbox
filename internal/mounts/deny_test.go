@@ -44,6 +44,15 @@ func TestResolveDeny(t *testing.T) {
 	if diff := cmp.Diff([]string{".git", ".envrc", ".claude/settings.json", ".vscode"}, got); diff != "" {
 		t.Errorf("(-want +got):\n%s", diff)
 	}
+	// Entries are returned cleaned.
+	if got, err := ResolveDeny(root, []string{"./.claude//settings.json"}); err != nil || !cmp.Equal(got, []string{".claude/settings.json"}) {
+		t.Errorf("ResolveDeny(unclean) = %q, %v", got, err)
+	}
+	for _, outside := range []string{"../outside", ".", "..", "/etc/passwd", "a/../../x"} {
+		if _, err := ResolveDeny(root, []string{outside}); err == nil || !strings.Contains(err.Error(), "outside the project root") {
+			t.Errorf("ResolveDeny(%q) = %v, want an outside-the-root error", outside, err)
+		}
+	}
 }
 
 func TestResolveDenyRefusesSymlinks(t *testing.T) {
@@ -62,6 +71,9 @@ func TestResolveDenyRefusesSymlinks(t *testing.T) {
 			return os.Symlink(outside, filepath.Join(root, ".claude"))
 		},
 		"dangling symlink": func(root string) error { return os.Symlink("/nonexistent", filepath.Join(root, ".mcp.json")) },
+		// The agent could create the target later; host tools would then
+		// read .claude/settings.json through the link.
+		"dangling parent symlink": func(root string) error { return os.Symlink("missing", filepath.Join(root, ".claude")) },
 	} {
 		root, err := filepath.EvalSymlinks(t.TempDir())
 		if err != nil {
@@ -74,5 +86,20 @@ func TestResolveDenyRefusesSymlinks(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Errorf("%s: err = %v", name, err)
 		}
+	}
+}
+
+// The error names the symlinked component, not the deny entry under it.
+func TestResolveDenyNamesSymlinkedComponent(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ResolveDeny(root, []string{".claude/settings.json"})
+	if want := filepath.Join(root, ".claude") + " is a symlink"; err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("err = %v, want prefix %q", err, want)
 	}
 }

@@ -240,3 +240,255 @@ func TestCopyRefusesSymlinksFromBranch(t *testing.T) {
 		t.Errorf("want 2 refusals, log: %q", in.Log)
 	}
 }
+
+// The admin dir is writable in the sandbox. A symlink planted there for
+// commondir, gitdir or config.worktree must never be followed: host git
+// reads these files, and a bind mount of one would expose its target.
+func TestEnsureRefusesSymlinkAdminFiles(t *testing.T) {
+	remove := func(t *testing.T, p string) {
+		t.Helper()
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name           string
+		worktreeConfig bool
+		// plant returns the path to replace with a symlink, after removing
+		// whatever is there.
+		plant func(t *testing.T, w Worktree) string
+	}{
+		{name: "commondir", plant: func(t *testing.T, w Worktree) string {
+			p := filepath.Join(w.AdminDir, "commondir")
+			remove(t, p)
+			return p
+		}},
+		{name: "gitdir", plant: func(t *testing.T, w Worktree) string {
+			p := filepath.Join(w.AdminDir, "gitdir")
+			remove(t, p)
+			return p
+		}},
+		{name: "config.worktree without the extension", plant: func(t *testing.T, w Worktree) string {
+			return filepath.Join(w.AdminDir, "config.worktree")
+		}},
+		{name: "config.worktree with the extension", worktreeConfig: true, plant: func(t *testing.T, w Worktree) string {
+			p := filepath.Join(w.AdminDir, "config.worktree")
+			remove(t, p)
+			return p
+		}},
+		{name: "worktree .git file", plant: func(t *testing.T, w Worktree) string {
+			p := filepath.Join(w.Path, ".git")
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A symlink to an identical copy: only the file type is wrong.
+			cp := filepath.Join(t.TempDir(), "gitfile")
+			if err := os.WriteFile(cp, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			remove(t, p)
+			if err := os.Symlink(cp, p); err != nil {
+				t.Fatal(err)
+			}
+			return ""
+		}},
+		{name: "admin dir", plant: func(t *testing.T, w Worktree) string {
+			moved := filepath.Join(t.TempDir(), "admin")
+			if err := os.Rename(w.AdminDir, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, w.AdminDir); err != nil {
+				t.Fatal(err)
+			}
+			return ""
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outside := filepath.Join(t.TempDir(), "secret")
+			if err := os.WriteFile(outside, []byte("original\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			root := newRepo(t)
+			if tc.worktreeConfig {
+				gitCmd(t, root, "config", "extensions.worktreeConfig", "true")
+			}
+			in := input(t, root)
+			w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p := tc.plant(t, w); p != "" {
+				if err := os.Symlink(outside, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := Ensure(context.Background(), hostgit.Runner{}, in)
+			if err == nil {
+				t.Fatalf("symlinked %s accepted: %+v", tc.name, got)
+			}
+			if !strings.Contains(err.Error(), "not a regular file") && !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if b, _ := os.ReadFile(outside); string(b) != "original\n" {
+				t.Errorf("outside file changed: %q", b)
+			}
+		})
+	}
+}
+
+// The .git file must point directly under .git/worktrees, as the mount plan
+// requires; a deeper path is refused before anything is mounted.
+func TestEnsureRefusesNestedAdminDir(t *testing.T) {
+	root := newRepo(t)
+	in := input(t, root)
+	w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(w.AdminDir, "nested")
+	if err := os.WriteFile(filepath.Join(w.Path, ".git"), []byte("gitdir: "+nested+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err == nil || !strings.Contains(err.Error(), "not directly under") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// A worktree whose admin dir was deleted by hand gets the registration
+// error with its prune hint, not a symlink refusal; nothing is deleted.
+func TestEnsureMissingAdminDirSuggestsPrune(t *testing.T) {
+	root := newRepo(t)
+	in := input(t, root)
+	w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(w.AdminDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err == nil || !strings.Contains(err.Error(), "git worktree prune") {
+		t.Errorf("err = %v, want the prune hint", err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.Path, ".git")); err != nil {
+		t.Errorf("worktree .git file gone: %v", err)
+	}
+}
+
+// Deleting one admin file must not skip the pre-git checks on the others:
+// host git would follow a symlinked gitdir.
+func TestEnsureMissingCommondirStillChecksGitdir(t *testing.T) {
+	root := newRepo(t)
+	in := input(t, root)
+	w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"commondir", "gitdir"} {
+		if err := os.Remove(filepath.Join(w.AdminDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(w.AdminDir, "gitdir")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err == nil || !strings.Contains(err.Error(), "gitdir") {
+		t.Errorf("err = %v, want the symlinked gitdir refused", err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "original\n" {
+		t.Errorf("outside file changed: %q", b)
+	}
+}
+
+// An unreadable .git entry is not treated as absent: host git must not run
+// against admin files that were not checked.
+func TestEnsureRefusesInaccessibleGitEntry(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	root := newRepo(t)
+	in := input(t, root)
+	w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(w.Path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(w.Path, 0o755) })
+	// A missing runner binary would be an exec error if host git were run.
+	_, err = Ensure(context.Background(), hostgit.Runner{Bin: "/nonexistent-git"}, in)
+	if err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Errorf("err = %v, want the inaccessible .git error before git runs", err)
+	}
+}
+
+// The compare pass does not create config.worktree for an existing worktree,
+// but still plans to overlay it once the prepare pass has created it.
+func TestEnsureReadOnlyDoesNotCreateConfigWorktree(t *testing.T) {
+	root := newRepo(t)
+	in := input(t, root)
+	w, err := Ensure(context.Background(), hostgit.Runner{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, root, "config", "extensions.worktreeConfig", "true")
+	cw := filepath.Join(w.AdminDir, "config.worktree")
+	in.ReadOnly = true
+	got, err := Ensure(context.Background(), hostgit.Runner{}, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.ConfigWorktree {
+		t.Error("read-only pass: ConfigWorktree = false, want the planned overlay")
+	}
+	if _, err := os.Lstat(cw); err == nil {
+		t.Error("read-only pass created config.worktree")
+	}
+	in.ReadOnly = false
+	if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(cw); err != nil || !fi.Mode().IsRegular() {
+		t.Errorf("prepare pass did not create config.worktree: %v", err)
+	}
+}
+
+// --gc refuses symlinks in any worktree's admin dir before git gc runs: it
+// rewrites reflogs there through lock files that follow symlinks.
+func TestEnsureGCRefusesSymlinksInAdminDirs(t *testing.T) {
+	root := newRepo(t)
+	in := input(t, root)
+	if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err != nil {
+		t.Fatal(err)
+	}
+	other := input(t, root)
+	other.Name = "other"
+	w, err := Ensure(context.Background(), hostgit.Runner{}, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logHead := filepath.Join(w.AdminDir, "logs", "HEAD")
+	if err := os.Remove(logHead); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, logHead); err != nil {
+		t.Fatal(err)
+	}
+	in.GC = true
+	if _, err := Ensure(context.Background(), hostgit.Runner{}, in); err == nil || !strings.Contains(err.Error(), "refusing git gc") {
+		t.Errorf("err = %v, want git gc refused", err)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "original\n" {
+		t.Errorf("outside file changed: %q", b)
+	}
+}

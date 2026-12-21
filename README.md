@@ -185,7 +185,12 @@ In both modes these are read-only inside the sandbox when they exist: `.agent-sa
 `.claude/settings.json`, `.claude/settings.local.json`, `.claude/hooks`, `.mcp.json`, `.opencode`, `.codex`,
 `.pi`, `.vscode`, `.idea`, `.husky`, `.pre-commit-config.yaml`, `lefthook.yml`, `mise.toml`, `.nvim.lua`, `.exrc`,
 the directory `core.hooksPath` points to, git config files pulled in with `include.path`/`includeIf` (created empty
-if missing), and `readonly` from the config. A symlinked entry stops the sandbox from starting.
+if missing), and `readonly` from the config. A symlinked entry, or one under a symlinked directory, stops the sandbox
+from starting. A `core.hooksPath` or include that reaches the project through a symlink (for example under a symlinked
+`$HOME`) is protected too; one with a `..` below the project root (other than right after `.git`) stops the sandbox
+from starting, since the agent could redirect it. In worktree mode, a symlink in the worktree's git admin files (its `.git` file,
+`.git/worktrees/<name>/` and the `commondir`, `gitdir` and `config.worktree` files in it) also stops the sandbox from
+starting.
 
 ## After each session
 
@@ -237,7 +242,13 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
   it like any script you run.
 - The agent can change any project file, including build scripts, `Makefile`, `package.json` scripts and tests that
   you later run on the host. Review diffs before running project code on the host.
-- Worktree mode: the agent can overwrite or delete loose objects the host has not packed yet. `--gc` packs them first.
+- Worktree mode: the agent can overwrite or delete loose objects the host has not packed yet. `--gc` packs them first;
+  it refuses to run while any sandbox of the project is running (stop them first), or if any worktree's git admin
+  dir (`.git/worktrees/`) contains a symlink.
 - Named sandboxes of one project share its home and cache volumes, so state one session plants persists into later
   sessions of the same project (never of another project).
+- In `ro` mode, named sandboxes of one project share the project directory. While one runs, its agent can race the
+  symlink checks of another sandbox of the same project as it starts (`-n NAME`), for example by swapping a protected
+  file for a symlink between the check and `podman run`, which would mount the symlink's target. Stop the other
+  sandboxes of the project before starting a new one if this matters to you.
 - A session can leave a background process running, which keeps the sandbox from going idle; `stop` ends it.
