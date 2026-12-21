@@ -17,7 +17,9 @@ import (
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 // Kinds selects what to remove.
@@ -49,6 +51,7 @@ const (
 	Volume    Kind = "volume"
 	Image     Kind = "image"
 	Network   Kind = "network"   // an Apple container sandbox's own network
+	Staged    Kind = "staged"    // staged file copies (Apple) of a container that no longer exists
 	Trust     Kind = "trust"     // trust record: the approved snapshot and its hash
 	Findings  Kind = "findings"  // post-session scan findings
 	Worktrees Kind = "worktrees" // a project's worktree dir: listed, never removed
@@ -65,9 +68,14 @@ type Dir struct {
 type Inventory struct {
 	Containers []engine.Container // every container matching labels.Owned
 	Volumes    []engine.Volume    // every volume matching labels.Owned
+	VolumeDirs []volstore.Entry   // complete host-backed volume dirs (Apple)
+	StaleDirs  []volstore.Stale   // incomplete/stale host-backed volume state
 	Networks   []engine.Network   // every network matching labels.Owned (Apple container)
 	Images     []engine.Image     // every local image
 	Dirs       []Dir
+	// Staged are the container names that have staged file copies in the
+	// data dir (engine.ListStaged; Apple container only).
+	Staged []string
 }
 
 // Options select what to remove.
@@ -91,6 +99,11 @@ type Item struct {
 	Project   string // project root, "" if unknown
 	Stop      bool   // a running container: stop it first
 	Reason    string // why a kept item stays
+	// HostVolume, for a complete host-backed volume directory (Apple), and
+	// Stale, for incomplete/staging host-volume state, carry the exact
+	// validated removal target; Ref is then its path.
+	HostVolume *volstore.Entry
+	Stale      *volstore.Stale
 	// NetworkLabels is the complete labels.Network set a Network item must
 	// carry before NetworkRemove may delete it. Networks with incomplete
 	// ownership metadata are kept instead.
@@ -99,7 +112,7 @@ type Item struct {
 
 // Plan is the outcome of Make.
 type Plan struct {
-	Remove []Item // in removal order: containers, networks, volumes, images, state
+	Remove []Item // in removal order: containers, networks, staged copies, volumes, images, state
 	Keep   []Item // selected but staying, with a reason
 	// Unknown are project IDs whose root is not recorded on anything left
 	// of them. ScopeOrphaned cannot tell whether they still exist, so it
@@ -150,7 +163,10 @@ func Make(inv Inventory, o Options) Plan {
 			continue
 		}
 		it := item(Container, c.ID, containerName(c), id)
-		active := !stopped(c.State)
+		// Volume-init containers are one-shot helpers without sessions; a
+		// leftover one may still look running while holding its volume and
+		// can be removed without --force.
+		active := !stopped(c.State) && c.Labels[labels.VolumeName] == ""
 		switch {
 		case !o.Containers:
 			remaining[id]++
@@ -197,6 +213,39 @@ func Make(inv Inventory, o Options) Plan {
 		}
 	}
 
+	// Staged file copies (Apple; they can hold a kubeconfig) of containers
+	// that no longer exist: a start killed between staging and container
+	// run, or a container removed outside agent-sandbox, leaves them behind.
+	// A listed container's copies go with it; those of an existing container
+	// stay with it (spec 2.5).
+	if o.Containers {
+		exist := map[string]bool{}
+		for _, c := range inv.Containers {
+			exist[c.ID] = true
+			for _, n := range c.Names {
+				exist[n] = true
+			}
+		}
+		for _, name := range slices.Sorted(slices.Values(inv.Staged)) {
+			if exist[name] {
+				continue
+			}
+			id := stagedProjectID(name, roots, o.ProjectID)
+			switch o.Scope {
+			case ScopeProject:
+				if !stagedForProject(name, o.ProjectID) {
+					continue
+				}
+			case ScopeOrphaned:
+				// Staged copies are useless without their container, so any
+				// entry whose container is absent is orphaned regardless of
+				// whether its owning project root still exists.
+			case ScopeAll:
+			}
+			p.Remove = append(p.Remove, item(Staged, name, name, id))
+		}
+	}
+
 	if o.Volumes {
 		for _, v := range sortedBy(inv.Volumes, func(v engine.Volume) string { return v.Name }) {
 			id := v.Labels[labels.ProjectID]
@@ -204,6 +253,43 @@ func Make(inv Inventory, o Options) Plan {
 				continue
 			}
 			it := item(Volume, v.Name, v.Name, id)
+			if remaining[id] > 0 {
+				it.Reason = "a sandbox of this project still exists"
+				if !o.Containers {
+					it.Reason += "; prune containers too"
+				}
+				p.Keep = append(p.Keep, it)
+				continue
+			}
+			p.Remove = append(p.Remove, it)
+		}
+		for _, v := range sortedBy(inv.VolumeDirs, func(v volstore.Entry) string { return v.Path }) {
+			id := v.ProjectID
+			if !selected(id) {
+				continue
+			}
+			name := mounts.VolumeName(id, v.Suffix)
+			entry := v
+			it := item(Volume, v.Path, name, id)
+			it.HostVolume = &entry
+			if remaining[id] > 0 {
+				it.Reason = "a sandbox of this project still exists"
+				if !o.Containers {
+					it.Reason += "; prune containers too"
+				}
+				p.Keep = append(p.Keep, it)
+				continue
+			}
+			p.Remove = append(p.Remove, it)
+		}
+		for _, v := range sortedBy(inv.StaleDirs, func(v volstore.Stale) string { return v.Path }) {
+			id := v.ProjectID
+			if !selected(id) {
+				continue
+			}
+			entry := v
+			it := item(Volume, v.Path, staleName(v), id)
+			it.Stale = &entry
 			if remaining[id] > 0 {
 				it.Reason = "a sandbox of this project still exists"
 				if !o.Containers {
@@ -308,6 +394,16 @@ func projectRoots(inv Inventory) map[string]string {
 	for _, v := range inv.Volumes {
 		add(v.Labels)
 	}
+	for _, v := range inv.VolumeDirs {
+		if v.ProjectID != "" && filepath.IsAbs(v.Project) && project.ComputeID(v.Project) == v.ProjectID {
+			roots[v.ProjectID] = v.Project
+		}
+	}
+	for _, v := range inv.StaleDirs {
+		if v.ProjectID != "" && filepath.IsAbs(v.Project) && project.ComputeID(v.Project) == v.ProjectID {
+			roots[v.ProjectID] = v.Project
+		}
+	}
 	for _, n := range inv.Networks {
 		add(n.Labels)
 	}
@@ -315,6 +411,38 @@ func projectRoots(inv Inventory) map[string]string {
 		add(img.Labels)
 	}
 	return roots
+}
+
+// stagedProjectID returns the project ID of a staged copy directory named
+// after its container (project.ContainerName): the longest known project ID
+// (one with a recorded root, or the current project's) such that the name is
+// asb-<id>-<valid sandbox name>; "" if none matches.
+func stagedProjectID(name string, roots map[string]string, current string) string {
+	best := ""
+	try := func(id string) {
+		if id == "" || len(id) <= len(best) {
+			return
+		}
+		if stagedForProject(name, id) {
+			best = id
+		}
+	}
+	try(current)
+	for id := range roots {
+		try(id)
+	}
+	return best
+}
+
+// stagedForProject reports whether a staged-copy container name belongs to
+// projectID. Staged copies are named after their container (project.ContainerName);
+// this naming check is only used to scope an explicit project prune.
+func stagedForProject(name, projectID string) bool {
+	if projectID == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(name, "asb-"+projectID+"-")
+	return ok && project.ValidateName(rest) == nil
 }
 
 // stopped reports whether a container in this state runs nothing, so
@@ -365,6 +493,10 @@ func shortID(id string) string {
 		return id[:12]
 	}
 	return id
+}
+
+func staleName(s volstore.Stale) string {
+	return s.ProjectID + "/" + filepath.Base(s.Path)
 }
 
 func sortedBy[T any](s []T, key func(T) string) []T {

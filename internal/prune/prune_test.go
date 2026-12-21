@@ -9,8 +9,10 @@ import (
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 var (
@@ -207,6 +209,67 @@ func TestMake(t *testing.T) {
 	}
 }
 
+// A leftover volume-init container is a one-shot helper with no sessions:
+// prune containers removes it even while it still looks running (and holds
+// the volume), without --force.
+func TestMakeRemovesRunningInitContainerWithoutForce(t *testing.T) {
+	proj := project.Project{Root: liveRoot, ID: live}
+	init := engine.Container{
+		ID: "init-1", Names: []string{"init-1"}, State: "running",
+		Labels: labels.VolumeInit("asb-"+live+"-home", labels.Volume(proj)),
+	}
+	plan := Make(Inventory{Containers: []engine.Container{init}}, Options{
+		Containers: true, ProjectID: live,
+	})
+	if got := render(plan.Remove); !cmp.Equal(got, []string{"container init-1"}) || len(plan.Keep) != 0 {
+		t.Errorf("remove = %q, keep = %q", got, render(plan.Keep))
+	}
+}
+
+// Host-directory-backed volumes (Apple) share the volume kind's keep/remove
+// rules, use their logical names in plans, and carry project-root metadata
+// for --orphaned.
+func TestMakeHostVolumeDirs(t *testing.T) {
+	home := volstore.Entry{
+		ProjectID: live, Project: liveRoot, Suffix: "home",
+		Path: "/data/volumes/" + live + "/home",
+	}
+	cache := volstore.Entry{
+		ProjectID: live, Project: liveRoot, Suffix: "go-mod",
+		Path: "/data/volumes/" + live + "/go-mod",
+	}
+	inv := Inventory{VolumeDirs: []volstore.Entry{home, cache}}
+	plan := Make(inv, Options{Volumes: true, ProjectID: live})
+	if diff := cmp.Diff([]string{
+		"volume " + mounts.VolumeName(live, "go-mod"),
+		"volume " + mounts.VolumeName(live, "home"),
+	}, render(plan.Remove)); diff != "" {
+		t.Errorf("remove (-want +got):\n%s", diff)
+	}
+
+	// A remaining sandbox keeps the directories, with the usual reason.
+	inv.Containers = []engine.Container{ctr(liveRoot, "default", "running", "p1")}
+	plan = Make(inv, Options{Volumes: true, ProjectID: live})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 2 || !strings.Contains(plan.Keep[0].Reason, "sandbox") {
+		t.Errorf("with sandbox: remove %q, keep %q", render(plan.Remove), render(plan.Keep))
+	}
+
+	// --orphaned uses the metadata root of a deleted project even when only
+	// host volume dirs remain.
+	plan = Make(Inventory{VolumeDirs: []volstore.Entry{{
+		ProjectID: gone, Project: goneRoot, Suffix: "home",
+		Path: "/data/volumes/" + gone + "/home",
+	}}}, Options{Volumes: true, Scope: ScopeOrphaned, Exists: exists})
+	if diff := cmp.Diff([]string{"volume " + mounts.VolumeName(gone, "home")}, render(plan.Remove)); diff != "" {
+		t.Errorf("orphaned remove (-want +got):\n%s", diff)
+	}
+	for _, it := range plan.Remove {
+		if it.HostVolume == nil || it.HostVolume.Suffix != "home" || it.Project != goneRoot || it.Stale != nil {
+			t.Errorf("host volume item = %+v", it)
+		}
+	}
+}
+
 func TestMakeRefsAndProjects(t *testing.T) {
 	p := Make(inventory(), Options{Kinds: Kinds{Containers: true, Images: true}, Scope: ScopeOrphaned, Exists: exists})
 	want := []Item{
@@ -370,5 +433,102 @@ func TestMakeNetworkLabelsAndUnknownRoot(t *testing.T) {
 				t.Errorf("network not kept with incomplete-label reason: keep %+v", plan.Keep)
 			}
 		})
+	}
+}
+
+// Incomplete/staging host-volume state follows the same keep/remove rules as
+// complete host volume dirs and carries its validated entry.
+func TestMakeStaleHostVolumeDirs(t *testing.T) {
+	stale := volstore.Stale{
+		ProjectID: live, Project: liveRoot, Suffix: "home",
+		Path: "/data/volumes/" + live + "/.home.tmp-x",
+	}
+	plan := Make(Inventory{StaleDirs: []volstore.Stale{stale}}, Options{
+		Volumes: true, ProjectID: live,
+	})
+	if len(plan.Remove) != 1 || plan.Remove[0].Stale == nil || plan.Remove[0].Stale.Path != stale.Path ||
+		plan.Remove[0].HostVolume != nil || plan.Remove[0].Name != live+"/.home.tmp-x" {
+		t.Errorf("stale plan = %+v", plan.Remove)
+	}
+	inv := Inventory{
+		StaleDirs:  []volstore.Stale{stale},
+		Containers: []engine.Container{ctr(liveRoot, "default", "running", "p1")},
+	}
+	plan = Make(inv, Options{Volumes: true, ProjectID: live})
+	if len(plan.Remove) != 0 || len(plan.Keep) != 1 || !strings.Contains(plan.Keep[0].Reason, "sandbox") {
+		t.Errorf("with sandbox: remove %q keep %q", render(plan.Remove), render(plan.Keep))
+	}
+	// --orphaned recognizes a deleted project from stale metadata alone.
+	staleGone := stale
+	staleGone.ProjectID, staleGone.Project = gone, goneRoot
+	staleGone.Path = "/data/volumes/" + gone + "/.home.tmp-x"
+	plan = Make(Inventory{StaleDirs: []volstore.Stale{staleGone}}, Options{
+		Volumes: true, Scope: ScopeOrphaned, Exists: exists,
+	})
+	if len(plan.Remove) != 1 || plan.Remove[0].Stale == nil {
+		t.Errorf("orphaned stale plan = %+v", plan)
+	}
+}
+
+// Staged file copies (Apple) whose container no longer exists are left by a
+// start killed between Stage and container run, or by a container removed
+// outside agent-sandbox. Prune containers removes them; copies of a container
+// that still exists stay (a listed container's copies go with it).
+func TestMakeOrphanedStagedCopies(t *testing.T) {
+	inv := inventory()
+	inv.Staged = []string{
+		"asb-" + live + "-default", // its container is running
+		"asb-" + live + "-dev",     // its container is listed
+		"asb-" + live + "-killed",  // no container: orphaned
+		"asb-" + gone + "-x",       // no container, deleted project
+		"asb-unknown-0badc0de-y",   // no container, unknown project
+	}
+	for _, tc := range []struct {
+		name   string
+		opts   Options
+		remove []string
+	}{
+		{
+			name:   "project",
+			opts:   Options{Kinds: Kinds{Containers: true}, ProjectID: live},
+			remove: []string{"container asb-" + live + "-dev", "staged asb-" + live + "-killed"},
+		},
+		{
+			name: "orphaned",
+			opts: Options{Kinds: Kinds{Containers: true}, Scope: ScopeOrphaned},
+			remove: []string{
+				"container asb-" + gone + "-default",
+				"staged asb-" + gone + "-x", "staged asb-" + live + "-killed", "staged asb-unknown-0badc0de-y",
+			},
+		},
+		{
+			name: "all projects",
+			opts: Options{Kinds: Kinds{Containers: true}, Scope: ScopeAll},
+			remove: []string{
+				"container asb-" + gone + "-default", "container asb-" + live + "-dev",
+				"staged asb-" + gone + "-x", "staged asb-" + live + "-killed", "staged asb-unknown-0badc0de-y",
+			},
+		},
+		{
+			name: "volumes only: staged copies untouched",
+			opts: Options{Kinds: Kinds{Volumes: true}, Scope: ScopeAll},
+		},
+	} {
+		tc.opts.Exists = exists
+		p := Make(inv, tc.opts)
+		var got []string
+		for _, s := range render(p.Remove) {
+			if strings.HasPrefix(s, "container ") || strings.HasPrefix(s, "staged ") {
+				got = append(got, s)
+			}
+		}
+		if diff := cmp.Diff(tc.remove, got); diff != "" {
+			t.Errorf("%s: remove (-want +got):\n%s", tc.name, diff)
+		}
+		for _, it := range p.Remove {
+			if it.Kind == Staged && it.Ref != it.Name {
+				t.Errorf("%s: staged item ref %q != name %q", tc.name, it.Ref, it.Name)
+			}
+		}
 	}
 }
