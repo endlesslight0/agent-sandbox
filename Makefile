@@ -6,26 +6,31 @@ SHELL := bash
 # The binary is copied into the container, so it must be static.
 export CGO_ENABLED := 0
 
+GO_OS   := $(shell go env GOOS)
+GO_ARCH := $(shell go env GOARCH)
+
 # On macOS the darwin binary embeds the linux/arm64 guest binary, so one
-# file is installed. Apple container requires Apple silicon. The recipes are
-# single shell commands so they also work with macOS's make 3.81, which
-# ignores .ONESHELL.
-.PHONY: guest
-guest: ## macOS: build the linux/arm64 guest binary that build and install embed.
-	case "$$(go env GOOS)/$$(go env GOARCH)" in \
-	  darwin/arm64) GOOS=linux GOARCH=arm64 go build -o internal/selfbin/embedded/agent-sandbox-linux-arm64 ./cmd/agent-sandbox ;; \
-	  darwin/*) echo "agent-sandbox: darwin/$$(go env GOARCH) is unsupported: Apple container needs Apple silicon (darwin/arm64)" >&2; exit 1 ;; \
-	esac
+# file is installed. Apple container requires Apple silicon. Branch with make
+# conditionals rather than shell: macOS's make 3.81 ignores .ONESHELL.
+ifeq ($(GO_OS),darwin)
+BUILD_TAGS := -tags asb_embed
+endif
 
 .PHONY: install
 install: guest ## Install the binary to $GOBIN.
-	if [ "$$(go env GOOS)" = darwin ]; then go install -tags asb_embed ./cmd/agent-sandbox; \
-	else go install ./cmd/agent-sandbox; fi
+	go install $(BUILD_TAGS) ./cmd/agent-sandbox
+
+.PHONY: guest
+guest: ## macOS: build the linux/arm64 guest binary that build and install embed.
+ifeq ($(GO_OS)/$(GO_ARCH),darwin/arm64)
+	GOOS=linux GOARCH=arm64 go build -o internal/selfbin/embedded/agent-sandbox-linux-arm64 ./cmd/agent-sandbox
+else ifeq ($(GO_OS),darwin)
+	@echo "agent-sandbox: darwin/$(GO_ARCH) is unsupported: Apple container needs Apple silicon (darwin/arm64)" >&2; exit 1
+endif
 
 .PHONY: build
 build: guest ## Build dist/agent-sandbox.
-	if [ "$$(go env GOOS)" = darwin ]; then go build -tags asb_embed -o dist/agent-sandbox ./cmd/agent-sandbox; \
-	else go build -o dist/agent-sandbox ./cmd/agent-sandbox; fi
+	go build $(BUILD_TAGS) -o dist/agent-sandbox ./cmd/agent-sandbox
 
 .PHONY: test
 test: ## Run unit tests.
