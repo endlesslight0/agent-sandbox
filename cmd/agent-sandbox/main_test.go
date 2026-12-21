@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -203,11 +204,53 @@ func TestManagementCommands(t *testing.T) {
 func TestHiddenInternalCommands(t *testing.T) {
 	code := 0
 	root := newRootCmd(&code, (&recorder{}).cmds())
-	for _, name := range []string{"_sessions", "_ready"} {
+	for _, name := range []string{"_sessions", "_ready", "_session"} {
 		cmd, _, err := root.Find([]string{name})
 		if err != nil || cmd.Name() != name || !cmd.Hidden {
 			t.Errorf("%s: cmd=%v err=%v hidden=%v", name, cmd, err, cmd != nil && cmd.Hidden)
 		}
+	}
+}
+
+func TestSessionFlagsParse(t *testing.T) {
+	r := &recorder{}
+	root := newRootCmd(new(int), r.cmds())
+	root.SetArgs([]string{"_session", "--uid", "502", "--gid", "20", "--", "true"})
+	cmd, _, err := root.Find([]string{"_session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cmd.Flags().Lookup("uid") == nil || cmd.Flags().Lookup("gid") == nil {
+		t.Errorf("_session lacks --uid/--gid flags: %v", cmd.Flags())
+	}
+
+	// Execute the command through the root and assert the parsed values,
+	// command arguments and stderr are passed to the session hook.
+	var gotUID, gotGID int
+	var gotCmd []string
+	cmds := r.cmds()
+	cmds.session = func(uid, gid int, args []string, log io.Writer) int {
+		gotUID, gotGID, gotCmd = uid, gid, append([]string{}, args...)
+		_, _ = io.WriteString(log, "session stderr")
+		return 7
+	}
+	var stderr bytes.Buffer
+	if code := run([]string{"_session", "--uid", "502", "--gid", "20", "--", "true", "arg"}, &stderr, cmds); code != 7 {
+		t.Errorf("session exit code = %d, want 7", code)
+	}
+	if gotUID != 502 || gotGID != 20 || !slices.Equal(gotCmd, []string{"true", "arg"}) {
+		t.Errorf("session hook args: uid=%d gid=%d cmd=%q", gotUID, gotGID, gotCmd)
+	}
+	if !strings.Contains(stderr.String(), "session stderr") {
+		t.Errorf("session stderr = %q", stderr.String())
+	}
+}
+
+func TestSessionRequiresDash(t *testing.T) {
+	var stderr bytes.Buffer
+	code := run([]string{"_session", "echo"}, &stderr, (&recorder{}).cmds())
+	if code == 0 || !strings.Contains(stderr.String(), "follow --") {
+		t.Errorf("code %d, stderr %q", code, stderr.String())
 	}
 }
 
