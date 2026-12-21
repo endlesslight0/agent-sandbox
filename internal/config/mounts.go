@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -17,6 +18,40 @@ var deniedSystemDirs = []string{"/etc", "/usr", "/boot", "/proc", "/sys", "/dev"
 
 // reservedDsts are container paths agent-sandbox itself mounts or relies on.
 var reservedDsts = []string{"/usr/local/bin/agent-sandbox", "/cache", "/run/asb", "/proc", "/sys", "/dev"}
+
+// appleReservedDsts are the guest paths only Apple container sandboxes use:
+// the binary's directory and the staged read-only files. Package
+// applecontainer cannot be imported from here; its tests check, through
+// AppleReservedDsts, that its paths are covered.
+var appleReservedDsts = []string{"/opt/agent-sandbox/bin", "/run/asb-files"}
+
+// AppleReservedDsts returns a copy of the Apple-only reserved guest paths.
+func AppleReservedDsts() []string { return slices.Clone(appleReservedDsts) }
+
+// hostOS returns the host platform used for guest-path rules.
+func (e Env) hostOS() string {
+	if e.HostOS != "" {
+		return e.HostOS
+	}
+	return runtime.GOOS
+}
+
+// checkReserved refuses a dst on, under or above a reserved path of goos.
+func checkReserved(goos, dst string) error {
+	rs := reservedDsts
+	if goos == "darwin" {
+		rs = append(slices.Clone(rs), AppleReservedDsts()...)
+	}
+	// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
+	// shadows the reserved path too (a host dir on /run could hold a stale
+	// /run/asb/ready that lets a session start before the network rules).
+	for _, r := range rs {
+		if fspath.Overlap(dst, r) {
+			return fmt.Errorf("%s is reserved by agent-sandbox", r)
+		}
+	}
+	return nil
+}
 
 // resolveMount validates one mounts entry and returns it with src resolved
 // (~ expanded, symlinks resolved) and dst expanded.
@@ -131,24 +166,23 @@ func checkDst(dst string, env Env) error {
 	if env.DataDir != "" && fspath.Within(canonical, fspath.Canonical(fspath.Real(env.DataDir))) {
 		return errors.New("must not shadow the agent-sandbox data dir (worktrees are mounted from there)")
 	}
-	if err := checkReserved(raw); err != nil {
+	if err := checkDstReserved(env.hostOS(), raw, canonical); err != nil {
 		return err
-	}
-	if canonical != raw {
-		return checkReserved(canonical)
 	}
 	return nil
 }
 
-// checkReserved refuses a destination on, under or above a reserved path.
-// Overlap, not Within: a mount on a parent such as /run or /usr/local/bin
-// shadows the reserved path too (a host dir on /run could hold a stale
-// /run/asb/ready that lets a session start before the network rules).
-func checkReserved(dst string) error {
-	for _, r := range reservedDsts {
-		if fspath.Overlap(dst, r) {
-			return fmt.Errorf("%s is reserved by agent-sandbox", r)
-		}
+// checkDstReserved checks the reserved guest paths under both the raw
+// spelling the guest gets and its host-canonicalized form: the guest's
+// filesystem is case-sensitive, so only the raw spelling can actually shadow
+// a reserved path, while host case canonicalization can hide it from the
+// check.
+func checkDstReserved(goos, raw, canonical string) error {
+	if err := checkReserved(goos, raw); err != nil {
+		return err
 	}
-	return nil
+	if canonical == raw {
+		return nil
+	}
+	return checkReserved(goos, canonical)
 }
