@@ -26,6 +26,10 @@ func TestLabels(t *testing.T) {
 			"agent-sandbox.git-mode":   "worktree",
 		}},
 		"lookup": {Lookup("p-1", "dev"), map[string]string{"agent-sandbox.project-id": "p-1", "agent-sandbox.name": "dev"}},
+		"network": {Network(p, "dev"), map[string]string{
+			"agent-sandbox": "1", "agent-sandbox.project": "/src/p",
+			"agent-sandbox.project-id": "p-1", "agent-sandbox.name": "dev",
+		}},
 		"volume": {Volume(p), map[string]string{
 			"agent-sandbox": "1", "agent-sandbox.project": "/src/p", "agent-sandbox.project-id": "p-1",
 		}},

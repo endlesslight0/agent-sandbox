@@ -139,6 +139,7 @@ func TestValidate(t *testing.T) {
 		{Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb-my-project"},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/home/u/.claude"}},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/src/proj/.claude/hooks"}},
+		{Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
 		{Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"/p/.git"}, RoBindFrom: []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}}},
 	} {
 		if err := ok.Validate(); err != nil {
@@ -151,7 +152,10 @@ func TestValidate(t *testing.T) {
 		"proxy uid":             {Network: "allowlist", Idle: time.Minute, UID: ProxyID},
 		"unknown network":       {Network: "wide", Idle: time.Minute, UID: 1000},
 		"unknown profile":       {Network: "open", Profile: "wide", Idle: time.Minute, UID: 1000},
-		"vmnet unsupported":     {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000},
+		"vmnet no gateway":      {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000},
+		"vmnet bad gateway":     {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.0/24"},
+		"vmnet v6 gateway":      {Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "fd00::1"},
+		"gateway on pasta":      {Network: "restricted", Profile: "pasta", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
 		"no idle":               {Network: "open", UID: 1000},
 		"root uid":              {Network: "open", Idle: time.Minute},
 		"nobody uid":            {Network: "open", Idle: time.Minute, UID: NobodyID},

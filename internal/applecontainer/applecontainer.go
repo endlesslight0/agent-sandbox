@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -616,7 +618,7 @@ func ignoreNotFound(err error, kind string) error {
 }
 
 // isNotFound reports whether err is the CLI's exit-1 "not found" diagnostic
-// for the given object kind ("image", "volume" or "container").
+// for the given object kind ("image", "volume", "network" or "container").
 // Only the diagnostic shape "Error: <kind> [name] not found[: name]" counts;
 // other exit codes, or unrelated "not found" messages (a missing config file,
 // helper or wrapper error), are not a missing object.
@@ -710,4 +712,283 @@ func (c Client) SessionCount(ctx context.Context, nameOrID string) (int, error) 
 		return 0, fmt.Errorf("parsing _sessions output %q: %w", strings.TrimSpace(string(out)), err)
 	}
 	return n, nil
+}
+
+// networkTimeout bounds every `container network` call. Apple's network
+// helper can wedge (for example when vmnet's address pool is exhausted) and
+// then blocks every network operation without a timeout.
+const networkTimeout = 15 * time.Second
+
+// networkPoll and networkSettle pace the wait for a parallel create.
+var networkPoll, networkSettle = 100 * time.Millisecond, networkTimeout
+
+// vmnetPool is vmnet's automatic NAT pool. Networks created without
+// --subnet take /24s from it: 64 in all, the default network included. A
+// network beyond that does not fail; Apple's helper hangs.
+var vmnetPool = netip.MustParsePrefix("192.168.64.0/18")
+
+const vmnetPoolSize = 64
+
+type networkJSON struct {
+	ID            string `json:"id"`
+	Configuration struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"configuration"`
+	Status struct {
+		IPv4Gateway string `json:"ipv4Gateway"`
+		IPv4Subnet  string `json:"ipv4Subnet"`
+	} `json:"status"`
+}
+
+var errNetworkTimeout = errors.New("container network timeout")
+
+// networkOutput runs a `container network` subcommand with networkTimeout.
+func (c Client) networkOutput(ctx context.Context, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, networkTimeout, errNetworkTimeout)
+	defer cancel()
+	out, err := c.R.Output(ctx, append([]string{"network"}, args...)...)
+	if context.Cause(ctx) == errNetworkTimeout {
+		return out, networkTimeoutError(args)
+	}
+	return out, err
+}
+
+// networkTimeoutError explains a hung `container network` call. Every
+// subcommand but list ends in the name of the one network it works on, which
+// names the helper to restart; list has no single network, so it names the
+// launchctl command generically.
+func networkTimeoutError(args []string) error {
+	if args[0] == "list" {
+		return fmt.Errorf("`container network list` did not finish in %s: Apple's network helpers may be wedged; "+
+			"find the stuck helper with `launchctl list | grep container-network-vmnet` and remove it with "+
+			"`launchctl bootout gui/%d/<label>` (or `container system stop` and `container system start`), then retry",
+			networkTimeout, os.Getuid())
+	}
+	return fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
+		"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
+		args[0], networkTimeout, os.Getuid(), args[len(args)-1])
+}
+
+// inspectNetwork returns the network, or ok=false if it does not exist.
+func (c Client) inspectNetwork(ctx context.Context, name string) (networkJSON, bool, error) {
+	out, err := c.networkOutput(ctx, "inspect", name)
+	if isNotFound(err, "network") {
+		return networkJSON{}, false, nil
+	}
+	if err != nil {
+		return networkJSON{}, false, err
+	}
+	var ns []networkJSON
+	if err := json.Unmarshal(out, &ns); err != nil {
+		return networkJSON{}, false, fmt.Errorf("parsing container network inspect output: %w", err)
+	}
+	if len(ns) != 1 {
+		return networkJSON{}, false, fmt.Errorf("container network inspect %s: %d results", name, len(ns))
+	}
+	return ns[0], true, nil
+}
+
+func (c Client) listNetworks(ctx context.Context) ([]networkJSON, error) {
+	out, err := c.networkOutput(ctx, "list", "--format", "json")
+	if err != nil {
+		return nil, err
+	}
+	var ns []networkJSON
+	if err := json.Unmarshal(out, &ns); err != nil {
+		return nil, fmt.Errorf("parsing container network list output: %w", err)
+	}
+	return ns, nil
+}
+
+// validateNetworkOwnership refuses a same-named network that is not an
+// agent-sandbox network of this sandbox (managed plus matching labels such as
+// project ID/name), so an unlabelled or foreign network is never joined,
+// reused or deleted.
+func validateNetworkOwnership(n networkJSON, name string, want map[string]string) error {
+	if !labels.IsOwned(n.Configuration.Labels) {
+		return fmt.Errorf("network %s exists but is not an agent-sandbox network; refusing to use or remove it", name)
+	}
+	if !matches(n.Configuration.Labels, want) {
+		return fmt.Errorf("network %s exists but does not have this sandbox's labels; refusing to use or remove it", name)
+	}
+	return nil
+}
+
+// requireCompleteNetworkLabels refuses expectations that do not carry the
+// complete labels.Network set: managed value plus non-empty project root,
+// project ID and sandbox name.
+func requireCompleteNetworkLabels(want map[string]string) error {
+	if !labels.IsOwned(want) || want[labels.Project] == "" || want[labels.ProjectID] == "" || want[labels.Name] == "" {
+		return errors.New("expected agent-sandbox network labels are incomplete (managed, project root, project ID and sandbox name are required)")
+	}
+	return nil
+}
+
+// cleanupCreatedNetwork removes a network this call created after a later
+// step failed, using a non-cancelled context so a cancelled start still
+// cleans up. NetworkRemove re-inspects and re-validates full ownership before
+// deleting, so a swapped or foreign network is refused rather than removed.
+func (c Client) cleanupCreatedNetwork(ctx context.Context, name string, want map[string]string, created bool, cause error) error {
+	if !created {
+		return cause
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), networkTimeout)
+	defer cancel()
+	if err := c.NetworkRemove(cleanupCtx, name, want); err != nil {
+		return errors.Join(cause, fmt.Errorf("removing network %s created by this start: %w", name, err))
+	}
+	return cause
+}
+
+// parallel create outcomes: an already-existing or pending network belongs to
+// another invocation (or may still be being created by one), so it is adopted
+// only after inspect proves it carries our labels. Any other create error may
+// have committed and is probed with a non-cancelled context.
+func parallelCreateError(err error) (pending, parallel bool) {
+	if err == nil {
+		return false, false
+	}
+	msg := err.Error()
+	if ee, ok := errors.AsType[*engine.ExitError](err); ok {
+		msg = ee.Stderr
+	}
+	low := strings.ToLower(msg)
+	if strings.Contains(low, "has a pending operation") {
+		return true, true
+	}
+	if strings.Contains(low, "already exists") {
+		return false, true
+	}
+	return false, false
+}
+
+// EnsureNetwork implements engine.Engine.
+func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]string) (string, bool, error) {
+	if err := requireCompleteNetworkLabels(want); err != nil {
+		return "", false, fmt.Errorf("network %s: refusing to ensure a network: %w", name, err)
+	}
+	n, ok, err := c.inspectNetwork(ctx, name)
+	if err != nil {
+		return "", false, err
+	}
+	created := false
+	if !ok {
+		all, err := c.listNetworks(ctx)
+		if err != nil {
+			return "", false, err
+		}
+		inPool := 0
+		for _, n := range all {
+			p, perr := netip.ParsePrefix(n.Status.IPv4Subnet)
+			if perr != nil || vmnetPool.Overlaps(p) {
+				// An overlapping subnet and a missing or unparseable one both
+				// count toward the pool cap. The guard fails closed when the
+				// listing is not understood; a malformed or foreign listing
+				// may refuse before 64 valid pool entries exist.
+				inPool++
+			}
+		}
+		if inPool >= vmnetPoolSize {
+			return "", false, fmt.Errorf("the Apple container network pool is full (%d networks in %s); "+
+				"remove unused sandboxes with `agent-sandbox prune` or `agent-sandbox stop`", inPool, vmnetPool)
+		}
+		args := append([]string{"create"}, labels.Args(want)...)
+		_, createErr := c.networkOutput(ctx, append(args, name)...)
+		pending, parallel := parallelCreateError(createErr)
+		switch {
+		case createErr == nil:
+			created = true
+		case !parallel:
+			// The create may have committed before returning an error
+			// (cancellation, timeout or a lost response). Probe with a
+			// non-cancelled short context; if the network exists with our
+			// complete labels, report it as possibly created by this call
+			// with the original error. It is not deleted here: labels do
+			// not prove this call created it, so the caller removes it
+			// under the sandbox lock only when no container of the sandbox
+			// remains.
+			original := fmt.Errorf("creating network %s: %w", name, createErr)
+			probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), networkTimeout)
+			probed, exists, perr := c.inspectNetwork(probeCtx, name)
+			cancel()
+			if perr != nil {
+				return "", false, errors.Join(original, fmt.Errorf("checking whether network %s was created: %w", name, perr))
+			}
+			if !exists {
+				return "", false, original
+			}
+			if verr := validateNetworkOwnership(probed, name, want); verr != nil {
+				return "", false, errors.Join(original, verr)
+			}
+			return "", true, original
+		}
+		// A parallel invocation may have created it first: then it exists.
+		// While that create is still running, ours fails with "pending
+		// operation" and inspect says "not found" for a moment longer.
+		deadline := time.Now().Add(networkSettle)
+		for {
+			if n, ok, err = c.inspectNetwork(ctx, name); err != nil {
+				return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, err)
+			}
+			if ok || !pending || time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, ctx.Err())
+			case <-time.After(networkPoll):
+			}
+		}
+		if !ok {
+			if createErr != nil {
+				return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, fmt.Errorf("creating network %s: %w", name, createErr))
+			}
+			return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, fmt.Errorf("network %s missing after create", name))
+		}
+	}
+	if err := validateNetworkOwnership(n, name, want); err != nil {
+		return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, err)
+	}
+	gw, err := netip.ParseAddr(n.Status.IPv4Gateway)
+	if err != nil || !gw.Is4() {
+		err = fmt.Errorf("network %s has no IPv4 gateway (%q)", name, n.Status.IPv4Gateway)
+		return "", false, c.cleanupCreatedNetwork(ctx, name, want, created, err)
+	}
+	return gw.String(), created, nil
+}
+
+// NetworkRemove implements engine.Engine. Apple's delete exits 1 both for a
+// missing network and one still in use, so expected labels, existence and
+// full ownership are checked first; an unlabelled network or one with another
+// sandbox's labels is never deleted. The expected labels are validated as the
+// complete labels.Network set (managed plus project root, project ID and
+// sandbox name) before inspecting anything.
+func (c Client) NetworkRemove(ctx context.Context, name string, want map[string]string) error {
+	if err := requireCompleteNetworkLabels(want); err != nil {
+		return fmt.Errorf("refusing to remove network %s: %w", name, err)
+	}
+	n, ok, err := c.inspectNetwork(ctx, name)
+	if err != nil || !ok {
+		return err
+	}
+	if err := validateNetworkOwnership(n, name, want); err != nil {
+		return err
+	}
+	_, err = c.networkOutput(ctx, "delete", name)
+	return ignoreNotFound(err, "network")
+}
+
+// ListNetworks implements engine.Engine. Apple's list has no --filter.
+func (c Client) ListNetworks(ctx context.Context, want map[string]string) ([]engine.Network, error) {
+	all, err := c.listNetworks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []engine.Network
+	for _, n := range all {
+		if matches(n.Configuration.Labels, want) {
+			out = append(out, engine.Network{Name: n.ID, Labels: n.Configuration.Labels})
+		}
+	}
+	return out, nil
 }

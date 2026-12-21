@@ -1,7 +1,7 @@
 // Package labels is the one definition of the podman labels agent-sandbox
-// puts on its containers, volumes and images (spec 2.1). Lookup, status,
-// stop and prune all find objects by them; nothing is parsed back from
-// names.
+// puts on its containers, volumes, networks and images (spec 2.1). Lookup,
+// status, stop and prune all find objects by them; nothing is parsed back
+// from names.
 //
 // Labels outlive the binary that set them, so a key or value must never
 // change: containers, volumes and images created by an older version would
@@ -25,7 +25,7 @@ const (
 	Project = "agent-sandbox.project"
 	// ProjectID is the project ID (spec 2.1).
 	ProjectID = "agent-sandbox.project-id"
-	// Name is the sandbox name (containers).
+	// Name is the sandbox name (containers and networks).
 	Name = "agent-sandbox.name"
 	// ImageID is the podman image ID a container was started from.
 	ImageID = "agent-sandbox.image-id"
@@ -78,6 +78,12 @@ func Container(p project.Project, name, gitMode, imageID, binaryHash string) map
 // Lookup returns the filter that identifies one sandbox's container.
 func Lookup(projectID, name string) map[string]string {
 	return map[string]string{ProjectID: projectID, Name: name}
+}
+
+// Network returns the labels of a sandbox's own network (Apple container),
+// which is named after its container.
+func Network(p project.Project, name string) map[string]string {
+	return map[string]string{Managed: ManagedValue, Project: p.Root, ProjectID: p.ID, Name: name}
 }
 
 // Volume returns the labels of a project's volumes. The root lets

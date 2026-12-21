@@ -3,6 +3,7 @@
 package initd
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,5 +82,24 @@ func TestEnsureReadyDirIsSearchable(t *testing.T) {
 		t.Fatal(err)
 	} else if fi.Mode().Perm() != 0o700 {
 		t.Errorf("symlink target mode changed: %v, want 0700", fi.Mode().Perm())
+	}
+}
+
+func TestNetInputsCarriesVMNetProfileAndGateway(t *testing.T) {
+	rc := filepath.Join(t.TempDir(), "resolv.conf")
+	if err := os.WriteFile(rc, []byte("nameserver 192.168.65.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in, err := netInputs(Options{
+		Network:      "restricted",
+		Profile:      "vmnet",
+		VmnetGateway: "192.168.65.1",
+		ResolvConf:   rc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Profile != "vmnet" || in.Gateway != netip.MustParseAddr("192.168.65.1") {
+		t.Errorf("netInputs Profile=%q Gateway=%v, want vmnet 192.168.65.1", in.Profile, in.Gateway)
 	}
 }

@@ -469,3 +469,17 @@ func (c Client) Logs(ctx context.Context, nameOrID string, w io.Writer) error {
 	}
 	return nil
 }
+
+// EnsureNetwork implements engine.Engine. pasta gives every container its
+// own network namespace, so there is nothing to create.
+func (c Client) EnsureNetwork(context.Context, string, map[string]string) (string, bool, error) {
+	return "", false, nil
+}
+
+// NetworkRemove implements engine.Engine; podman sandboxes have no network.
+func (c Client) NetworkRemove(context.Context, string, map[string]string) error { return nil }
+
+// ListNetworks implements engine.Engine; podman sandboxes have no network.
+func (c Client) ListNetworks(context.Context, map[string]string) ([]engine.Network, error) {
+	return nil, nil
+}

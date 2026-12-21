@@ -3,6 +3,7 @@ package applecontainer_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -17,6 +19,7 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/prune"
 )
 
@@ -358,6 +361,8 @@ func TestNotFoundRequiresExitOneAndTargetKind(t *testing.T) {
 		{1, "Error: image helper not found"},
 		{1, "Error: volume helper not found"},
 		{1, "Error: container helper not found"},
+		{1, "Error: network helper not found"},
+		{1, "Error: network config file not found"},
 	} {
 		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 			return applecontainertest.Result{Code: tc.code, Out: tc.out}
@@ -374,6 +379,9 @@ func TestNotFoundRequiresExitOneAndTargetKind(t *testing.T) {
 		}
 		if err := c.Remove(context.Background(), "c"); err == nil {
 			t.Errorf("code %d %q: Remove treated as missing", tc.code, tc.out)
+		}
+		if err := c.NetworkRemove(context.Background(), "net", labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")); err == nil {
+			t.Errorf("code %d %q: NetworkRemove treated as missing", tc.code, tc.out)
 		}
 	}
 	// Exit 1 with the target's diagnostic is missing/successful cleanup.
@@ -765,3 +773,567 @@ func TestInitVolumeRefuses(t *testing.T) {
 		t.Errorf("InitVolume = %v, want the host-directory refusal", err)
 	}
 }
+func networkJSON(name, subnet, gw string, l map[string]string) string {
+	return `{"id":"` + name + `","configuration":{"name":"` + name + `","mode":"nat","labels":` + labelsJSON(l) +
+		`},"status":{"ipv4Gateway":"` + gw + `","ipv4Subnet":"` + subnet + `"}}`
+}
+
+// Each sandbox gets its own network (as each Linux sandbox gets its own
+// pasta namespace). EnsureNetwork creates it once, with labels, and returns
+// its gateway for --vmnet-gateway.
+func TestEnsureNetworkCreatesOnceAndReturnsGateway(t *testing.T) {
+	netLabels := map[string]string{
+		labels.Managed: labels.ManagedValue, labels.Project: "/src/p", labels.ProjectID: "p-1", labels.Name: "default",
+	}
+	created := false
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			if !created {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", netLabels) + "]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: "[" + networkJSON("default", "192.168.64.0/24", "192.168.64.1", nil) + "]"}
+		case args[0] == "network" && args[1] == "create":
+			created = true
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	ctx := context.Background()
+	for range 2 {
+		gw, _, err := client(f).EnsureNetwork(ctx, "asb-p-default", netLabels)
+		if err != nil || gw != "192.168.65.1" {
+			t.Fatalf("EnsureNetwork = %q, %v", gw, err)
+		}
+	}
+	creates := f.CallsWith("network", "create")
+	if len(creates) != 1 {
+		t.Fatalf("network create called %d times", len(creates))
+	}
+	want := append([]string{"network", "create"}, labels.Args(netLabels)...)
+	want = append(want, "asb-p-default")
+	if diff := cmp.Diff(want, creates[0]); diff != "" {
+		t.Errorf("create argv (-want +got):\n%s", diff)
+	}
+}
+
+// vmnet's automatic pool (192.168.64.0/18) holds 64 /24s, default included.
+// A 65th network does not fail: Apple's helper hangs. Refuse before that.
+func TestEnsureNetworkRefusesWhenPoolIsFull(t *testing.T) {
+	netLabels := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	var nets []string
+	for i := range 64 {
+		n := strconv.Itoa(64 + i)
+		nets = append(nets, networkJSON("n"+n, "192.168."+n+".0/24", "192.168."+n+".1", nil))
+	}
+	nets = append(nets, networkJSON("explicit", "10.250.1.0/24", "10.250.1.1", nil))
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		case "list":
+			return applecontainertest.Result{Out: "[" + strings.Join(nets, ",") + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	_, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", netLabels)
+	if err == nil || !strings.Contains(err.Error(), "agent-sandbox prune") {
+		t.Errorf("full pool: err = %v", err)
+	}
+	if len(f.CallsWith("network", "create")) != 0 {
+		t.Error("created a network with the pool full")
+	}
+}
+
+// An unparseable or missing subnet in the listing must count toward the pool
+// so the guard fails closed instead of creating a 65th network.
+func TestEnsureNetworkRefusesWhenPoolHasUnparseableSubnet(t *testing.T) {
+	netLabels := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	var nets []string
+	for i := range 63 {
+		n := strconv.Itoa(64 + i)
+		nets = append(nets, networkJSON("n"+n, "192.168."+n+".0/24", "192.168."+n+".1", nil))
+	}
+	nets = append(nets, networkJSON("weird", "not-a-subnet", "192.168.99.1", nil))
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		case "list":
+			return applecontainertest.Result{Out: "[" + strings.Join(nets, ",") + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	_, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", netLabels)
+	if err == nil || !strings.Contains(err.Error(), "agent-sandbox prune") {
+		t.Errorf("unparseable-subnet pool: err = %v", err)
+	}
+	if len(f.CallsWith("network", "create")) != 0 {
+		t.Error("created a network with an unparseable-subnet pool entry")
+	}
+}
+
+func TestNetworkRemoveAndList(t *testing.T) {
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	want := labels.Network(proj, "default")
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[1] == "inspect" && args[2] == "gone":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: gone"}
+		case args[1] == "inspect":
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+		case args[1] == "list":
+			return applecontainertest.Result{Out: "[" + networkJSON("default", "192.168.64.0/24", "192.168.64.1", nil) + "," +
+				networkJSON("asb-p-default", "192.168.65.0/24", "192.168.65.1", want) + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	ctx := context.Background()
+	if err := client(f).NetworkRemove(ctx, "gone", want); err != nil {
+		t.Errorf("removing a missing network: %v", err)
+	}
+	if err := client(f).NetworkRemove(ctx, "asb-p-default", want); err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff([][]string{{"network", "delete", "asb-p-default"}}, f.CallsWith("network", "delete")); diff != "" {
+		t.Errorf("delete calls (-want +got):\n%s", diff)
+	}
+	ns, err := client(f).ListNetworks(ctx, map[string]string{labels.Managed: labels.ManagedValue, labels.ProjectID: "p-1"})
+	if err != nil || len(ns) != 1 || ns[0].Name != "asb-p-default" || ns[0].Labels[labels.Name] != "default" {
+		t.Errorf("ListNetworks = %+v, %v", ns, err)
+	}
+}
+
+// A same-named network without agent-sandbox labels (or with another
+// sandbox's labels) is never joined or deleted.
+func TestNetworksRefuseForeignOrUnlabelled(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	for name, gotLabels := range map[string]map[string]string{
+		"unlabelled": nil,
+		"other project": {
+			labels.Managed: labels.ManagedValue, labels.ProjectID: "other-99999999", labels.Name: "default",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+				if args[0] == "network" && args[1] == "inspect" {
+					return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", gotLabels) + "]"}
+				}
+				return applecontainertest.Result{}
+			}}
+			c := client(f)
+			if _, _, err := c.EnsureNetwork(context.Background(), "asb-p-default", want); err == nil {
+				t.Error("EnsureNetwork adopted a foreign network")
+			}
+			if n := len(f.CallsWith("network", "create")); n != 0 {
+				t.Errorf("created a network: %d", n)
+			}
+			if n := len(f.CallsWith("network", "delete")); n != 0 {
+				t.Errorf("deleted a network on mismatch: %d", n)
+			}
+			if err := c.NetworkRemove(context.Background(), "asb-p-default", want); err == nil {
+				t.Errorf("NetworkRemove deleted a %s network", name)
+			}
+			if n := len(f.CallsWith("network", "delete")); n != 0 {
+				t.Errorf("deleted a %s network: %d", name, n)
+			}
+		})
+	}
+}
+
+// NetworkRemove refuses to delete a matching network when the caller cannot
+// supply the complete expected labels.Network set (for example an unknown
+// project root from prune), even if only the managed label matches.
+func TestNetworkRemoveRequiresCompleteExpectedLabels(t *testing.T) {
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	want := labels.Network(proj, "default")
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		if args[0] == "network" && args[1] == "inspect" {
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	c := client(f)
+	for name, incomplete := range map[string]map[string]string{
+		"nil":        nil,
+		"owned only": {labels.Managed: labels.ManagedValue},
+		"no root": {
+			labels.Managed: labels.ManagedValue, labels.ProjectID: "p-1", labels.Name: "default",
+		},
+		"no project ID": {
+			labels.Managed: labels.ManagedValue, labels.Project: "/src/p", labels.Name: "default",
+		},
+		"no name": {
+			labels.Managed: labels.ManagedValue, labels.Project: "/src/p", labels.ProjectID: "p-1",
+		},
+	} {
+		if err := c.NetworkRemove(context.Background(), "asb-p-default", incomplete); err == nil || !strings.Contains(err.Error(), "incomplete") {
+			t.Errorf("%s expected labels: NetworkRemove = %v, want incomplete refusal", name, err)
+		}
+		if _, _, err := c.EnsureNetwork(context.Background(), "asb-p-default", incomplete); err == nil || !strings.Contains(err.Error(), "incomplete") {
+			t.Errorf("%s expected labels: EnsureNetwork = %v, want incomplete refusal", name, err)
+		}
+	}
+	if n := len(f.CallsWith("network", "delete")); n != 0 {
+		t.Errorf("deleted a network with incomplete expected labels: %d", n)
+	}
+	if n := len(f.CallsWith("network", "inspect")); n != 0 {
+		t.Errorf("inspected with incomplete expected labels: %d", n)
+	}
+	// The same refusal happens before inspect for an absent network too.
+	absent := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+	}}
+	if err := client(absent).NetworkRemove(context.Background(), "asb-p-default", map[string]string{labels.Managed: labels.ManagedValue}); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Errorf("absent network with incomplete expectations = %v, want refusal", err)
+	}
+	if len(absent.Calls()) != 0 {
+		t.Errorf("absent network check called the CLI with incomplete expectations: %q", absent.Calls())
+	}
+}
+
+// A network created by this call is removed again when a post-create step
+// (inspect, label/gateway validation or cancellation) fails.
+func TestEnsureNetworkCleansUpAfterCreateFailure(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	for name, tc := range map[string]struct {
+		afterCreate func(args []string, inspect int) applecontainertest.Result
+	}{
+		"inspect error": {
+			afterCreate: func(args []string, inspect int) applecontainertest.Result {
+				if inspect == 1 {
+					return applecontainertest.Result{Code: 1, Out: "Error: permission denied"}
+				}
+				return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+			},
+		},
+		"missing gateway": {
+			afterCreate: func(args []string, inspect int) applecontainertest.Result {
+				return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "", want) + "]"}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			created := false
+			inspects := 0
+			f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+				switch {
+				case args[0] == "network" && args[1] == "inspect":
+					if !created {
+						return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+					}
+					inspects++
+					return tc.afterCreate(args, inspects)
+				case args[0] == "network" && args[1] == "list":
+					return applecontainertest.Result{Out: "[]"}
+				case args[0] == "network" && args[1] == "create":
+					created = true
+					return applecontainertest.Result{}
+				case args[0] == "network" && args[1] == "delete":
+					created = false
+					return applecontainertest.Result{}
+				}
+				return applecontainertest.Result{}
+			}}
+			if _, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", want); err == nil {
+				t.Fatal("EnsureNetwork succeeded despite post-create failure")
+			}
+			if n := len(f.CallsWith("network", "delete", "asb-p-default")); n != 1 {
+				t.Errorf("created network cleanup calls = %d, want 1: %q", n, f.Calls())
+			}
+		})
+	}
+}
+
+// cleanupCreatedNetwork re-inspects and re-validates labels before deleting,
+// so a network swapped to foreign ownership between create and cleanup is
+// refused and left untouched.
+func TestEnsureNetworkCleanupRefusesSwappedForeignNetwork(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	foreign := map[string]string{
+		labels.Managed: labels.ManagedValue, labels.Project: "/src/other",
+		labels.ProjectID: "p-1", labels.Name: "default",
+	}
+	created := false
+	inspects := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			if !created {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			inspects++
+			if inspects == 1 {
+				return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "", want) + "]"}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", foreign) + "]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "create":
+			created = true
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	_, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", want)
+	if err == nil || !strings.Contains(err.Error(), "labels") {
+		t.Errorf("EnsureNetwork = %v, want cleanup ownership refusal", err)
+	}
+	if n := len(f.CallsWith("network", "delete")); n != 0 {
+		t.Errorf("swapped foreign network deleted %d times", n)
+	}
+}
+
+// A create error that may have committed is probed with a non-cancelled
+// context. EnsureNetwork never deletes on that path: an existing network
+// carrying our complete labels is reported as possibly created by this call
+// (created=true) with the original error, so the caller removes it under the
+// sandbox lock only when no container of the sandbox remains; no network
+// means created=false; a foreign or unlabelled one is refused.
+func TestEnsureNetworkHandlesAmbiguousCreateError(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	for name, tc := range map[string]struct {
+		committed   bool
+		foreign     map[string]string
+		wantDelete  int
+		wantCreated bool
+		wantErrSub  string
+	}{
+		"committed is left to the caller": {
+			committed:   true,
+			wantDelete:  0,
+			wantCreated: true,
+		},
+		"not created does not delete": {
+			committed:  false,
+			wantDelete: 0,
+		},
+		"foreign network refused": {
+			committed: true,
+			foreign: map[string]string{
+				labels.Managed: labels.ManagedValue, labels.Project: "/src/other",
+				labels.ProjectID: "p-1", labels.Name: "default",
+			},
+			wantDelete: 0,
+			wantErrSub: "labels",
+		},
+		"unlabelled network refused": {
+			committed:  true,
+			foreign:    map[string]string{"x": "y"},
+			wantDelete: 0,
+			wantErrSub: "not an agent-sandbox network",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			created := false
+			deleted := false
+			f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+				switch {
+				case args[0] == "network" && args[1] == "inspect":
+					if !created || deleted {
+						return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+					}
+					labelsFor := want
+					if tc.foreign != nil {
+						labelsFor = tc.foreign
+					}
+					return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", labelsFor) + "]"}
+				case args[0] == "network" && args[1] == "list":
+					return applecontainertest.Result{Out: "[]"}
+				case args[0] == "network" && args[1] == "create":
+					created = tc.committed
+					return applecontainertest.Result{Code: 1, Out: "Error: network helper failed"}
+				case args[0] == "network" && args[1] == "delete":
+					deleted = true
+					return applecontainertest.Result{}
+				}
+				return applecontainertest.Result{}
+			}}
+			_, created, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", want)
+			if err == nil || !strings.Contains(err.Error(), "creating network") && !strings.Contains(err.Error(), "network helper failed") {
+				t.Fatalf("EnsureNetwork = %v, want the original create error", err)
+			}
+			if created != tc.wantCreated {
+				t.Errorf("created = %v, want %v", created, tc.wantCreated)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Errorf("error %q lacks %q", err, tc.wantErrSub)
+			}
+			n := len(f.CallsWith("network", "delete"))
+			if n != tc.wantDelete {
+				t.Errorf("network deletes = %d, want %d: %q", n, tc.wantDelete, f.Calls())
+			}
+		})
+	}
+}
+
+// Cancellation while create is in flight still probes, with a non-cancelled
+// context, for a network the create committed and reports it as possibly
+// created, so the caller's locked cleanup removes it.
+func TestEnsureNetworkReportsCanceledCommittedCreate(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	ctx, cancel := context.WithCancel(context.Background())
+	created := false
+	deleted := false
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			if !created || deleted {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+		case args[0] == "network" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "create":
+			created = true
+			cancel()
+			return applecontainertest.Result{Err: context.Canceled}
+		case args[0] == "network" && args[1] == "delete":
+			deleted = true
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	_, created, err := client(f).EnsureNetwork(ctx, "asb-p-default", want)
+	if err == nil {
+		t.Fatal("EnsureNetwork succeeded after cancelled create error")
+	}
+	if !created {
+		t.Error("committed canceled create not reported as created")
+	}
+	if n := len(f.CallsWith("network", "delete")); n != 0 {
+		t.Errorf("EnsureNetwork deleted without the sandbox lock and container check: %q", f.Calls())
+	}
+}
+
+// Two invocations starting the same sandbox may both create its network;
+// the one that loses the race uses the winner's.
+func TestEnsureNetworkToleratesAParallelCreate(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	inspects := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			inspects++
+			if inspects == 1 {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+		case "list":
+			return applecontainertest.Result{Out: "[]"}
+		case "create":
+			return applecontainertest.Result{Code: 1, Out: "Error: network already exists"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	gw, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", want)
+	if err != nil || gw != "192.168.65.1" {
+		t.Errorf("EnsureNetwork = %q, %v", gw, err)
+	}
+	if n := len(f.CallsWith("network", "delete")); n != 0 {
+		t.Errorf("deleted the winner's network: %q", f.Calls())
+	}
+}
+
+// A parallel create still in flight makes Apple refuse ours with "pending
+// operation" while inspect still says "not found" (measured: ~250 ms).
+func TestEnsureNetworkWaitsForAPendingParallelCreate(t *testing.T) {
+	defer applecontainer.SetNetworkPacing(time.Millisecond, time.Second)()
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	inspects := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			inspects++
+			if inspects <= 3 {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+		case "list":
+			return applecontainertest.Result{Out: "[]"}
+		case "create":
+			return applecontainertest.Result{Code: 1, Out: "Error: network " + args[len(args)-1] + " has a pending operation"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	gw, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", want)
+	if err != nil || gw != "192.168.65.1" {
+		t.Errorf("EnsureNetwork = %q, %v", gw, err)
+	}
+}
+
+// A pending operation that never settles is an error, not a hang.
+func TestEnsureNetworkGivesUpOnAStuckPendingCreate(t *testing.T) {
+	defer applecontainer.SetNetworkPacing(time.Millisecond, 20*time.Millisecond)()
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[1] {
+		case "inspect":
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		case "list":
+			return applecontainertest.Result{Out: "[]"}
+		case "create":
+			return applecontainertest.Result{Code: 1, Out: "Error: network " + args[len(args)-1] + " has a pending operation"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	if _, _, err := client(f).EnsureNetwork(context.Background(), "asb-p-default", want); err == nil || !strings.Contains(err.Error(), "pending operation") {
+		t.Errorf("EnsureNetwork error = %v, want the pending operation", err)
+	}
+}
+
+// The wedged-helper hint names the sandbox's network; `network list` has
+// none, so it must not invent one from its last argument.
+func TestNetworkTimeoutHint(t *testing.T) {
+	del := applecontainer.NetworkTimeoutError([]string{"delete", "asb-p-default"}).Error()
+	if !strings.Contains(del, "container-network-vmnet.asb-p-default`") {
+		t.Errorf("delete hint = %q", del)
+	}
+	list := applecontainer.NetworkTimeoutError([]string{"list", "--format", "json"}).Error()
+	if strings.Contains(list, "vmnet.json") {
+		t.Errorf("list hint names a network: %q", list)
+	}
+	if !strings.Contains(list, "launchctl bootout") || !strings.Contains(list, "container network list") {
+		t.Errorf("list hint lacks the launchctl bootout fix or the command: %q", list)
+	}
+}
+
+type ctxErrorRunner struct{}
+
+func (ctxErrorRunner) Output(ctx context.Context, _ ...string) ([]byte, error) {
+	return nil, ctx.Err()
+}
+
+func (ctxErrorRunner) Stream(context.Context, engine.Stdio, ...string) (int, error) {
+	return 0, nil
+}
+
+// A caller's own expired deadline is not a wedged Apple network helper.
+func TestNetworkDeadlineDoesNotBlameHelper(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	c := applecontainer.Client{R: ctxErrorRunner{}}
+	_, err := c.ListNetworks(ctx, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("ListNetworks = %v, want context deadline exceeded", err)
+	}
+	if strings.Contains(err.Error(), "launchctl bootout") {
+		t.Errorf("caller deadline blamed the helper: %v", err)
+	}
+}
+
+// One check decides "not found" for networks and for cleanup.
+func TestNotFoundIsCaseInsensitiveForNetworkInspect(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: "Error: Network Not Found: gone"}
+	}}
+	if err := client(f).NetworkRemove(context.Background(), "gone", labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")); err != nil {
+		t.Errorf("a missing network was an error: %v", err)
+	}
+}
+
+// `container image delete` removes an image a container uses (verified on
+// 1.7.1), so ImageRemove must refuse itself.

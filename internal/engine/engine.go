@@ -152,6 +152,22 @@ type Engine interface {
 	VolumeRemoveUnused(ctx context.Context, name string) error
 	ListVolumes(ctx context.Context, labels map[string]string) ([]Volume, error)
 
+	// EnsureNetwork creates the sandbox's own network if it is missing and
+	// returns its IPv4 gateway and whether this call created it. Apple
+	// container needs one network per sandbox for the isolation pasta gives
+	// each Linux sandbox; podman returns "" and false and creates nothing.
+	// With an error, created reports a network this call may have created
+	// and did not remove (an ambiguous create error with the labelled
+	// network present); the caller removes it under the sandbox lock only
+	// when no container of the sandbox remains. Callers hold the sandbox
+	// lock through the container start.
+	EnsureNetwork(ctx context.Context, name string, labels map[string]string) (string, bool, error)
+	// NetworkRemove removes a sandbox network carrying every expected label.
+	// A same-named network with missing or foreign labels is refused; a
+	// missing network is not an error.
+	NetworkRemove(ctx context.Context, name string, labels map[string]string) error
+	ListNetworks(ctx context.Context, labels map[string]string) ([]Network, error)
+
 	ListContainers(ctx context.Context, labels map[string]string) ([]Container, error)
 	Run(ctx context.Context, spec RunSpec) error
 	Exec(ctx context.Context, stdio Stdio, spec ExecSpec) (int, error)
