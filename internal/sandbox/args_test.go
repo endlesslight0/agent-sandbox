@@ -15,6 +15,7 @@ import (
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/seccomp"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -243,5 +244,18 @@ func TestInitCommandHostAddrs(t *testing.T) {
 	other.Command = InitCommand(config.Defaults(), 1000, host[:1])
 	if ConfigHash(in) != ConfigHash(other) {
 		t.Error("host addresses changed the config hash")
+	}
+}
+
+// The Apple sandbox's seccomp filter is podman's profile evaluated for the
+// capabilities podman gives a Linux sandbox; they must stay the same.
+func TestSeccompCapsMatchPodmanCaps(t *testing.T) {
+	var caps []string
+	for _, c := range seccomp.SandboxCaps {
+		caps = append(caps, strings.TrimPrefix(c, "CAP_"))
+	}
+	want := "--cap-add=" + strings.Join(caps, ",")
+	if args := runArgs(RunInput{}, nil); !slices.Contains(args, want) {
+		t.Errorf("podman run lacks %s: %q", want, args)
 	}
 }
