@@ -1,0 +1,432 @@
+package applecontainer
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"maps"
+	"net/netip"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
+	"k8c.io/agent-sandbox/internal/sandbox"
+	"k8c.io/agent-sandbox/internal/volstore"
+)
+
+// Input is everything the Apple container argv needs. Plan comes from
+// mounts.Build, the single source of what is visible and read-only.
+type Input struct {
+	Container string
+	Labels    map[string]string
+	Resources config.Resources
+	Plan      mounts.Plan
+	EnvFile   string // "" if there is no secrets file
+	Image     string
+	Command   []string // PID 1
+
+	// CommandWithBinds, if set, builds PID 1 from the lowered guest binds.
+	// Lower lowers the mounts once, calls it with the binds and then derives
+	// both the hash and the returned argv from that one lowering, so the
+	// policy hash, binds and _init flags cannot describe different states.
+	// Command is ignored when it is set.
+	CommandWithBinds func(GuestBinds) []string
+
+	// DataDir holds staged files for read-only single-file mounts.
+	DataDir string
+	// Stat reports whether a path is a directory without following a
+	// symlink. Required: Lower stays pure and never touches the filesystem
+	// itself.
+	Stat func(path string) (isDir bool, err error)
+	// Resolve resolves symlinks in a path; required. Lower calls it only to
+	// verify that a mount source still resolves to the canonical real path
+	// config validation accepted (Resolve(src) == src), never to replace it
+	// after validation.
+	Resolve func(path string) (string, error)
+}
+
+// SourceType is the host filesystem type Lower evaluated or guarantees for a
+// mount source.
+type SourceType int
+
+const (
+	SourceFile SourceType = iota
+	SourceDirectory
+)
+
+// SourceCheck records one host bind source path and expected type so the
+// caller can revalidate it immediately before container run.
+type SourceCheck struct {
+	Mount int    // index into Input.Plan.Mounts
+	Path  string // evaluated host source path (binary parent for BinaryPath)
+	Type  SourceType
+}
+
+// Staged is one host file copied into a directory that is then mounted
+// read-only at /run/asb-files/<n>; _init binds it over Path.
+type Staged struct {
+	Src  string // host file to copy
+	Path string // host path of the copy inside the staging directory
+}
+
+// RunArgs is the lowered `container run` argv plus the copies the caller
+// must make before running it.
+type RunArgs struct {
+	Args    []string
+	Staged  []Staged
+	Hash    string // policy hash, also the agent-sandbox.config label
+	Sources []SourceCheck
+}
+
+// GuestBinds are the guest-side binds the Apple container's PID 1 applies
+// after nftables and before the privilege drop: Ro entries are remounted
+// read-only, RoFrom entries are bound from a staged read-only directory over
+// their destination, Lock entries are made recursive self-bind mountpoints so
+// a protected overlay's parent cannot be renamed away, and RoRuntime entries
+// are runtime read-only directory targets to verify before writing ready.
+type GuestBinds struct {
+	Ro     []string
+	RoFrom []string // "src:dst"
+	// Lock are ancestor directories of read-only overlays that _init makes
+	// recursive self-bind mountpoints, so renaming a parent cannot move an
+	// overlay away and expose a writable path.
+	Lock []string
+	// RoRuntime are read-only directory mount targets applied by Apple
+	// container before _init runs; _init verifies each is still present and
+	// read-only after applying locks and binds, so a runtime directory
+	// overlay moved away during startup fails closed.
+	RoRuntime []string
+}
+
+// Lower turns the mount plan into Apple container's `run` argv and the
+// guest-side binds. It is pure: Stat is injected, and staging is returned
+// as a plan for the caller to materialize. It lowers the mounts once: the
+// returned argv, binds, staged copies and policy hash all come from that one
+// evaluation, so a path changing type or symlink target cannot make them
+// describe different filesystems.
+//
+// Apple's CLI cannot mount single files (only directories), so file-level
+// overlays happen inside the guest. A read-only file that no host bind
+// already shows is staged (copied) into a directory mounted at
+// /run/asb-files/<n>. A read-write single-file mount and worktree mode are
+// refused until their lowering lands.
+func Lower(in Input) (RunArgs, GuestBinds, error) {
+	lm, err := lowerMounts(in)
+	if err != nil {
+		return RunArgs{}, GuestBinds{}, err
+	}
+	command := in.Command
+	if in.CommandWithBinds != nil {
+		command = in.CommandWithBinds(lm.binds)
+	}
+	if len(command) == 0 {
+		return RunArgs{}, GuestBinds{}, fmt.Errorf("no PID 1 command")
+	}
+	// The policy hash covers the rendered argv without labels, image and
+	// host addresses; binary sources are normalized in lm.policyMounts. Both
+	// renderings come from the same lowering decisions.
+	hash := policyHash(runArgs(in, nil, "", lm.policyMounts, command), lm.staged)
+	l := maps.Clone(in.Labels)
+	if l == nil {
+		l = map[string]string{}
+	}
+	l[labels.Config] = hash
+	args := runArgs(in, l, in.Image, lm.realMounts, command)
+	return RunArgs{Args: args, Staged: lm.staged, Hash: hash, Sources: lm.sources}, lm.binds, nil
+}
+
+// loweredMounts is the result of evaluating every mount in the plan once.
+type loweredMounts struct {
+	realMounts   []string // --mount arguments with the real binary source
+	policyMounts []string // the same, with the binary source normalized for hashing
+	binds        GuestBinds
+	staged       []Staged
+	sources      []SourceCheck
+}
+
+func lowerMounts(in Input) (loweredMounts, error) {
+	var lm loweredMounts
+	if in.Stat == nil {
+		return lm, fmt.Errorf("lowering needs a Stat callback")
+	}
+	if in.Resolve == nil {
+		return lm, fmt.Errorf("lowering needs a Resolve callback")
+	}
+	if in.Plan.Worktree {
+		return lm, fmt.Errorf("worktree mode is not supported by Apple container yet")
+	}
+	if !filepath.IsAbs(in.DataDir) || filepath.Clean(in.DataDir) != in.DataDir {
+		return lm, fmt.Errorf("lowering needs a clean absolute data dir, got %q", in.DataDir)
+	}
+	if err := engine.CheckStagedName(in.Container); err != nil {
+		return lm, err
+	}
+	if len(in.Plan.Mounts) == 0 {
+		return lm, fmt.Errorf("the mount plan is empty")
+	}
+	tree := in.Plan.Mounts[0]
+	if tree.Volume || tree.HostVolume || tree.RO {
+		return lm, fmt.Errorf("the first mount must be the writable project, got %+v", tree)
+	}
+	push := func(args ...string) {
+		lm.realMounts = append(lm.realMounts, args...)
+		lm.policyMounts = append(lm.policyMounts, args...)
+	}
+	staged := 0
+	for i, m := range in.Plan.Mounts {
+		// Apple's lowering has no read-only form for runtime volumes
+		// (named or host-backed): refuse fail-closed instead of silently
+		// mounting them writable.
+		if m.RO && (m.HostVolume || m.Volume) {
+			kind := "host volume"
+			if m.Volume {
+				kind = "volume"
+			}
+			return lm, fmt.Errorf("%s mount %s -> %s cannot be read-only", kind, m.Src, m.Dst)
+		}
+		switch {
+		case m.Dst == mounts.BinaryPath:
+			// The staged binary is a file, which Apple cannot mount. Mount
+			// its content-addressed directory read-only and run
+			// BinaryPath from there. The policy hash normalizes its source
+			// (spec 2.4), so a new binary is stale, not a policy change.
+			dir := filepath.Dir(m.Src)
+			if err := checkSource(in, dir); err != nil {
+				return lm, err
+			}
+			if err := checkMountPath(dir, filepath.Dir(BinaryPath)); err != nil {
+				return lm, err
+			}
+			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: dir, Type: SourceDirectory})
+			lm.realMounts = append(lm.realMounts, "--mount", "type=bind,source="+dir+",target="+filepath.Dir(BinaryPath)+",readonly")
+			policyDir := filepath.Dir(mounts.HashBinarySrc)
+			lm.policyMounts = append(lm.policyMounts, "--mount", "type=bind,source="+policyDir+",target="+filepath.Dir(BinaryPath)+",readonly")
+			lm.binds.RoRuntime = append(lm.binds.RoRuntime, filepath.Dir(BinaryPath))
+		case m.HostVolume:
+			// Home and cache state are host directories on Apple container,
+			// shared by every sandbox VM of a project (spec 3.5).
+			if err := checkHostVolumeSource(in, m.Src); err != nil {
+				return lm, err
+			}
+			if err := checkMountPath(m.Src, m.Dst); err != nil {
+				return lm, err
+			}
+			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: m.Src, Type: SourceDirectory})
+			push("--mount", "type=bind,source="+m.Src+",target="+m.Dst)
+		case m.Volume:
+			// Apple plans always use HostVolume for home/cache state; reject
+			// a raw named runtime volume mount fail-closed rather than
+			// lowering a `-v name:dst` form without read-only support.
+			return lm, fmt.Errorf("runtime named volume mount %s -> %s is not supported by Apple container", m.Src, m.Dst)
+		default:
+			if err := checkSource(in, m.Src); err != nil {
+				return lm, err
+			}
+			isDir, err := in.Stat(m.Src)
+			if err != nil {
+				return lm, fmt.Errorf("stat %s: %w", m.Src, err)
+			}
+			kind := SourceFile
+			if isDir {
+				kind = SourceDirectory
+			}
+			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: m.Src, Type: kind})
+			if !isDir {
+				if !m.RO {
+					return lm, fmt.Errorf("single-file read-write mounts are not supported by Apple container; mount the directory containing %s", m.Src)
+				}
+				if mounts.ProvidedInPlace(m, in.Plan.Mounts, i) {
+					// A host bind already shows this very file; _init binds
+					// it to itself and remounts it read-only.
+					lm.binds.Ro = append(lm.binds.Ro, m.Dst)
+					continue
+				}
+				dir := filepath.Join(engine.StagedDir(in.DataDir, in.Container), strconv.Itoa(staged))
+				base := filepath.Base(m.Src)
+				target := "/run/asb-files/" + strconv.Itoa(staged)
+				if err := checkMountPath(dir, target); err != nil {
+					return lm, err
+				}
+				if err := checkMountPath(base, m.Dst); err != nil {
+					return lm, err
+				}
+				// _init runs inside the guest, where the staged directory is
+				// at target, not at its host path. It is a read-only runtime
+				// directory mount like any other: _init verifies it stays
+				// mounted read-only.
+				push("--mount", "type=bind,source="+dir+",target="+target+",readonly")
+				lm.binds.RoRuntime = append(lm.binds.RoRuntime, target)
+				path := filepath.Join(dir, base)
+				lm.staged = append(lm.staged, Staged{Src: m.Src, Path: path})
+				lm.binds.RoFrom = append(lm.binds.RoFrom, target+"/"+base+":"+m.Dst)
+				staged++
+				continue
+			}
+			if err := checkMountPath(m.Src, m.Dst); err != nil {
+				return lm, err
+			}
+			spec := "type=bind,source=" + m.Src + ",target=" + m.Dst
+			if m.RO {
+				spec += ",readonly"
+				lm.binds.RoRuntime = append(lm.binds.RoRuntime, m.Dst)
+			}
+			push("--mount", spec)
+		}
+	}
+	lm.binds.Lock = mounts.OverlayAncestors(in.Plan.Mounts)
+	return lm, nil
+}
+
+// runArgs renders the container run argv. image is empty for the policy
+// rendering, which hashes the same tokens without labels and image.
+func runArgs(in Input, l map[string]string, image string, mountArgs, command []string) []string {
+	args := []string{"run", "-d", "--name", in.Container}
+	args = append(args, labels.Args(l)...)
+	args = append(args,
+		"--cap-drop", "ALL",
+		// SYS_ADMIN lets PID 1 apply the guest-side read-only binds and
+		// ancestor locks.
+		"--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "SYS_ADMIN",
+		"--memory", in.Resources.Memory,
+		"--cpus", strconv.FormatFloat(in.Resources.CPUs, 'f', -1, 64),
+		"--ulimit", "nproc="+strconv.Itoa(in.Resources.PIDs),
+		"--network", "default",
+	)
+	args = append(args, mountArgs...)
+	if in.EnvFile != "" {
+		args = append(args, "--env-file", in.EnvFile)
+	}
+	if image != "" {
+		args = append(args, image)
+	}
+	return append(args, command...)
+}
+
+// policyHash is the sha256 of a render of the lowered argv without labels,
+// image, the content-addressed staged binary path or --host-addr (which
+// changes too often to be policy; spec 2.4, 4.4), plus every staged
+// read-only file's host source in mount order: the argv only carries the
+// private staged copy, so a source change with the same basename and
+// destination must still change the policy hash.
+func policyHash(args []string, staged []Staged) string {
+	h := sha256.New()
+	for _, a := range args {
+		if strings.HasPrefix(a, "--host-addr=") {
+			continue
+		}
+		h.Write([]byte(a))
+		h.Write([]byte{0})
+	}
+	for _, st := range staged {
+		h.Write([]byte("staged-source"))
+		h.Write([]byte{0})
+		h.Write([]byte(st.Src))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CheckSourceResolved verifies that a host bind source still resolves to the
+// exact real path validation accepted. A symlink swapped in after validation
+// (or any changed spelling) is refused instead of being followed or
+// re-resolved.
+func CheckSourceResolved(src string, resolve func(string) (string, error)) error {
+	real, err := resolve(src)
+	if err != nil {
+		return fmt.Errorf("resolving mount source %s: %w", src, err)
+	}
+	if real != src {
+		return fmt.Errorf("mount source %s is a symlink or resolves to %s; refusing to mount it", src, real)
+	}
+	return nil
+}
+
+func checkSource(in Input, src string) error {
+	return CheckSourceResolved(src, in.Resolve)
+}
+
+// checkHostVolumeSource lexically verifies a HostVolume source without
+// touching the filesystem: host volume directories may not exist yet, so
+// Resolve/Stat would fail there. The path must be a clean absolute path
+// inside the data dir's volume store; the caller still revalidates the
+// created directory before container run.
+func checkHostVolumeSource(in Input, src string) error {
+	if !filepath.IsAbs(src) || filepath.Clean(src) != src {
+		return fmt.Errorf("host volume source %s is not a clean absolute path", src)
+	}
+	if in.DataDir == "" || !filepath.IsAbs(in.DataDir) {
+		return fmt.Errorf("host volume source %s: data dir %q is not absolute", src, in.DataDir)
+	}
+	root := volstore.Root(in.DataDir)
+	if src == root || !fspath.Within(src, root) {
+		return fmt.Errorf("host volume source %s is not inside the volume store %s", src, root)
+	}
+	return nil
+}
+
+// checkMountPath refuses characters that would split or misinterpret an
+// Apple mount path, instead of mounting something else than intended:
+// ',' and '=' for --mount, and ':' for _init's guest SRC:DST file-bind
+// encoding. It applies to every Apple --mount path, internal ones included,
+// as fail-closed defense-in-depth for callers that bypass validation.
+func checkMountPath(src, dst string) error {
+	if strings.ContainsAny(src, ",=:") || strings.ContainsAny(dst, ",=:") {
+		return fmt.Errorf("mount %s -> %s contains ',', '=' or ':', which Apple container's --mount or _init's SRC:DST syntax cannot express", src, dst)
+	}
+	return nil
+}
+
+// ConfigHash identifies everything an Apple sandbox enforces: the lowered
+// run argv without labels, image, staged binary path and host addresses
+// (which change too often to be policy; spec 2.4, 4.4), plus staged
+// read-only file sources in mount order. A running sandbox with another hash
+// was started under another policy and must not be reused.
+func ConfigHash(in Input) (string, error) {
+	in.Labels = nil
+	in.Image = ""
+	lowered, _, err := Lower(in)
+	if err != nil {
+		return "", err
+	}
+	return lowered.Hash, nil
+}
+
+// ExecArgs returns the `container exec` argv for a session (spec 4.3).
+func ExecArgs(in sandbox.ExecInput) []string {
+	args := []string{"exec", "-i"}
+	if in.TTY {
+		args = append(args, "-t")
+	}
+	args = append(args,
+		"--uid", strconv.Itoa(in.UID),
+		"--gid", strconv.Itoa(in.GID),
+		"--workdir", in.Workdir,
+	)
+	args = append(args, sandbox.SessionEnvArgs(in.Env)...)
+	args = append(args, in.Container)
+	return append(args, in.Cmd...)
+}
+
+// InitCommand is the Apple container's PID 1: the staged binary's _init plus
+// the guest-side binds.
+func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, binds GuestBinds) []string {
+	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
+	for _, p := range binds.Lock {
+		cmd = append(cmd, "--lock-ancestor="+p)
+	}
+	for _, p := range binds.Ro {
+		cmd = append(cmd, "--ro-bind="+p)
+	}
+	for _, p := range binds.RoFrom {
+		cmd = append(cmd, "--ro-bind-from="+p)
+	}
+	for _, p := range binds.RoRuntime {
+		cmd = append(cmd, "--ro-runtime="+p)
+	}
+	return cmd
+}

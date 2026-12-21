@@ -119,6 +119,48 @@ func TestResolveMountRefuses(t *testing.T) {
 	}
 }
 
+// The Apple container guest keeps its binary, staged files and shared
+// directories under these paths; a mount on, under or above one would shadow
+// or replace them.
+func TestReservedDstsOnDarwin(t *testing.T) {
+	for _, r := range AppleReservedDsts() {
+		for _, dst := range []string{r, r + "/0", filepath.Dir(r)} {
+			if err := checkReserved("darwin", dst); err == nil {
+				t.Errorf("darwin: dst %s accepted, %s is reserved", dst, r)
+			}
+		}
+	}
+	// Linux has no such paths.
+	if err := checkReserved("linux", "/opt/agent-sandbox/bin"); err != nil {
+		t.Errorf("linux: %v", err)
+	}
+}
+
+// The host platform comes from Env (defaulting to runtime.GOOS), so the
+// Apple-only reserved paths are checked on darwin and ignored on Linux.
+func TestResolveMountAppleReservedDstsByHostOS(t *testing.T) {
+	env := mountEnv(t)
+	env.HostOS = "darwin"
+	if _, err := resolveMount(Mount{Src: "~/data", Dst: "/opt/agent-sandbox/bin/x", RO: true}, env); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("darwin Apple reserved dst: %v, want reserved refusal", err)
+	}
+	env.HostOS = "linux"
+	if _, err := resolveMount(Mount{Src: "~/data", Dst: "/opt/agent-sandbox/bin/x", RO: true}, env); err != nil {
+		t.Errorf("linux Apple path refused: %v", err)
+	}
+}
+
+// The guest gets the raw destination spelling and its filesystem is
+// case-sensitive: host case canonicalization must not hide a reserved path.
+func TestCheckDstReservedUsesRawSpelling(t *testing.T) {
+	if err := checkDstReserved("darwin", "/opt/agent-sandbox/bin", "/opt/Agent-Sandbox/bin"); err == nil {
+		t.Error("raw reserved spelling accepted after canonicalization hid it")
+	}
+	if err := checkDstReserved("darwin", "/data/x", "/data/x"); err != nil {
+		t.Errorf("unreserved destination refused: %v", err)
+	}
+}
+
 func TestLoadResolvesMountsAndNamesFile(t *testing.T) {
 	env := mountEnv(t)
 	dir := t.TempDir()

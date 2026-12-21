@@ -79,6 +79,7 @@ type Env struct {
 	DataDir     string   // agent-sandbox data dir
 	ProjectRoot string   // real path of the project root
 	PathDirs    []string // host $PATH entries
+	HostOS      string   // host platform for guest-path rules; empty means runtime.GOOS
 }
 
 // Load reads the global and project config files (either may be missing),

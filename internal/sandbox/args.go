@@ -95,8 +95,15 @@ func runArgs(in RunInput, l map[string]string) []string {
 // hostAddrs are the host's own interface addresses (initd.InterfaceAddrs on
 // the host), blocked in restricted and allowlist mode.
 func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix) []string {
+	return InitCommandAt(mounts.BinaryPath, cfg, uid, hostAddrs)
+}
+
+// InitCommandAt is InitCommand with the sandbox binary's container path
+// spelled out: Apple container mounts the staged binary directory at
+// /opt/agent-sandbox/bin instead of a single file at mounts.BinaryPath.
+func InitCommandAt(binaryPath string, cfg config.Config, uid int, hostAddrs []netip.Prefix) []string {
 	cmd := []string{
-		mounts.BinaryPath, "_init",
+		binaryPath, "_init",
 		"--network=" + cfg.Network,
 		"--idle=" + cfg.IdleTimeout.String(),
 		"--uid=" + strconv.Itoa(uid),
@@ -175,6 +182,23 @@ func GitSessionEnv(name, userName, userEmail string) []string {
 	return env
 }
 
+// SessionEnvArgs returns the flat --env flags every engine's session argv
+// shares: the host's terminal variables, the wrapper's anti-telemetry
+// defaults, then the caller's env.
+func SessionEnvArgs(env []string) []string {
+	var args []string
+	for _, k := range passEnv {
+		args = append(args, "--env", k)
+	}
+	for _, kv := range sessionEnv {
+		args = append(args, "--env", kv)
+	}
+	for _, kv := range env {
+		args = append(args, "--env", kv)
+	}
+	return args
+}
+
 // ExecArgs returns the podman exec argv (spec 4.3). Stdin is always attached
 // (-i) so piped input works; a TTY (-t) only when stdin is a terminal.
 func ExecArgs(in ExecInput) []string {
@@ -183,15 +207,7 @@ func ExecArgs(in ExecInput) []string {
 		args = append(args, "-t")
 	}
 	args = append(args, "--user", fmt.Sprintf("%d:%d", in.UID, in.GID), "--workdir", in.Workdir)
-	for _, k := range passEnv {
-		args = append(args, "--env", k)
-	}
-	for _, kv := range sessionEnv {
-		args = append(args, "--env", kv)
-	}
-	for _, kv := range in.Env {
-		args = append(args, "--env", kv)
-	}
+	args = append(args, SessionEnvArgs(in.Env)...)
 	args = append(args, in.Container)
 	return append(args, in.Cmd...)
 }
