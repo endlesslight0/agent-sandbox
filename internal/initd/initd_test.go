@@ -3,6 +3,7 @@ package initd
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -45,6 +46,38 @@ func TestCountSessions(t *testing.T) {
 	}
 	if _, err := CountSessions(filepath.Join(proc, "missing"), nil); err == nil {
 		t.Error("expected error for a missing proc dir")
+	}
+}
+
+func TestSessionsMain(t *testing.T) {
+	proc := fakeProc(t, map[string]string{
+		"1":  "1 (agent-sandbox) S 0 1 1",
+		"23": "23 (bash) S 0 23 23",
+		"67": "67 (defunct) Z 23 67 23",
+		"89": "89 (agent-sandbox) S 1 89 89",
+		"90": "90 (nobody) S 1 90 90",
+	})
+	if err := os.WriteFile(filepath.Join(proc, "89", "status"), []byte("Uid:\t65533\t65533\t65533\t65533\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A process that arrived at nobody is not a session, like podman's
+	// SessionCount.
+	if err := os.WriteFile(filepath.Join(proc, "90", "status"), []byte("Uid:\t65534\t65534\t65534\t65534\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	// The test's own pid is not in the fake dir; exclude pid 23, the
+	// _sessions stand-in, and only the bash session remains.
+	if code := sessionsMain(proc, 23, &out); code != 0 || strings.TrimSpace(out.String()) != "0" {
+		t.Errorf("sessionsMain(self=23) = %d, %q", code, out.String())
+	}
+	out.Reset()
+	if code := sessionsMain(proc, 99999, &out); code != 0 || strings.TrimSpace(out.String()) != "1" {
+		t.Errorf("sessionsMain without self = %d, %q", code, out.String())
+	}
+	out.Reset()
+	if code := SessionsMain(filepath.Join(proc, "missing"), &out); code == 0 {
+		t.Errorf("missing proc dir reported success: %q", out.String())
 	}
 }
 

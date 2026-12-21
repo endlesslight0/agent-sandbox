@@ -1,6 +1,10 @@
 package app
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,8 +14,13 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/image"
+	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/project"
 )
 
 func TestFormatUptime(t *testing.T) {
@@ -71,6 +80,56 @@ func TestScaffoldConfigCaches(t *testing.T) {
 	}
 	if !strings.Contains(scaffoldConfig("", []string{"go", "npm"}), "\ncaches        = [\"go\", \"npm\"]       # go | npm | pip\n") {
 		t.Errorf("caches line misaligned:\n%s", scaffoldConfig("", []string{"go", "npm"}))
+	}
+}
+
+// Status prints full container IDs for name-based engines (Apple container),
+// so two sandboxes of one project have distinct CONTAINER values.
+func TestStatusShowsFullAppleContainerIDs(t *testing.T) {
+	proj := project.Project{Root: "/src/p", ID: "p-12345678"}
+	var rows []string
+	for _, name := range []string{"default", "dev"} {
+		id := project.ContainerName(proj.ID, name)
+		lb, _ := json.Marshal(labels.Container(proj, name, "ro", "img", ""))
+		rows = append(rows, fmt.Sprintf(
+			`{"id":%q,"configuration":{"labels":%s},"status":{"state":"stopped"}}`, id, lb))
+	}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: "[" + strings.Join(rows, ",") + "]"}
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir()},
+		proj:  proj,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	var out bytes.Buffer
+	if err := e.status(context.Background(), false, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("status output = %q, want header and two rows", out.String())
+	}
+	seen := map[string]bool{}
+	for _, line := range lines[1:] {
+		fields := strings.Fields(line)
+		if len(fields) != 8 {
+			t.Fatalf("status row = %q, want 8 columns", line)
+		}
+		name, id := fields[0], fields[1]
+		if want := project.ContainerName(proj.ID, name); id != want {
+			t.Errorf("status %s CONTAINER = %q, want full %q", name, id, want)
+		}
+		if seen[id] {
+			t.Errorf("duplicate CONTAINER value %q", id)
+		}
+		seen[id] = true
 	}
 }
 

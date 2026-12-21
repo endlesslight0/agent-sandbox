@@ -115,3 +115,21 @@ func killGroup(p *os.Process) error {
 	}
 	return nil
 }
+
+// ExitCode turns the result of Runner.Output into a probe's exit code: 0 on
+// success, the command's own code if it ran and failed. A cancelled context
+// is returned as its error (the killed child's code would otherwise look
+// like a probe failure), and so is any other failure to run the command.
+func ExitCode(ctx context.Context, err error) (int, error) {
+	if cerr := ctx.Err(); cerr != nil {
+		return -1, cerr
+	}
+	if err == nil {
+		return 0, nil
+	}
+	var ee *ExitError
+	if errors.As(err, &ee) {
+		return ee.Code, nil
+	}
+	return -1, err
+}

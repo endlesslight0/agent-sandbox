@@ -50,6 +50,9 @@ type RunOptions struct {
 // Run is the main entry: trust, ensure images, ensure running, exec. It
 // returns the session's exit code.
 func Run(ctx context.Context, o RunOptions) (int, error) {
+	if err := checkRunSupported(); err != nil {
+		return 1, err
+	}
 	if err := project.ValidateName(o.Name); err != nil {
 		return 1, err
 	}
@@ -163,7 +166,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	binPath, binHash, err := selfbin.Stage(exe, p.DataDir)
+	binPath, binHash, err := selfbin.StageForHost(exe, p.DataDir)
 	if err != nil {
 		return 1, fmt.Errorf("staging the agent-sandbox binary: %w", err)
 	}

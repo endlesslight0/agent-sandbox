@@ -116,6 +116,10 @@ type ExecSpec struct {
 // Engine is the container runtime agent-sandbox drives (spec 3.1).
 type Engine interface {
 	Name() string
+	// ContainerIDsAreNames reports whether Container.ID is a name rather than
+	// a hash, so status must show it in full instead of abbreviating it.
+	// Podman IDs are hashes; Apple container IDs are names.
+	ContainerIDsAreNames() bool
 	// Check verifies that the runtime is installed, new enough, and (for
 	// Apple container) that its service is running.
 	Check(ctx context.Context) error

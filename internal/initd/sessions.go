@@ -2,9 +2,12 @@ package initd
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,6 +32,63 @@ func CountSessions(procDir string, exclude func(pid int) bool) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// SessionsMain prints the session count for the hidden `_sessions`
+// subcommand, which the Apple container engine runs inside the guest (the
+// CLI has no top). It never runs on the host: procDir has no /proc there.
+func SessionsMain(procDir string, out io.Writer) int {
+	return sessionsMain(procDir, os.Getpid(), out)
+}
+
+// sessionsMain excludes the _sessions process itself: container exec puts
+// it in the guest's PID namespace, where it would otherwise be counted as a
+// session (verified: a lone background sleep showed 2).
+func sessionsMain(procDir string, self int, out io.Writer) int {
+	n, err := CountSessions(procDir, func(pid int) bool {
+		if pid == self {
+			return true
+		}
+		// PID 1 and the allowlist proxy are not sessions. The proxy runs as
+		// ProxyID, and processes that arrived at nobody (NobodyID) are
+		// excluded too, matching podman's SessionCount; PID 1 is excluded
+		// by pid in CountSessions itself.
+		uid, ok := procUID(procDir, pid)
+		return ok && (uid == ProxyID || uid == NobodyID)
+	})
+	if err != nil {
+		fmt.Fprintln(out, err)
+		return 1
+	}
+	fmt.Fprintln(out, n)
+	return 0
+}
+
+// procUID returns a process's real uid from /proc/<pid>/status. It is used
+// to keep the allowlist proxy out of the session count without knowing its
+// pid.
+func procUID(procDir string, pid int) (int, bool) {
+	b, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, false
+	}
+	status, err := parseProcStatus(b)
+	if err != nil {
+		return 0, false
+	}
+	v, ok := status["Uid"]
+	if !ok {
+		return 0, false
+	}
+	f := strings.Fields(v)
+	if len(f) == 0 {
+		return 0, false
+	}
+	uid, err := strconv.Atoi(f[0])
+	if err != nil {
+		return 0, false
+	}
+	return uid, true
 }
 
 // procState returns the state letter from /proc/<pid>/stat.

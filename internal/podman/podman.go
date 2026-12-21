@@ -189,6 +189,9 @@ func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, existing
 // Name implements engine.Engine.
 func (c Client) Name() string { return "podman" }
 
+// ContainerIDsAreNames implements engine.Engine: podman IDs are hashes.
+func (c Client) ContainerIDsAreNames() bool { return false }
+
 // Check implements engine.Engine: the CLI must be new enough.
 func (c Client) Check(ctx context.Context) error {
 	v, err := c.Version(ctx)

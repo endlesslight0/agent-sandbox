@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/trust"
@@ -43,6 +43,10 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	if err := e.prepare(ctx); err != nil {
 		return err
 	}
+	return e.status(ctx, all, out)
+}
+
+func (e *env) status(ctx context.Context, all bool, out io.Writer) error {
 	filter := labels.Owned()
 	if !all {
 		filter[labels.ProjectID] = e.proj.ID
@@ -53,9 +57,9 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 	}
 	binHash := ""
 	if exe, err := executable(); err == nil {
-		binHash, _ = selfbin.Hash(exe)
+		binHash, _ = selfbin.HashForHost(exe)
 	}
-	slices.SortFunc(cs, func(a, b podman.Container) int {
+	slices.SortFunc(cs, func(a, b engine.Container) int {
 		return strings.Compare(a.Labels[labels.Project]+a.Labels[labels.Name],
 			b.Labels[labels.Project]+b.Labels[labels.Name])
 	})
@@ -77,8 +81,12 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 			if e.isStale(ctx, c, binHash) {
 				stale = "yes"
 			}
+			id := c.ID
+			if !e.pm.ContainerIDsAreNames() {
+				id = shortID(id)
+			}
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				c.Labels[labels.Name], shortID(c.ID), c.State, uptime, sessions, stale,
+				c.Labels[labels.Name], id, c.State, uptime, sessions, stale,
 				c.Labels[labels.GitMode], c.Labels[labels.Project])
 		}
 		if err := tw.Flush(); err != nil {
@@ -120,7 +128,7 @@ func Status(ctx context.Context, all bool, out io.Writer) error {
 
 // isStale reports whether a sandbox runs an older binary, or an image whose
 // tag a newer build has taken over.
-func (e *env) isStale(ctx context.Context, c podman.Container, binHash string) bool {
+func (e *env) isStale(ctx context.Context, c engine.Container, binHash string) bool {
 	if binHash != "" && c.Labels[labels.Binary] != binHash {
 		return true
 	}
@@ -173,7 +181,7 @@ func Stop(ctx context.Context, name string, all bool, out io.Writer) error {
 	return nil
 }
 
-func (e *env) stopContainer(ctx context.Context, c podman.Container) error {
+func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	if err := e.pm.Stop(ctx, c.ID, 10); err != nil {
 		return err
 	}
