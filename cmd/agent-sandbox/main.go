@@ -31,6 +31,7 @@ type commands struct {
 	worktreeRm   func(ctx context.Context, name string, force, deleteBranch bool, out io.Writer) error
 	scaffold     func(ctx context.Context, o app.InitOptions, out io.Writer) error
 	prune        func(ctx context.Context, o app.PruneOptions, out io.Writer) error
+	session      func(uid, gid int, cmd []string, log io.Writer) int
 }
 
 func main() {
@@ -44,6 +45,7 @@ func main() {
 		worktreeRm:   app.WorktreeRm,
 		scaffold:     app.Init,
 		prune:        app.Prune,
+		session:      initd.SessionMain,
 	}))
 }
 
@@ -101,7 +103,7 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	root.AddCommand(
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
-		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newReadyCmd(code),
+		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newReadyCmd(code), newSessionCmd(code, cmds),
 	)
 	return root
 }
@@ -256,6 +258,34 @@ func newPID1Cmd(code *int) *cobra.Command {
 			return nil
 		},
 	}
+}
+
+// newSessionCmd is the engine's session shim (spec 4.3). It sets
+// no_new_privs and verifies the uid/gid/capability state, then execs CMD.
+// Hidden: the Apple container engine starts every session through it.
+func newSessionCmd(code *int, cmds commands) *cobra.Command {
+	var uid, gid int
+	session := cmds.session
+	if session == nil {
+		session = initd.SessionMain
+	}
+	cmd := &cobra.Command{
+		Use:    "_session --uid UID --gid GID -- CMD ARGS...",
+		Hidden: true,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if cmd.ArgsLenAtDash() != 0 {
+				return errors.New("the command must follow --")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			*code = session(uid, gid, args, cmd.ErrOrStderr())
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&uid, "uid", 0, "requested session uid to verify")
+	cmd.Flags().IntVar(&gid, "gid", 0, "requested session gid to verify")
+	return cmd
 }
 
 // newSessionsCmd prints the sandbox's session count. Hidden: the Apple
