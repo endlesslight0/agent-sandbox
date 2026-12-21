@@ -17,7 +17,6 @@ import (
 	"k8c.io/agent-sandbox/internal/fspath"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
-	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/trust"
 )
@@ -49,10 +48,10 @@ func resolve() (*env, error) {
 	if err := project.CheckRoot(proj.Root, fspath.Real(p.Home), protected); err != nil {
 		return nil, err
 	}
-	return &env{paths: p, cwd: cwd, proj: proj, pm: podman.Client{R: podman.CLI{}}}, nil
+	return &env{paths: p, cwd: cwd, proj: proj, pm: newEngine()}, nil
 }
 
-// prepare checks podman and creates the runtime dir.
+// prepare checks the runtime and creates the runtime dir.
 func (e *env) prepare(ctx context.Context) error {
 	if err := e.pm.Check(ctx); err != nil {
 		return err

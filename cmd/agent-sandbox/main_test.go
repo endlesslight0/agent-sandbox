@@ -197,6 +197,19 @@ func TestManagementCommands(t *testing.T) {
 	}
 }
 
+// The internal probes run inside the guest; users never see them, but the
+// CLI registers the hidden subcommands the engines call.
+func TestHiddenInternalCommands(t *testing.T) {
+	code := 0
+	root := newRootCmd(&code, (&recorder{}).cmds())
+	for _, name := range []string{"_sessions", "_ready"} {
+		cmd, _, err := root.Find([]string{name})
+		if err != nil || cmd.Name() != name || !cmd.Hidden {
+			t.Errorf("%s: cmd=%v err=%v hidden=%v", name, cmd, err, cmd != nil && cmd.Hidden)
+		}
+	}
+}
+
 func TestPruneWithoutKindShowsHelp(t *testing.T) {
 	r := &recorder{}
 	code := 0

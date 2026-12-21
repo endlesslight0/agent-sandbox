@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -13,6 +14,26 @@ import (
 // not turn a successful command into a failure. A live child that is not a
 // group leader passes the p.Signal(0) check while no group has its id, so
 // the group kill fails with ESRCH, as in the window after the check.
+func TestExitCode(t *testing.T) {
+	ctx := context.Background()
+	if code, err := ExitCode(ctx, nil); code != 0 || err != nil {
+		t.Errorf("success = %d, %v", code, err)
+	}
+	if code, err := ExitCode(ctx, &ExitError{Code: 125}); code != 125 || err != nil {
+		t.Errorf("exit 125 = %d, %v", code, err)
+	}
+	boom := errors.New("no such binary")
+	if _, err := ExitCode(ctx, boom); !errors.Is(err, boom) {
+		t.Errorf("start failure = %v", err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	// The killed child's exit error must not be taken for a probe result.
+	if _, err := ExitCode(cancelled, &ExitError{Code: -1}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled = %v", err)
+	}
+}
+
 func TestKillGroupMapsESRCH(t *testing.T) {
 	cmd := exec.Command("sleep", "10")
 	if err := cmd.Start(); err != nil {

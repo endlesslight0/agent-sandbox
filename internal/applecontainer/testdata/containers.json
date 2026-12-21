@@ -1,0 +1,187 @@
+[
+  {
+    "configuration": {
+      "capAdd": [],
+      "capDrop": [],
+      "creationDate": "2026-11-24T14:53:02Z",
+      "dns": {
+        "nameservers": [],
+        "options": [],
+        "searchDomains": []
+      },
+      "id": "asb-fixture-2",
+      "image": {
+        "descriptor": {
+          "digest": "sha256:ccc7089399c8bb65dd1fb3ed6d55efa538a3f5e7fca3f5988ac3b5b87e593bf0",
+          "mediaType": "application/vnd.oci.image.index.v1+json",
+          "size": 10373
+        },
+        "reference": "docker.io/library/python:3.12-slim"
+      },
+      "initProcess": {
+        "arguments": [
+          "-c",
+          "exit 0"
+        ],
+        "environment": [
+          "PYTHON_VERSION=3.12.13",
+          "LANG=C.UTF-8",
+          "PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+          "GPG_KEY=7169605F62C751356D054A26A821E680E5FA6305",
+          "PYTHON_SHA256=c08bc65a81971c1dd5783182826503369466c7e67374d1646519adf05207b684"
+        ],
+        "executable": "sh",
+        "rlimits": [],
+        "supplementalGroups": [],
+        "terminal": false,
+        "user": {
+          "id": {
+            "gid": 0,
+            "uid": 0
+          }
+        },
+        "workingDirectory": "/"
+      },
+      "labels": {
+        "agent-sandbox": "1",
+        "agent-sandbox.name": "two",
+        "agent-sandbox.project-id": "other-99999999"
+      },
+      "mounts": [],
+      "networks": [
+        {
+          "network": "default",
+          "options": {
+            "hostname": "asb-fixture-2",
+            "mtu": 1280
+          }
+        }
+      ],
+      "platform": {
+        "architecture": "arm64",
+        "os": "linux",
+        "variant": "v8"
+      },
+      "publishedPorts": [],
+      "publishedSockets": [],
+      "readOnly": false,
+      "resources": {
+        "cpuOverhead": 1,
+        "cpus": 4,
+        "memoryInBytes": 1073741824
+      },
+      "rosetta": false,
+      "runtimeHandler": "container-runtime-linux",
+      "ssh": false,
+      "sysctls": {},
+      "useInit": false,
+      "virtualization": false
+    },
+    "id": "asb-fixture-2",
+    "status": {
+      "networks": [],
+      "startedDate": "2026-11-24T14:53:03Z",
+      "state": "stopped"
+    }
+  },
+  {
+    "configuration": {
+      "capAdd": [],
+      "capDrop": [],
+      "creationDate": "2026-11-24T14:53:01Z",
+      "dns": {
+        "nameservers": [],
+        "options": [],
+        "searchDomains": []
+      },
+      "id": "asb-fixture-1",
+      "image": {
+        "descriptor": {
+          "digest": "sha256:ccc7089399c8bb65dd1fb3ed6d55efa538a3f5e7fca3f5988ac3b5b87e593bf0",
+          "mediaType": "application/vnd.oci.image.index.v1+json",
+          "size": 10373
+        },
+        "reference": "docker.io/library/python:3.12-slim"
+      },
+      "initProcess": {
+        "arguments": [
+          "120"
+        ],
+        "environment": [
+          "LANG=C.UTF-8",
+          "PYTHON_VERSION=3.12.13",
+          "GPG_KEY=7169605F62C751356D054A26A821E680E5FA6305",
+          "PYTHON_SHA256=c08bc65a81971c1dd5783182826503369466c7e67374d1646519adf05207b684",
+          "PATH=/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        ],
+        "executable": "sleep",
+        "rlimits": [],
+        "supplementalGroups": [],
+        "terminal": false,
+        "user": {
+          "id": {
+            "gid": 0,
+            "uid": 0
+          }
+        },
+        "workingDirectory": "/"
+      },
+      "labels": {
+        "agent-sandbox": "1",
+        "agent-sandbox.binary": "def",
+        "agent-sandbox.config": "cfg",
+        "agent-sandbox.git-mode": "ro",
+        "agent-sandbox.image-id": "abc",
+        "agent-sandbox.name": "default",
+        "agent-sandbox.project": "/Users/u/src/proj",
+        "agent-sandbox.project-id": "proj-12345678"
+      },
+      "mounts": [],
+      "networks": [
+        {
+          "network": "default",
+          "options": {
+            "hostname": "asb-fixture-1",
+            "mtu": 1280
+          }
+        }
+      ],
+      "platform": {
+        "architecture": "arm64",
+        "os": "linux",
+        "variant": "v8"
+      },
+      "publishedPorts": [],
+      "publishedSockets": [],
+      "readOnly": false,
+      "resources": {
+        "cpuOverhead": 1,
+        "cpus": 4,
+        "memoryInBytes": 1073741824
+      },
+      "rosetta": false,
+      "runtimeHandler": "container-runtime-linux",
+      "ssh": false,
+      "sysctls": {},
+      "useInit": false,
+      "virtualization": false
+    },
+    "id": "asb-fixture-1",
+    "status": {
+      "networks": [
+        {
+          "hostname": "asb-fixture-1",
+          "ipv4Address": "192.168.64.12/24",
+          "ipv4Gateway": "192.168.64.1",
+          "ipv6Address": "fd4d:180f:bd57:13f1:fc50:7dff:fe10:a82/64",
+          "macAddress": "fe:50:7d:10:0a:82",
+          "mtu": 1280,
+          "network": "default",
+          "variant": "reserved"
+        }
+      ],
+      "startedDate": "2026-11-24T14:53:02Z",
+      "state": "running"
+    }
+  }
+]

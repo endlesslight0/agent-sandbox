@@ -6,20 +6,33 @@ SHELL := bash
 # The binary is copied into the container, so it must be static.
 export CGO_ENABLED := 0
 
+# On macOS the darwin binary embeds the linux/arm64 guest binary, so one
+# file is installed. Apple container requires Apple silicon. The recipes are
+# single shell commands so they also work with macOS's make 3.81, which
+# ignores .ONESHELL.
+.PHONY: guest
+guest: ## macOS: build the linux/arm64 guest binary that build and install embed.
+	case "$$(go env GOOS)/$$(go env GOARCH)" in \
+	  darwin/arm64) GOOS=linux GOARCH=arm64 go build -o internal/selfbin/embedded/agent-sandbox-linux-arm64 ./cmd/agent-sandbox ;; \
+	  darwin/*) echo "agent-sandbox: darwin/$$(go env GOARCH) is unsupported: Apple container needs Apple silicon (darwin/arm64)" >&2; exit 1 ;; \
+	esac
+
 .PHONY: install
-install: ## Install the binary to $GOBIN.
-	go install ./cmd/agent-sandbox
+install: guest ## Install the binary to $GOBIN.
+	if [ "$$(go env GOOS)" = darwin ]; then go install -tags asb_embed ./cmd/agent-sandbox; \
+	else go install ./cmd/agent-sandbox; fi
 
 .PHONY: build
-build: ## Build dist/agent-sandbox.
-	go build -o dist/agent-sandbox ./cmd/agent-sandbox
+build: guest ## Build dist/agent-sandbox.
+	if [ "$$(go env GOOS)" = darwin ]; then go build -tags asb_embed -o dist/agent-sandbox ./cmd/agent-sandbox; \
+	else go build -o dist/agent-sandbox ./cmd/agent-sandbox; fi
 
 .PHONY: test
 test: ## Run unit tests.
 	go test ./...
 
-# Needs rootless podman; the first run builds the base image (network access).
-integration: ## Run integration tests (rootless podman).
+# Needs the real runtime (rootless podman on Linux, Apple container on macOS); the first run builds the base image.
+integration: ## Run integration tests (rootless podman on Linux, Apple container on macOS).
 	go test -tags integration -count=1 -timeout 30m ./test/...
 
 lint:
