@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -204,5 +205,13 @@ func TestAllowCaseInsensitiveFSGlobalOnly(t *testing.T) {
 		!strings.Contains(err.Error(), "project.toml") ||
 		!strings.Contains(err.Error(), "allow_case_insensitive_fs") {
 		t.Errorf("project opt-in: %v, want a path/key/global-only validation error", err)
+	}
+}
+
+func TestVolumeSuffixes(t *testing.T) {
+	got := VolumeSuffixes()
+	want := []string{"go-build", "go-mod", "home", "npm", "pip"}
+	if !slices.Equal(got, want) {
+		t.Errorf("VolumeSuffixes = %q, want %q", got, want)
 	}
 }
