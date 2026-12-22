@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"sync/atomic"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -35,7 +38,7 @@ type commands struct {
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr, commands{
+	os.Exit(runWithSignals(os.Args[1:], os.Stderr, commands{
 		run:          app.Run,
 		build:        app.Build,
 		trust:        app.Trust,
@@ -49,14 +52,135 @@ func main() {
 	}))
 }
 
-// run executes the CLI and returns the process exit code: the session's exit
-// code, or 1 for wrapper errors.
+// runWithSignals wires SIGINT/SIGTERM to context cancellation for the main
+// run command during startup, so an interrupted startup ends its ready wait,
+// removes a container it started, and returns context.Canceled instead of
+// dying abruptly and leaving the container and staged copies behind. A second
+// signal during startup restores the default disposition and terminates a
+// command that ignores the context.
+//
+// Once the session starts, app.Run calls RunOptions.OnSession and signals are
+// no longer fatal: they still reach this handler, so they never kill the
+// wrapper, and the wrapper always survives to run the post-session scan,
+// which is bounded. The first one still cancels the run context, which only a
+// startup that follows the session (the idle-race retry) observes; that retry
+// calls RunOptions.OnRetry and re-arms the startup handling above. The session
+// handles its signals itself (engine.CLI.Stream forwards SIGTERM/SIGHUP;
+// Ctrl-C reaches it through the terminal).
+//
+// Other user commands (trust, prune, build, ...) and hidden internal commands
+// keep the default signal disposition: _init has its own signal.Notify loop,
+// _proxy must die on SIGTERM so _init notices via SIGCHLD, _session execs,
+// and _sessions and _ready are short probes.
+func runWithSignals(args []string, stderr io.Writer, cmds commands) int {
+	if !usesSignalContext(args) {
+		return runContext(context.Background(), args, stderr, cmds)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	done := make(chan struct{})
+	defer close(done)
+	var inSession atomic.Bool
+	retryArmed := make(chan struct{}, 1)
+	go func() {
+		cancelled := false
+		for {
+			var sig os.Signal
+			select {
+			case <-done:
+				return
+			case <-retryArmed:
+				// The idle-race retry is startup again: first signal
+				// cancels, second terminates.
+				cancelled = false
+				continue
+			case sig = <-sigs:
+			}
+			switch {
+			case inSession.Load():
+				// The session owns signals: keep the wrapper alive so the
+				// post-session scan always runs. The first one still cancels
+				// the run context, which only a startup that follows the
+				// session (the idle-race retry) observes.
+				if !cancelled {
+					cancelled = true
+					cancel()
+				}
+			case !cancelled:
+				cancelled = true
+				cancel()
+			default:
+				signal.Stop(sigs)
+				signal.Reset(os.Interrupt, syscall.SIGTERM)
+				if s, ok := sig.(syscall.Signal); ok {
+					_ = syscall.Kill(os.Getpid(), s)
+				}
+				os.Exit(1)
+			}
+		}
+	}()
+	if run := cmds.run; run != nil {
+		cmds.run = func(ctx context.Context, o app.RunOptions) (int, error) {
+			o.OnSession = func() { inSession.Store(true) }
+			o.OnRetry = func() {
+				inSession.Store(false)
+				select {
+				case retryArmed <- struct{}{}:
+				default:
+				}
+			}
+			return run(ctx, o)
+		}
+	}
+	return runContext(ctx, args, stderr, cmds)
+}
+
+// usesSignalContext reports whether args invoke the main run command, which
+// should translate SIGINT/SIGTERM into context cancellation. Subcommands
+// (including the hidden internal ones) keep the default signal behavior.
+func usesSignalContext(args []string) bool {
+	subcommands := map[string]bool{
+		"init": true, "trust": true, "build": true, "status": true,
+		"stop": true, "worktree": true, "prune": true,
+		"_init": true, "_proxy": true, "_session": true, "_sessions": true, "_ready": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return true
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			switch a {
+			case "-n", "--name", "--git":
+				i++ // flag value
+			}
+			continue
+		}
+		if subcommands[a] {
+			return false
+		}
+		// Unknown positional: the root command refuses it before running.
+		return true
+	}
+	return true
+}
+
+// run executes the CLI without signal handling; tests use it directly.
 func run(args []string, stderr io.Writer, cmds commands) int {
+	return runContext(context.Background(), args, stderr, cmds)
+}
+
+// runContext executes the CLI and returns the process exit code: the
+// session's exit code, or 1 for wrapper errors.
+func runContext(ctx context.Context, args []string, stderr io.Writer, cmds commands) int {
 	code := 0
 	root := newRootCmd(&code, cmds)
 	root.SetArgs(args)
 	root.SetErr(stderr)
-	if err := root.ExecuteContext(context.Background()); err != nil {
+	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintf(stderr, "agent-sandbox: %v\n", err)
 		if code == 0 {
 			code = 1

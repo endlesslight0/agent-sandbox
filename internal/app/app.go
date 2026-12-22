@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"golang.org/x/term"
 
@@ -27,6 +28,12 @@ type env struct {
 	cwd   string
 	proj  project.Project
 	pm    engine.Engine
+
+	// gitDirs looks up a project's git directories; nil means hostgit.GitDirs.
+	gitDirs func(root string) (gitDir, commonDir string, ok bool, err error)
+	// networkCleanupTimeout overrides defaultNetworkCleanupTimeout for a failed
+	// start's network cleanup; zero means the default.
+	networkCleanupTimeout time.Duration
 }
 
 // canonicalHostPath resolves symlinks and the on-disk case/firmlink spelling
@@ -81,6 +88,7 @@ func resolve() (*env, error) {
 	proj.ID = project.ComputeID(proj.Root)
 	resolvedHome := canonicalHostPath(p.Home)
 	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(resolvedHome, ".ssh"), filepath.Join(resolvedHome, ".gnupg")}
+	protected = append(protected, hostProtectedPaths()...)
 	if err := project.CheckRoot(proj.Root, resolvedHome, protected); err != nil {
 		return nil, err
 	}
@@ -161,11 +169,10 @@ func (e *env) projectConfig(state trust.State) string {
 	return filepath.Join(e.trustStore().SnapshotDir(), "config.toml")
 }
 
-// loadConfig loads the global config and, if the project is trusted, the
-// approved project config.
-func (e *env) loadConfig(state trust.State) (config.Config, error) {
+// configEnv is the host context used to validate config mounts.
+func (e *env) configEnv() config.Env {
 	p := e.paths
-	return config.Load(p.GlobalConfig(), e.projectConfig(state), config.Env{
+	return config.Env{
 		Home:        p.Home,
 		ConfigHome:  p.ConfigHome,
 		DataHome:    p.DataHome,
@@ -173,7 +180,14 @@ func (e *env) loadConfig(state trust.State) (config.Config, error) {
 		DataDir:     p.DataDir,
 		ProjectRoot: e.proj.Root,
 		PathDirs:    filepath.SplitList(os.Getenv("PATH")),
-	})
+	}
+}
+
+// loadConfig loads the global config and, if the project is trusted, the
+// approved project config.
+func (e *env) loadConfig(state trust.State) (config.Config, error) {
+	p := e.paths
+	return config.Load(p.GlobalConfig(), e.projectConfig(state), e.configEnv())
 }
 
 // interactive reports whether a person can answer a prompt.
