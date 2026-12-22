@@ -118,8 +118,8 @@ type GuestBinds struct {
 // Apple's CLI cannot mount single files (only directories), so file-level
 // overlays happen inside the guest. A read-only file that no host bind
 // already shows is staged (copied) into a directory mounted at
-// /run/asb-files/<n>. A read-write single-file mount and worktree mode are
-// refused until their lowering lands.
+// /run/asb-files/<n>. A read-write single-file mount is still refused until
+// its lowering lands.
 func Lower(in Input) (RunArgs, GuestBinds, error) {
 	lm, err := lowerMounts(in)
 	if err != nil {
@@ -162,9 +162,6 @@ func lowerMounts(in Input) (loweredMounts, error) {
 	if in.Resolve == nil {
 		return lm, errors.New("lowering needs a Resolve callback")
 	}
-	if in.Plan.Worktree {
-		return lm, errors.New("worktree mode is not supported by Apple container yet")
-	}
 	if !filepath.IsAbs(in.DataDir) || filepath.Clean(in.DataDir) != in.DataDir {
 		return lm, fmt.Errorf("lowering needs a clean absolute data dir, got %q", in.DataDir)
 	}
@@ -176,7 +173,7 @@ func lowerMounts(in Input) (loweredMounts, error) {
 	}
 	tree := in.Plan.Mounts[0]
 	if tree.Volume || tree.HostVolume || tree.RO {
-		return lm, fmt.Errorf("the first mount must be the writable project, got %+v", tree)
+		return lm, fmt.Errorf("the first mount must be the writable project or worktree, got %+v", tree)
 	}
 	push := func(args ...string) {
 		lm.realMounts = append(lm.realMounts, args...)

@@ -201,9 +201,6 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		}
 		cfg.Git = o.Git
 	}
-	if err := checkGitModeSupported(cfg.Git); err != nil {
-		return 1, err
-	}
 	gitDir, caseDirs, err := e.projectGitDirs(proj.Root)
 	if err != nil {
 		return 1, err
@@ -811,6 +808,18 @@ func caseDirs(cfg config.Config, dirs []string) []string {
 	return all
 }
 
+// worktreeRunDir returns the directory a worktree should run from. Dirs has
+// a second entry only when the data dir is case-insensitive and worktrees
+// moved to the project's volume; a worktree left in the old place is refused
+// regardless of allow_case_insensitive_fs (spec 5.3).
+func worktreeRunDir(dirs []string, name string) (string, error) {
+	dir := filepath.Dir(worktree.Find(dirs, name))
+	if dir != dirs[0] {
+		return "", fmt.Errorf("worktree %s is on a case-insensitive disk: it was created before agent-sandbox put worktrees on the project's volume. Commit its work, remove it with 'agent-sandbox worktree rm %s' (branch %s stays), and run again: the new worktree goes into %s", filepath.Join(dir, name), name, worktree.Branch(name), dirs[0])
+	}
+	return dir, nil
+}
+
 // ensureWorktree creates or resumes the sandbox's worktree (spec 5.3) under
 // a lock, so parallel invocations do not race on git worktree add.
 func (e *env) ensureWorktree(ctx context.Context, o RunOptions, cfg config.Config, readOnly bool) (worktree.Worktree, error) {
@@ -819,16 +828,23 @@ func (e *env) ensureWorktree(ctx context.Context, o RunOptions, cfg config.Confi
 		return worktree.Worktree{}, err
 	}
 	defer unlock()
+	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, hostVolumes())
+	if err != nil {
+		return worktree.Worktree{}, err
+	}
+	dir, err := worktreeRunDir(dirs, o.Name)
+	if err != nil {
+		return worktree.Worktree{}, err
+	}
 	wt, err := worktree.Ensure(ctx, hostgit.Runner{}, worktree.Input{
-		Root:      e.proj.Root,
-		ProjectID: e.proj.ID,
-		Name:      o.Name,
-		DataDir:   e.paths.DataDir,
-		Home:      e.paths.Home,
-		GC:        o.GC,
-		ReadOnly:  readOnly,
-		Copy:      cfg.WorktreeCopy,
-		Log:       os.Stderr,
+		Root:     e.proj.Root,
+		Name:     o.Name,
+		Dir:      dir,
+		Home:     e.paths.Home,
+		GC:       o.GC,
+		ReadOnly: readOnly,
+		Copy:     cfg.WorktreeCopy,
+		Log:      os.Stderr,
 	})
 	if err != nil {
 		return worktree.Worktree{}, err

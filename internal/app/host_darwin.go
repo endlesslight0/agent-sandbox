@@ -30,15 +30,6 @@ func newEngine() engine.Engine {
 // XDG_RUNTIME_DIR points elsewhere.
 func hostProtectedPaths() []string { return []string{os.TempDir()} }
 
-// checkGitModeSupported refuses git modes whose lowering is not available on
-// this host.
-func checkGitModeSupported(mode string) error {
-	if mode == "worktree" {
-		return fmt.Errorf("git mode %q is not supported on macOS yet; use git = \"ro\"", mode)
-	}
-	return nil
-}
-
 // volumesDir is the per-project host-directory volume store on Apple
 // container (spec 3.5).
 func (e *env) volumesDir(dataDir string) string { return volstore.Root(dataDir) }

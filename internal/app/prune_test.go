@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,7 +64,7 @@ func newPruneWorld(t *testing.T, states ...string) *pruneWorld {
 	for _, f := range []string{
 		filepath.Join(trust.NewStore(data, id).Dir(), "hash"),
 		scan.StatePath(data, id),
-		filepath.Join(worktree.Path(data, id, "dev"), "file"),
+		filepath.Join(worktree.ProjectsDir(data), id, "dev", "file"),
 	} {
 		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
 			t.Fatal(err)
@@ -141,7 +142,7 @@ func TestPruneRemovesAfterConfirmation(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(scan.StatePath(data, id))); !os.IsNotExist(err) {
 		t.Errorf("findings still exist: %v", err)
 	}
-	if _, err := os.Stat(worktree.Path(data, id, "dev")); err != nil {
+	if _, err := os.Stat(filepath.Join(worktree.ProjectsDir(data), id, "dev")); err != nil {
 		t.Errorf("worktree removed: %v", err)
 	}
 	for _, s := range []string{"agent state and history", "worktrees are never pruned", "removed volume asb-" + id + "-home"} {
@@ -222,12 +223,13 @@ func TestPruneForceStopsRunning(t *testing.T) {
 
 func TestPruneDirs(t *testing.T) {
 	data := t.TempDir()
-	for _, d := range []string{trust.NewStore(data, "a-1").Dir(), filepath.Dir(scan.StatePath(data, "b-2")), filepath.Dir(worktree.Path(data, "c-3", "x"))} {
+	for _, d := range []string{trust.NewStore(data, "a-1").Dir(), filepath.Dir(scan.StatePath(data, "b-2")), filepath.Join(worktree.ProjectsDir(data), "c-3")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got, err := pruneDirs(data)
+	noMountPoints := func() ([]string, error) { return nil, nil }
+	got, err := pruneDirs(data, noMountPoints)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +239,85 @@ func TestPruneDirs(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("an empty worktree dir is not listed (-want +got):\n%s", diff)
+	}
+}
+
+// Mount-derived worktree roots are best-effort: ordinary macOS local mounts
+// such as /System/Volumes/Preboot are inaccessible or not directories for a
+// normal user and must not abort prune. Configured data-dir errors remain fatal.
+func TestPruneDirsSkipsUnreadableMountDerivedRoots(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	data := pruneTempDir(t)
+	goodMount := t.TempDir()
+	goodProject := filepath.Join(goodMount, worktree.VolumeDirName, "p-1")
+	if err := os.MkdirAll(goodProject, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(goodProject, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonDirMount := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonDirMount, worktree.VolumeDirName), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unreadableMount := t.TempDir()
+	unreadableRoot := filepath.Join(unreadableMount, worktree.VolumeDirName)
+	if err := os.MkdirAll(filepath.Join(unreadableRoot, "p-2"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadableRoot, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableRoot, 0o755) })
+	got, err := pruneDirs(data, func() ([]string, error) {
+		return []string{goodMount, nonDirMount, unreadableMount}, nil
+	})
+	if err != nil {
+		t.Fatalf("mount-derived unreadable/non-directory roots must be skipped: %v", err)
+	}
+	want := []prune.Dir{{Kind: prune.Worktrees, ProjectID: "p-1", Path: goodProject}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("pruneDirs (-want +got):\n%s", diff)
+	}
+	// The unreadable temp root really did fail with EACCES; it was not
+	// silently skipped for another reason.
+	if _, err := os.ReadDir(unreadableRoot); err == nil {
+		t.Fatal("test setup: unreadable root was readable")
+	}
+	noMountPoints := func() ([]string, error) { return nil, nil }
+
+	// A configured data-dir error is still fatal.
+	badData := t.TempDir()
+	if err := os.WriteFile(trust.StoresDir(badData), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pruneDirs(badData, noMountPoints); err == nil {
+		t.Error("configured trust dir error was skipped")
+	}
+}
+
+// One mount point spelled twice yields one worktree root.
+func TestWorktreeRootsDeduplicates(t *testing.T) {
+	got := worktreeRoots([]string{"/mnt/a", "/mnt/a", "/mnt/b"})
+	want := []string{
+		filepath.Join("/mnt/a", worktree.VolumeDirName),
+		filepath.Join("/mnt/b", worktree.VolumeDirName),
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("worktreeRoots = %q, want %q", got, want)
+	}
+}
+
+// On macOS "/" and "/System/Volumes/Data" are one tree through the
+// firmlink, so they must not list a project's worktrees twice.
+func TestWorktreeRootsDeduplicatesFirmlink(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("firmlink aliases are macOS-only")
+	}
+	if got := worktreeRoots([]string{"/", "/System/Volumes/Data"}); len(got) != 1 {
+		t.Errorf("worktreeRoots = %q, want one root", got)
 	}
 }
 

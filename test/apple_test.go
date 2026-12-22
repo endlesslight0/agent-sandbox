@@ -1409,6 +1409,13 @@ func TestApplePruneProject(t *testing.T) {
 	}
 }
 
+func newAppleWorktreeProject(t *testing.T) *appleEnv {
+	t.Helper()
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig)
+	e.commitReadme()
+	return e
+}
+
 // commitReadme gives the project a git identity and a first commit, which a
 // worktree branches from.
 func (e *appleEnv) commitReadme() {
@@ -1417,6 +1424,7 @@ func (e *appleEnv) commitReadme() {
 	for _, args := range [][]string{
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "Test"},
+		{"config", "extensions.worktreeConfig", "true"},
 	} {
 		hostGit(t, e.root, args...)
 	}
@@ -1435,6 +1443,170 @@ func hostGit(t *testing.T, dir string, args ...string) []byte {
 		t.Fatalf("git %v in %s: %v", args, dir, err)
 	}
 	return out
+}
+
+func (e *appleEnv) worktreePath() string {
+	return filepath.Join(e.dataHome, "worktrees", e.id, "wt")
+}
+
+func (e *appleEnv) wt(args ...string) result {
+	return e.run(e.root, "", append([]string{"-n", "wt", "--git", "worktree", "--"}, args...)...)
+}
+
+// Each mounted tree has its own persisted case baseline, keyed by its path:
+// two worktree sandboxes must not report each other's protected files as
+// deleted or compare changes against the other tree.
+func TestAppleCaseBaselinePerWorktreeTree(t *testing.T) {
+	e := newAppleProjectAt(t, mustHomeDir(t), openAppleConfig)
+	e.commitReadme()
+	if err := os.WriteFile(filepath.Join(e.root, ".envrc"), []byte("export A=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", ".envrc"}, {"commit", "-qm", "envrc"}} {
+		hostGit(t, e.root, args...)
+	}
+	e.mustRun(e.root, "", "-n", "first", "--git", "worktree", "--", "true")
+	e.mustRun(e.root, "", "-n", "second", "--git", "worktree", "--", "true")
+	wt1 := filepath.Join(e.dataHome, "worktrees", e.id, "first")
+	wt2 := filepath.Join(e.dataHome, "worktrees", e.id, "second")
+	p1 := scan.TreeBaselinePath(e.dataHome, e.id, e.root, wt1)
+	p2 := scan.TreeBaselinePath(e.dataHome, e.id, e.root, wt2)
+	if p1 == p2 || p1 == scan.BaselinePath(e.dataHome, e.id) || p2 == scan.BaselinePath(e.dataHome, e.id) {
+		t.Fatalf("baseline paths collide: %q, %q", p1, p2)
+	}
+	for _, p := range []string{p1, p2} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("baseline %s: %v", p, err)
+		}
+	}
+
+	// A change through the case alias in the second worktree is reported
+	// against the second tree's baseline.
+	r := e.run(e.root, "", "-n", "second", "--git", "worktree", "--", "sh", "-c", "echo 'export B=2' > .ENVRC")
+	if r.code != 0 || !strings.Contains(r.stderr, "changed since the last clean session") || !strings.Contains(r.stderr, filepath.Join(wt2, ".envrc")) {
+		t.Fatalf("second worktree change not reported correctly: exit %d, stderr %q", r.code, r.stderr)
+	}
+	// The first worktree is clean against its own baseline: it reports none
+	// of its own files as deleted/changed (the shared findings file may still
+	// mention the second tree's unreviewed change).
+	r = e.run(e.root, "", "-n", "first", "--git", "worktree", "--", "true")
+	if r.code != 0 || strings.Contains(r.stderr, wt1) || strings.Contains(r.stderr, "deleted since the last clean session") {
+		t.Errorf("first worktree saw the second tree's baseline: exit %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+func TestAppleWorktreeCommitsAndProtectedRefs(t *testing.T) {
+	e := newAppleWorktreeProject(t)
+	out := e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",
+		"git rev-parse --abbrev-ref HEAD; pwd")
+	if want := "asb/wt\n" + e.worktreePath() + "\n"; out != want {
+		t.Fatalf("worktree session = %q, want %q", out, want)
+	}
+	e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",
+		"echo x > f && git add f && git commit -qm work")
+	if out := hostGit(t, e.worktreePath(), "log", "-1", "--format=%s"); string(out) != "work\n" {
+		t.Errorf("host sees commit = %q", out)
+	}
+	// Only asb/* refs are writable: the initial branch stays read-only. Its
+	// name depends on the git configuration/environment (main, master, ...).
+	branch := strings.TrimSpace(string(hostGit(t, e.root, "rev-parse", "--abbrev-ref", "HEAD")))
+	if branch == "" || branch == "HEAD" {
+		t.Fatalf("cannot determine initial branch name: %q", branch)
+	}
+	ref := "refs/heads/" + branch
+	r := e.wt("sh", "-c", "git update-ref "+ref+" HEAD")
+	if r.code == 0 {
+		t.Errorf("updating %s succeeded", ref)
+	}
+	hostBranch := hostGit(t, e.root, "rev-parse", ref)
+	host := hostGit(t, e.root, "rev-parse", "HEAD")
+	if string(hostBranch) != string(host) {
+		t.Errorf("host branch %s moved: %q, want %q", branch, hostBranch, host)
+	}
+	// The worktree's .git file is read-only.
+	if r := e.wt("sh", "-c", "echo x >> .git"); r.code == 0 {
+		t.Error("writing the worktree .git file succeeded")
+	}
+}
+
+// The data dir is on the case-insensitive home disk; worktrees of a project
+// on a case-sensitive volume go to that volume, so worktree mode works there
+// without the allow_case_insensitive_fs opt-in.
+func TestAppleWorktreeOnCaseSensitiveVolume(t *testing.T) {
+	e := caseSensitiveProject(t)
+	e.commitReadme()
+	want := filepath.Join(filepath.Dir(e.root), ".agent-sandbox-worktrees", e.id, "wt")
+	out := e.mustRun(e.root, "", "-n", "wt", "--git", "worktree", "--", "sh", "-c",
+		"git rev-parse --abbrev-ref HEAD; pwd; echo x > f && git add f && git commit -qm work")
+	if out != "asb/wt\n"+want+"\n" {
+		t.Fatalf("worktree session = %q, want branch asb/wt in %s", out, want)
+	}
+	if out := hostGit(t, want, "log", "-1", "--format=%s"); string(out) != "work\n" {
+		t.Errorf("host sees commit = %q", out)
+	}
+	if list := e.mustRun(e.root, "", "worktree", "list"); !strings.Contains(list, want) {
+		t.Errorf("worktree list = %q, want %s", list, want)
+	}
+	// The volume's worktree folder is protected like the data dir.
+	if r := e.run(filepath.Dir(want), "", "--", "true"); r.code == 0 || !strings.Contains(r.stderr, "protected") {
+		t.Errorf("running inside the worktree folder: code %d, stderr %q", r.code, r.stderr)
+	}
+	e.mustRun(e.root, "", "stop", "-n", "wt")
+	e.mustRun(e.root, "", "worktree", "rm", "wt")
+	if _, err := os.Stat(want); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("after worktree rm, %s: %v", want, err)
+	}
+}
+
+// A worktree made in the data dir before worktrees moved to the project's
+// volume is not moved: the run says how to replace it, regardless of
+// allow_case_insensitive_fs.
+func TestAppleOldWorktreeInDataDirIsExplained(t *testing.T) {
+	volume := caseSensitiveVolume(t)
+	for _, tc := range []struct {
+		name string
+		cfg  string
+	}{
+		{"without opt-in", openAppleConfigNoOptIn},
+		{"with opt-in", openAppleConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(volume, tc.name)
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			e := newAppleProjectAt(t, root, tc.cfg)
+			e.commitReadme()
+			old := e.worktreePath()
+			hostGit(t, e.root, "worktree", "add", "-q", "-b", "asb/wt", old, "HEAD")
+			r := e.wt("true")
+			if r.code == 0 {
+				t.Fatal("a session in the old worktree started")
+			}
+			for _, want := range []string{old, "agent-sandbox worktree rm wt", ".agent-sandbox-worktrees"} {
+				if !strings.Contains(r.stderr, want) {
+					t.Errorf("stderr %q does not contain %q", r.stderr, want)
+				}
+			}
+			if list := e.mustRun(e.root, "", "worktree", "list"); !strings.Contains(list, old) {
+				t.Errorf("worktree list = %q, want %s", list, old)
+			}
+			e.mustRun(e.root, "", "worktree", "rm", "wt")
+			if _, err := os.Stat(old); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("after worktree rm, %s: %v", old, err)
+			}
+		})
+	}
+}
+
+// Worktrees of projects on a case-sensitive volume go to its root, so a
+// project at the root would contain them: it is refused in any git mode.
+func TestAppleProjectAtVolumeRootRefused(t *testing.T) {
+	e := newAppleProjectAt(t, caseSensitiveVolume(t), openAppleConfigNoOptIn)
+	r := e.run(e.root, "", "--", "true")
+	if r.code == 0 || !strings.Contains(r.stderr, "folder on the volume") {
+		t.Errorf("code %d, stderr %q", r.code, r.stderr)
+	}
 }
 
 func TestAppleReadOnlyFileMount(t *testing.T) {

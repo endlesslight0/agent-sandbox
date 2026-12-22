@@ -908,8 +908,7 @@ func TestLowerRefusesReadOnlyVolumeMount(t *testing.T) {
 	}
 }
 
-// Read-write single-file mounts and worktree mode are refused until their
-// lowering lands.
+// A read-write single-file mount is refused until its lowering lands.
 func TestLowerRefusesRWFileMount(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Mounts = []config.Mount{{Src: "/Users/u/.kube/kind.yaml", Dst: "/Users/u/.kube/config"}}
@@ -919,16 +918,23 @@ func TestLowerRefusesRWFileMount(t *testing.T) {
 	}
 }
 
-func TestLowerRefusesWorktree(t *testing.T) {
+func TestLowerWorktree(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Git = "worktree"
+	cfg.Caches = []string{"go"}
 	root := "/Users/u/src/proj"
-	wt := dataDir + "/worktrees/proj-1a2b3c4d/wt"
+	wt := "/Users/u/.local/share/agent-sandbox/worktrees/proj-1a2b3c4d/wt"
+	gitDir := root + "/.git"
+	admin := gitDir + "/worktrees/wt"
+	p := project.Project{Root: root, HasGit: true, ID: "proj-1a2b3c4d"}
 	plan, err := mounts.Build(mounts.Input{
-		Root: wt, Deny: []string{".git"},
-		Worktree: &mounts.GitMount{GitDir: root + "/.git", AdminDir: root + "/.git/worktrees/wt"},
-		ID:       "proj-1a2b3c4d", Home: home,
-		Binary: dataDir + "/bin/0123456789abcdef/agent-sandbox", Config: cfg,
+		Root:     wt,
+		Deny:     []string{".git", ".agent-sandbox"},
+		Worktree: &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: true},
+		ID:       p.ID,
+		Home:     home,
+		Binary:   dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config:   cfg,
 		HostVolumeDir: func(projectID, suffix string) (string, error) {
 			return volstore.VolumeDir(dataDir+"/volumes", projectID, suffix)
 		},
@@ -936,10 +942,77 @@ func TestLowerRefusesWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, in := lowerFixture(t, nil, config.Defaults())
-	in.Plan = plan
-	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "worktree") {
-		t.Errorf("worktree: %v, want refusal", err)
+	kinds := map[string]bool{
+		wt: true, wt + "/.git": false, wt + "/.agent-sandbox": true,
+		gitDir: true, gitDir + "/objects": true,
+		gitDir + "/objects/pack": true, gitDir + "/objects/info": true,
+		gitDir + "/refs/heads/asb": true, gitDir + "/logs/refs/heads/asb": true,
+		admin: true, admin + "/commondir": false, admin + "/gitdir": false,
+		admin + "/config.worktree":        false,
+		dataDir + "/bin/0123456789abcdef": true,
+	}
+	in := applecontainer.Input{
+		Container: project.ContainerName(p.ID, "wt"),
+		Labels:    labels.Container(p, "wt", "worktree", "feedface", "beef"),
+		Resources: cfg.Resources,
+		Plan:      plan,
+		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
+		DataDir:   dataDir,
+		Stat: func(path string) (bool, error) {
+			isDir, ok := kinds[path]
+			if !ok {
+				t.Fatalf("unexpected Stat(%q)", path)
+			}
+			return isDir, nil
+		},
+		Resolve: func(p string) (string, error) { return p, nil },
+		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(p.Root), "192.168.65.1", b)
+		},
+	}
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBinds := []string{wt + "/.git", admin + "/commondir", admin + "/gitdir", admin + "/config.worktree"}
+	if diff := cmp.Diff(wantBinds, binds.Ro); diff != "" {
+		t.Errorf("Ro binds (-want +got):\n%s", diff)
+	}
+	if len(binds.RoFrom) != 0 || len(args.Staged) != 0 {
+		t.Errorf("unexpected staged/from: %+v %+v", args.Staged, binds.RoFrom)
+	}
+	if !slices.Contains(binds.RoRuntime, "/opt/agent-sandbox/bin") {
+		t.Errorf("RoRuntime = %q, want staged binary directory target", binds.RoRuntime)
+	}
+	if !slices.Contains(args.Args, "--ro-runtime=/opt/agent-sandbox/bin") {
+		t.Errorf("PID 1 argv lacks staged binary --ro-runtime: %q", args.Args)
+	}
+	for _, b := range wantBinds {
+		if !slices.Contains(args.Args, "--ro-bind="+b) {
+			t.Errorf("PID 1 argv lacks the real worktree bind %s: %q", b, args.Args)
+		}
+	}
+	golden(t, "run-worktree", args.Args)
+	// A changed bind set changes the policy hash too.
+	plan2, err := mounts.Build(mounts.Input{
+		Root: wt, Deny: []string{".git", ".agent-sandbox"},
+		Worktree: &mounts.GitMount{GitDir: gitDir, AdminDir: admin, ConfigWorktree: false},
+		ID:       p.ID, Home: home, Binary: dataDir + "/bin/0123456789abcdef/agent-sandbox",
+		Config: cfg, HostVolumeDir: func(projectID, suffix string) (string, error) {
+			return volstore.VolumeDir(dataDir+"/volumes", projectID, suffix)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in2 := in
+	in2.Plan = plan2
+	h, err := applecontainer.ConfigHash(in2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h == args.Hash {
+		t.Error("removing the config.worktree bind did not change the policy hash")
 	}
 }
 
@@ -966,10 +1039,10 @@ func TestLowerRefusesInvalidInput(t *testing.T) {
 		{"empty plan", func(in *applecontainer.Input) { in.Plan = mounts.Plan{} }, "mount plan is empty"},
 		{"read-only first mount", func(in *applecontainer.Input) {
 			in.Plan = mounts.Plan{Mounts: []mounts.Mount{{Src: root, Dst: root, RO: true}}}
-		}, "first mount must be the writable project"},
+		}, "first mount must be the writable project or worktree"},
 		{"host volume first mount", func(in *applecontainer.Input) {
 			in.Plan = mounts.Plan{Mounts: []mounts.Mount{{Src: dataDir + "/volumes/p-home", Dst: root, HostVolume: true}}}
-		}, "first mount must be the writable project"},
+		}, "first mount must be the writable project or worktree"},
 		{"no command", func(in *applecontainer.Input) {
 			in.Command = nil
 			in.CommandWithBinds = nil

@@ -27,29 +27,19 @@ type Worktree struct {
 	Created        bool   // created by this call
 }
 
-// ProjectsDir holds one directory of worktrees per project, named by
-// project ID.
-func ProjectsDir(dataDir string) string { return filepath.Join(dataDir, "worktrees") }
-
-// Path returns where a sandbox's worktree lives.
-func Path(dataDir, projectID, name string) string {
-	return filepath.Join(ProjectsDir(dataDir), projectID, name)
-}
-
 // Branch returns the branch a sandbox works on.
 func Branch(name string) string { return "asb/" + name }
 
 // Input describes the worktree to ensure.
 type Input struct {
-	Root      string // the main checkout, a real path
-	ProjectID string
-	Name      string
-	DataDir   string
-	Home      string
-	GC        bool      // run git gc on the host first (--gc)
-	ReadOnly  bool      // existing worktree: inspect without creating/changing host files
-	Copy      []string  // worktree_copy entries, root-relative
-	Log       io.Writer // warnings
+	Root     string // the main checkout, a real path
+	Name     string
+	Dir      string // the directory holding the worktree: one of Dirs
+	Home     string
+	GC       bool      // run git gc on the host first (--gc)
+	ReadOnly bool      // existing worktree: inspect without creating/changing host files
+	Copy     []string  // worktree_copy entries, root-relative
+	Log      io.Writer // warnings
 }
 
 // Ensure returns the sandbox's worktree, creating it on first use. A
@@ -69,13 +59,13 @@ func Ensure(ctx context.Context, git hostgit.Runner, in Input) (Worktree, error)
 	}
 
 	w := Worktree{Branch: Branch(in.Name), GitDir: gitDir}
-	path := Path(in.DataDir, in.ProjectID, in.Name)
+	path := filepath.Join(in.Dir, in.Name)
 	_, pathErr := os.Lstat(path)
 	pathExists := pathErr == nil
 	readOnly := in.ReadOnly && pathExists
 	if !readOnly {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return Worktree{}, err
+		if err := os.MkdirAll(in.Dir, 0o700); err != nil {
+			return Worktree{}, fmt.Errorf("creating the worktree directory: %w", err)
 		}
 	}
 	path = fspath.Real(path)
