@@ -81,7 +81,7 @@ func ProjectBuildSpec(tag string, in ProjectInput, opts BuildOptions) engine.Bui
 		Tag: tag, ContextDir: in.ContextDir, File: filepath.Join(in.ContextDir, "Containerfile"),
 		BuildArgs: []string{"BASE_IMAGE=" + in.BaseTag},
 		Labels:    labels.ProjectImage(in.ProjectRoot, in.ProjectID),
-		Pull:      opts.Pull, NoCache: opts.NoCache,
+		NoCache:   opts.NoCache || opts.Pull,
 	}
 }
 

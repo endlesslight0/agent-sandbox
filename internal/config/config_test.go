@@ -65,7 +65,7 @@ idle_timeout = "30m"
 allow_cidrs = ["10.0.0.1", "10.0.0.2"]
 caches = ["go", "npm"]
 env = { B = "project", C = "project" }
-resources = { cpus = 1.5 }
+resources = { cpus = 3 }
 strict = false
 `
 	c, err := load(t, global, project)
@@ -81,7 +81,7 @@ strict = false
 		IdleTimeout: 30 * time.Minute,
 		Env:         map[string]string{"A": "global", "B": "project", "C": "project"},
 		Caches:      []string{"go", "npm"},
-		Resources:   Resources{Memory: "4g", CPUs: 1.5, PIDs: 4096},
+		Resources:   Resources{Memory: "4g", CPUs: 3, PIDs: 4096},
 		Strict:      false,
 		GitUserName: "Agent",
 	}
@@ -213,5 +213,20 @@ func TestVolumeSuffixes(t *testing.T) {
 	want := []string{"go-build", "go-mod", "home", "npm", "pip"}
 	if !slices.Equal(got, want) {
 		t.Errorf("VolumeSuffixes = %q, want %q", got, want)
+	}
+}
+
+// Apple container's --cpus takes an integer (verified: --cpus 1.5 is
+// rejected at run time), so a fractional value is refused at validation on
+// macOS.
+func TestValidateRefusesFractionalCPUsDarwin(t *testing.T) {
+	if hostOS() != "darwin" {
+		t.Skip("Apple container is macOS only")
+	}
+	if _, err := load(t, "", `resources = { cpus = 1.5 }`); err == nil || !strings.Contains(err.Error(), "whole number") {
+		t.Errorf("fractional cpus = %v, want the whole-number refusal", err)
+	}
+	if _, err := load(t, "", `resources = { cpus = 2 }`); err != nil {
+		t.Errorf("integer cpus: %v", err)
 	}
 }

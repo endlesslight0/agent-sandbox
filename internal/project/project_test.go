@@ -157,3 +157,22 @@ func TestCheckRoot(t *testing.T) {
 		}
 	}
 }
+
+// The mount-syntax check follows hostOS: '=' is refused only for macOS.
+func TestCheckRootEqualsFollowsHostOS(t *testing.T) {
+	base := tempReal(t)
+	home := filepath.Join(base, "home")
+	mkdir(t, home)
+	root := filepath.Join(home, "src", "a=b")
+	mkdir(t, root)
+	old := hostOS
+	defer func() { hostOS = old }()
+	hostOS = "darwin"
+	if err := CheckRoot(root, home, nil); err == nil || !strings.Contains(err.Error(), "'='") {
+		t.Errorf("darwin: CheckRoot(%q) = %v, want the '=' refusal", root, err)
+	}
+	hostOS = "linux"
+	if err := CheckRoot(root, home, nil); err != nil {
+		t.Errorf("linux: CheckRoot(%q) = %v, want accepted", root, err)
+	}
+}

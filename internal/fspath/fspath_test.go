@@ -54,3 +54,34 @@ func TestReal(t *testing.T) {
 		t.Errorf("Real(missing under link) = %q, want %q", got, want)
 	}
 }
+
+func TestIsVolAlias(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/.vol":                    true,
+		"/.vol/":                   true,
+		"/.vol/16777230/66173":     true,
+		"/.vol/16777230/66173/x":   true,
+		"/.volume/x":               false,
+		"/Users/u/.vol/16777230/1": false,
+		"/":                        false,
+	} {
+		if got := IsVolAlias(p); got != want {
+			t.Errorf("IsVolAlias(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestMountPathBadChars(t *testing.T) {
+	for _, tt := range []struct {
+		p, goos, want string
+	}{
+		{"/a/b", "linux", ""},
+		{"/a:b,c", "linux", ":,"},
+		{"/a=b", "linux", ""},
+		{"/a:b=c,d", "darwin", ":=,"},
+	} {
+		if got := MountPathBadChars(tt.p, tt.goos); got != tt.want {
+			t.Errorf("MountPathBadChars(%q, %q) = %q, want %q", tt.p, tt.goos, got, tt.want)
+		}
+	}
+}

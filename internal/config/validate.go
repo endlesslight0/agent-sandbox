@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"path/filepath"
 	"regexp"
@@ -182,6 +183,9 @@ func (f *file) validate(path string, env Env, project bool) error {
 		}
 		if r.CPUs != nil && *r.CPUs <= 0 {
 			bad("resources.cpus", "must be positive")
+		}
+		if r.CPUs != nil && hostOS() == "darwin" && float64(*r.CPUs) != math.Trunc(float64(*r.CPUs)) {
+			bad("resources.cpus", "%v is not a whole number; Apple container's --cpus takes an integer", *r.CPUs)
 		}
 		if r.PIDs != nil && *r.PIDs <= 0 {
 			bad("resources.pids", "must be positive")

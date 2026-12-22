@@ -93,7 +93,8 @@ func RepoConfig(root string, env Env) (Config, error) {
 // link) counts too; see insideRel, which also refuses a value it cannot
 // protect.
 func HooksPathsInside(cfg Config, root, home string) ([]string, error) {
-	root = fspath.Real(root)
+	root = fspath.Canonical(fspath.Real(root))
+	home = fspath.Canonical(fspath.Real(home))
 	var out []string
 	for _, v := range cfg.All("core.hooksPath") {
 		p := v
@@ -107,7 +108,7 @@ func HooksPathsInside(cfg Config, root, home string) ([]string, error) {
 		case !filepath.IsAbs(p):
 			p = root + "/" + p
 		}
-		rel, ok, err := insideRel(root, p)
+		rel, ok, err := insideRel(root, canonicalAliasPrefix(p))
 		if err != nil {
 			return nil, fmt.Errorf("core.hooksPath %q: %w", v, err)
 		}
@@ -125,10 +126,10 @@ func HooksPathsInside(cfg Config, root, home string) ([]string, error) {
 // through a symlink is returned from where it enters root; see insideRel,
 // which also refuses a target it cannot protect.
 func IncludesInside(cfg Config, root string) ([]string, error) {
-	root = fspath.Real(root)
+	root = fspath.Canonical(fspath.Real(root))
 	var out []string
 	for _, p := range cfg.Includes() {
-		rel, ok, err := insideRel(root, p)
+		rel, ok, err := insideRel(root, canonicalAliasPrefix(p))
 		if err != nil {
 			return nil, fmt.Errorf("git config include %q: %w", p, err)
 		}
@@ -137,6 +138,32 @@ func IncludesInside(cfg Config, root string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// canonicalAliasPrefix resolves the on-disk case and macOS firmlink spelling
+// of p's components before the first `..`, leaving any `..` and the rest of
+// the path as written so insideRel can still resolve them kernel-style and
+// refuse an unsafe `..`. Paths without `..` are canonicalized whole.
+func canonicalAliasPrefix(p string) string {
+	comps := splitPath(p)
+	for i, comp := range comps {
+		if comp != ".." {
+			continue
+		}
+		if i == 0 {
+			return p
+		}
+		prefix := "/" + strings.Join(comps[:i], "/")
+		if c := fspath.Canonical(prefix); c != prefix {
+			rest := strings.Join(comps[i:], "/")
+			if c == "/" {
+				return "/" + rest
+			}
+			return c + "/" + rest
+		}
+		return p
+	}
+	return fspath.Canonical(p)
 }
 
 // insideRel returns the absolute path p relative to root (a real path) when

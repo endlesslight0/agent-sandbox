@@ -43,3 +43,24 @@ func Real(p string) string {
 	}
 	return filepath.Join(Real(parent), filepath.Base(p))
 }
+
+// IsVolAlias reports whether p is the macOS /.vol root or a
+// /.vol/<fsid>/<inode> path: a synthetic alias tree of every host file that
+// path-based protected-path checks cannot recognize.
+func IsVolAlias(p string) bool { return p == "/.vol" || strings.HasPrefix(p, "/.vol/") }
+
+// MountPathBadChars returns the characters in p that the container mount
+// syntax cannot express: ':' and ',' everywhere, and '=' on macOS (Apple
+// container's --mount splits on it).
+func MountPathBadChars(p, goos string) string {
+	var b strings.Builder
+	for _, r := range p {
+		switch {
+		case r == ':' || r == ',':
+			b.WriteRune(r)
+		case r == '=' && goos == "darwin":
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
