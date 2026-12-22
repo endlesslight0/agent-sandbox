@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 )
@@ -137,6 +138,39 @@ func TestClientCommands(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantCalls, f.Calls()); diff != "" {
 		t.Errorf("calls (-want +got):\n%s", diff)
+	}
+}
+
+func TestPodmanProbeReadyUsesStagedBinaryAsNobody(t *testing.T) {
+	f := &podmantest.Fake{Handler: func([]string) podmantest.Result {
+		return podmantest.Result{Code: 125}
+	}}
+	code, err := (podman.Client{R: f}).ProbeReady(context.Background(), "c")
+	if err != nil || code != 125 {
+		t.Errorf("ProbeReady = %d, %v; want 125", code, err)
+	}
+	want := []string{"exec", "--user", "65534:65534", "--workdir", "/", "c", mounts.BinaryPath, "_ready"}
+	if diff := cmp.Diff(want, f.Calls()[0]); diff != "" {
+		t.Errorf("probe argv (-want +got):\n%s", diff)
+	}
+	if !(podman.Client{}).RetriesExecOn125() {
+		t.Error("podman must retry exec exit 125")
+	}
+}
+
+func TestFakeOutputTailBoundsAndRecordsLimit(t *testing.T) {
+	f := &podmantest.Fake{Handler: func([]string) podmantest.Result {
+		return podmantest.Result{Out: "noise\n" + strings.Repeat("x", 4096) + "\ntail\n"}
+	}}
+	out, err := f.OutputTail(context.Background(), 64, "logs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "tail\n" {
+		t.Errorf("OutputTail = %q, want only the last line", out)
+	}
+	if !slices.Equal(f.TailLimits(), []int{64}) {
+		t.Errorf("TailLimits = %v, want [64]", f.TailLimits())
 	}
 }
 

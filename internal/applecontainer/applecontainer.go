@@ -47,6 +47,11 @@ var _ engine.Engine = Client{}
 // Name implements engine.Engine.
 func (c Client) Name() string { return "container" }
 
+// RetriesExecOn125 implements engine.Engine: Apple's CLI passes a command's
+// own exit code through unchanged and never uses 125 for a stopped/missing
+// container, so an exit 125 must not be retried.
+func (c Client) RetriesExecOn125() bool { return false }
+
 // ContainerIDsAreNames implements engine.Engine: Apple container IDs are
 // full container names such as asb-<project-id>-<name>, so truncating them
 // would collide between sandboxes of one project.
@@ -134,7 +139,7 @@ func (c Client) Check(ctx context.Context) error {
 
 // majorVersion parses "26.7.3" or "Version 26.7.3 (Build ...)".
 func majorVersion(v string) (int, bool) {
-	for _, f := range strings.Fields(v) {
+	for f := range strings.FieldsSeq(v) {
 		if n, err := strconv.Atoi(strings.Split(f, ".")[0]); err == nil {
 			return n, true
 		}
@@ -265,13 +270,44 @@ func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]e
 			continue
 		}
 		ec := cj.engineContainer()
-		// Apple's CLI does not report a stopped container's exit code.
+		// The exit code comes from the logs, and only agent-sandbox
+		// containers have _init's exit marker: never read (or keep in
+		// memory) a foreign stopped container's log on every start.
 		if ec.State == "stopped" && cj.Status.ExitCode == nil {
-			ec.ExitCode = engine.ExitUnknown
+			if cj.Configuration.Labels[labels.Managed] == labels.ManagedValue {
+				ec.ExitCode = c.exitFromLogs(ctx, cj.ID)
+			} else {
+				ec.ExitCode = engine.ExitUnknown
+			}
 		}
 		out = append(out, ec)
 	}
 	return out, nil
+}
+
+// exitLogTail bounds how much of a stopped container's log exitFromLogs
+// keeps in memory. _init's exit line is the last thing PID 1 writes, so the
+// tail holds it; the rest of the log is under the sandbox's control (an
+// allowlist sandbox can make the proxy log a denial line per request) and is
+// never read whole into host memory.
+const exitLogTail = 64 << 10
+
+// exitFromLogs reads a stopped container's exit code from _init's last log
+// line (initd.ExitMarker): Apple's CLI does not report it. Only the last
+// exitLogTail bytes of the log are kept. Without the line (_init was killed)
+// or the logs, the code is engine.ExitUnknown.
+func (c Client) exitFromLogs(ctx context.Context, id string) int {
+	// The marker is the last line: ask for a few lines only, so a sandbox
+	// that flooded its log does not stream megabytes on every listing. The
+	// tail bound still caps a long line.
+	logs, err := c.R.OutputTail(ctx, exitLogTail, "logs", "-n", "5", id)
+	if err != nil {
+		return engine.ExitUnknown
+	}
+	if code, ok := initd.ParseExit(logs); ok {
+		return code
+	}
+	return engine.ExitUnknown
 }
 
 // ImageExists implements engine.Engine. Only a "not found" diagnostic means
@@ -461,12 +497,14 @@ func (c Client) InitVolume(context.Context, string, int, int, string, string, ma
 	return errors.New("apple container: runtime named volumes are not used; home and cache state are host directories")
 }
 
-// CopyVolumeToDir implements engine.Engine. Migrating an old named volume to
-// a host directory runs through a labelled one-shot helper that is not wired
-// into the Apple lowering yet, so this fails closed instead of leaving a
-// partially copied volume behind.
-func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
-	return errors.New("apple container: migrating a named volume to a host directory is not available yet")
+// CopyVolumeToDir implements engine.Engine with the labelled one-shot helper
+// that copies an old named volume into a host staging directory.
+func (c Client) CopyVolumeToDir(ctx context.Context, volume, dir, image string, l map[string]string) error {
+	args, err := CopyVolumeArgs(volume, dir, image, l)
+	if err != nil {
+		return err
+	}
+	return c.Run(ctx, engine.RunSpec{Args: args})
 }
 
 // VolumeExists implements engine.Engine. Only a "not found" diagnostic means

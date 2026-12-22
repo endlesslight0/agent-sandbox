@@ -42,7 +42,17 @@ func (e *ExitError) Error() string {
 // without a runtime, and so both backends share one CLI runner.
 type Runner interface {
 	// Output runs the command and returns its stdout. A non-zero exit is an *ExitError.
+	// When ctx ends, the command's whole process group is killed and WaitDelay
+	// bounds the wait for its output; if I/O is still open after that, the
+	// error wraps exec.ErrWaitDelay.
 	Output(ctx context.Context, args ...string) ([]byte, error)
+	// OutputTail is Output keeping only the last max bytes of stdout (and of
+	// stderr for an *ExitError), starting at a line boundary when anything
+	// was dropped (TailBuffer), so an unbounded output such as a sandbox's
+	// logs costs O(max) host memory. Cancellation works as for Output: the
+	// process group is killed, WaitDelay bounds the wait, and I/O still open
+	// after that makes the error wrap exec.ErrWaitDelay.
+	OutputTail(ctx context.Context, max int, args ...string) ([]byte, error)
 	// Stream runs the command attached to stdio and returns its exit code. The
 	// error is non-nil only if the command could not be run at all.
 	Stream(ctx context.Context, stdio Stdio, args ...string) (int, error)
@@ -116,6 +126,13 @@ type ExecSpec struct {
 // Engine is the container runtime agent-sandbox drives (spec 3.1).
 type Engine interface {
 	Name() string
+	// RetriesExecOn125 reports whether container exec exit code 125 means the
+	// engine itself failed (the container vanished) and the wrapper may retry
+	// once. Podman reserves 125 for its own failures; Apple container passes a
+	// command's own exit code through unchanged and reports a missing/stopped
+	// container as exit 1, so retrying exit 125 there could run a command
+	// twice.
+	RetriesExecOn125() bool
 	// ContainerIDsAreNames reports whether Container.ID is a name rather than
 	// a hash, so status must show it in full instead of abbreviating it.
 	// Podman IDs are hashes; Apple container IDs are names.
@@ -145,12 +162,12 @@ type Engine interface {
 	// following symlinks before the regular marker is written last. Any
 	// one-shot init container gets labels,
 	// so leftovers from an interrupted init can be found and removed (spec
-	// 2.1, 3.5, 12.3).
+	// 2.1, 3.5).
 	InitVolume(ctx context.Context, volume string, uid, gid int, image, seedDir string, labels map[string]string, existing bool) error
 	// CopyVolumeToDir copies an initialized named volume's contents into the
 	// host directory dir (bind-mounted read-write by the one-shot helper) so
 	// an old named volume can be migrated to host-directory-backed state
-	// (Apple container, spec 3.5). An uninitialized volume is not copied.
+	// (Apple container). An uninitialized volume is not copied.
 	// labels label the one-shot container so leftovers can be found/pruned.
 	CopyVolumeToDir(ctx context.Context, volume, dir, image string, labels map[string]string) error
 	VolumeCreate(ctx context.Context, name string, labels map[string]string) error

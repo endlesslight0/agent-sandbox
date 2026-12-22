@@ -3,10 +3,13 @@
 package initd
 
 import (
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -101,5 +104,50 @@ func TestNetInputsCarriesVMNetProfileAndGateway(t *testing.T) {
 	}
 	if in.Profile != "vmnet" || in.Gateway != netip.MustParseAddr("192.168.65.1") {
 		t.Errorf("netInputs Profile=%q Gateway=%v, want vmnet 192.168.65.1", in.Profile, in.Gateway)
+	}
+}
+
+// The idle tracker does not count the nobody-uid probes (`_ready`,
+// `_sessions`) or the proxy as sessions.
+func writeProcEntry(t *testing.T, proc, pid, uid string) {
+	t.Helper()
+	dir := filepath.Join(proc, pid)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(pid+" (x) S 0 "+pid+" "+pid), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status"), []byte("Uid:\t"+uid+"\t"+uid+"\t"+uid+"\t"+uid+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionExcluderSkipsProbes(t *testing.T) {
+	proc := t.TempDir()
+	writeProcEntry(t, proc, "10", "501") // a real session
+	writeProcEntry(t, proc, "11", strconv.Itoa(NobodyID))
+	writeProcEntry(t, proc, "12", strconv.Itoa(ProxyID))
+	if n, err := CountSessions(proc, sessionExcluder(proc)); err != nil || n != 1 {
+		t.Errorf("CountSessions = %d, %v; want 1 (the real session)", n, err)
+	}
+}
+
+func TestSuperviseIgnoresProbeForIdle(t *testing.T) {
+	proc := t.TempDir()
+	writeProcEntry(t, proc, "20", strconv.Itoa(NobodyID))
+	sigs := make(chan os.Signal, 1)
+	done := make(chan int, 1)
+	go func() {
+		done <- supervise(Options{ProcDir: proc, Interval: time.Millisecond, Idle: 20 * time.Millisecond}, 0, sigs, io.Discard)
+	}()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("supervise exited %d, want 0 after idle", code)
+		}
+	case <-time.After(2 * time.Second):
+		sigs <- syscall.SIGTERM
+		t.Fatal("supervise counted the nobody probe as a session and did not go idle")
 	}
 }

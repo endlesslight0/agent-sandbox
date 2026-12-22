@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,9 +19,13 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/prune"
+	"k8c.io/agent-sandbox/internal/sandbox"
+	"k8c.io/agent-sandbox/internal/volstore"
 )
 
 func client(f *applecontainertest.Fake) applecontainer.Client {
@@ -773,17 +778,6 @@ func TestInitVolumeRefuses(t *testing.T) {
 		t.Errorf("InitVolume = %v, want the host-directory refusal", err)
 	}
 }
-
-// Migrating an old named volume needs the labelled one-shot helper, which is
-// not wired into the Apple lowering yet; refuse rather than copy partially.
-func TestCopyVolumeToDirRefuses(t *testing.T) {
-	c := applecontainer.Client{}
-	err := c.CopyVolumeToDir(context.Background(), "vol", "/tmp/staging", "img", nil)
-	if err == nil || !strings.Contains(err.Error(), "host directory") {
-		t.Errorf("CopyVolumeToDir = %v, want the fail-closed refusal", err)
-	}
-}
-
 func networkJSON(name, subnet, gw string, l map[string]string) string {
 	return `{"id":"` + name + `","configuration":{"name":"` + name + `","mode":"nat","labels":` + labelsJSON(l) +
 		`},"status":{"ipv4Gateway":"` + gw + `","ipv4Subnet":"` + subnet + `"}}`
@@ -1317,6 +1311,10 @@ func (ctxErrorRunner) Output(ctx context.Context, _ ...string) ([]byte, error) {
 	return nil, ctx.Err()
 }
 
+func (ctxErrorRunner) OutputTail(ctx context.Context, _ int, _ ...string) ([]byte, error) {
+	return nil, ctx.Err()
+}
+
 func (ctxErrorRunner) Stream(context.Context, engine.Stdio, ...string) (int, error) {
 	return 0, nil
 }
@@ -1348,3 +1346,217 @@ func TestNotFoundIsCaseInsensitiveForNetworkInspect(t *testing.T) {
 
 // `container image delete` removes an image a container uses (verified on
 // 1.7.1), so ImageRemove must refuse itself.
+
+func TestListContainersReadsExitFromInitLogs(t *testing.T) {
+	list := `[{"id":"done","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
+		{"id":"killed","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
+		{"id":"foreign","configuration":{"labels":{}},"status":{"state":"stopped"}},
+		{"id":"live","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"running"}}]`
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: list}
+		case args[0] == "logs" && args[len(args)-1] == "done":
+			return applecontainertest.Result{Out: "agent-sandbox _init: network rules:\n" + initd.FormatExit(3) + "\n"}
+		case args[0] == "logs":
+			return applecontainertest.Result{Out: "agent-sandbox _init: network rules:\n"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	cs, err := client(f).ListContainers(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, c := range cs {
+		got[c.ID] = c.ExitCode
+	}
+	want := map[string]int{"done": 3, "killed": engine.ExitUnknown, "foreign": engine.ExitUnknown, "live": 0}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("exit codes (-want +got):\n%s", diff)
+	}
+	if n := len(f.CallsWith("logs", "live")); n != 0 {
+		t.Errorf("logs read for a running container")
+	}
+	// A foreign stopped container has no _init marker: never read its log.
+	if n := len(f.CallsWith("logs", "foreign")); n != 0 {
+		t.Errorf("logs read for a foreign container")
+	}
+	// Only the last lines are requested: the marker is last, and a flooded
+	// log must not be streamed on every listing (the Apple CLI supports -n,
+	// checked on a real Mac).
+	wantLogs := [][]string{{"logs", "-n", "5", "done"}, {"logs", "-n", "5", "killed"}}
+	if diff := cmp.Diff(wantLogs, f.CallsWith("logs")); diff != "" {
+		t.Errorf("logs calls (-want +got):\n%s", diff)
+	}
+}
+
+// A sandbox controls how much its PID 1 log grows (proxy denial lines in
+// allowlist mode). Reading the exit code keeps only a bounded tail of the
+// log in host memory, which still holds _init's last line.
+
+func TestListContainersReadsBoundedLogTail(t *testing.T) {
+	list := `[{"id":"flooded","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}}]`
+	flood := strings.Repeat("agent-sandbox _proxy: denied attacker-chosen.example\n", 200000) // ~10 MB
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[0] {
+		case "list":
+			return applecontainertest.Result{Out: list}
+		case "logs":
+			return applecontainertest.Result{Out: flood + initd.FormatExit(5) + "\n"}
+		}
+		return applecontainertest.Result{Code: 1}
+	}}
+	cs, err := client(f).ListContainers(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 1 || cs[0].ExitCode != 5 {
+		t.Errorf("containers = %+v, want exit code 5 from the log tail", cs)
+	}
+	limits := f.TailLimits()
+	if len(limits) != 1 || limits[0] <= 0 || limits[0] > 1<<20 {
+		t.Errorf("logs read with tail limits %v, want one bounded read", limits)
+	}
+}
+
+func TestAppleSandboxRecoversLeftoverVolumeInit(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projRoot := filepath.Join(base, "src", "x")
+	if err := os.MkdirAll(projRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	proj := project.Project{Root: projRoot, ID: project.ComputeID(projRoot)}
+	dataDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vol := mounts.VolumeName(proj.ID, "home")
+	homeDir, err := volstore.VolumeDir(volstore.Root(dataDir), proj.ID, "home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperLabels := labels.VolumeInit(vol, labels.Volume(proj))
+	leftover := true
+	oldVolume := true
+	copies := 0
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "volume" && args[1] == "list":
+			if oldVolume {
+				l, _ := json.Marshal(labels.Volume(proj))
+				return applecontainertest.Result{Out: fmt.Sprintf(
+					`[{"id":%q,"configuration":{"name":%q,"labels":%s}}]`, vol, vol, l)}
+			}
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "volume" && args[1] == "inspect":
+			if oldVolume {
+				return applecontainertest.Result{Out: "[]"}
+			}
+			return applecontainertest.Result{Code: 1, Out: "Error: volume not found: " + args[2]}
+		case args[0] == "volume" && args[1] == "delete":
+			if args[len(args)-1] == vol {
+				oldVolume = false
+			}
+			return applecontainertest.Result{}
+		case args[0] == "list":
+			if leftover {
+				l, _ := json.Marshal(helperLabels)
+				return applecontainertest.Result{Out: fmt.Sprintf(
+					`[{"id":"init-old","configuration":{"labels":%s},"status":{"state":"running","exitCode":0}}]`, l)}
+			}
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "delete":
+			if args[len(args)-1] == "init-old" {
+				leftover = false
+			}
+			return applecontainertest.Result{}
+		case args[0] == "run" && len(args) > 1 && args[1] == "--rm":
+			copies++
+			for _, a := range args {
+				if src, ok := strings.CutPrefix(a, "type=bind,source="); ok {
+					src, _, _ = strings.Cut(src, ",target=/to")
+					if err := os.WriteFile(filepath.Join(src, "old-state"), []byte("old\n"), 0o600); err != nil {
+						return applecontainertest.Result{Err: err}
+					}
+					if err := os.WriteFile(filepath.Join(src, engine.VolumeMarker), nil, 0o600); err != nil {
+						return applecontainertest.Result{Err: err}
+					}
+				}
+			}
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	}}
+	s := &sandbox.Sandbox{
+		Engine:       client(f),
+		Log:          io.Discard,
+		Container:    project.ContainerName(proj.ID, "default"),
+		Lookup:       labels.Lookup(proj.ID, "default"),
+		DataDir:      dataDir,
+		LockDir:      t.TempDir(),
+		Volumes:      []mounts.Volume{{Name: vol, Home: true, Dir: homeDir}},
+		VolumeLabels: labels.Volume(proj),
+		VolumeImage:  "img",
+		RunArgv:      []string{"run", "-d", "--name", project.ContainerName(proj.ID, "default"), "img"},
+		UID:          1000,
+		GID:          1000,
+		TmpDir:       t.TempDir(),
+	}
+	if err := s.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if leftover {
+		t.Error("leftover Apple migration helper not removed")
+	}
+	if len(f.CallsWith("delete", "--force", "init-old")) != 1 {
+		t.Errorf("delete calls = %q", f.CallsWith("delete"))
+	}
+	if copies != 1 {
+		t.Errorf("migration runs = %d, want 1", copies)
+	}
+	if oldVolume {
+		t.Error("old named volume not removed after migration")
+	}
+	if b, err := os.ReadFile(filepath.Join(homeDir, "old-state")); err != nil || string(b) != "old\n" {
+		t.Errorf("migrated home data = %q, %v", b, err)
+	}
+	if ok, err := volstore.Complete(filepath.Dir(homeDir), "home"); err != nil || !ok {
+		t.Errorf("migrated home not complete: %v, %v", ok, err)
+	}
+	copyArgs := f.CallsWith("run", "--rm")
+	if len(copyArgs) != 1 || !slices.Contains(copyArgs[0], labels.VolumeName+"="+vol) {
+		t.Errorf("migration argv lacks volume label: %q", copyArgs)
+	}
+}
+
+func TestCopyVolumeToDir(t *testing.T) {
+	f := &applecontainertest.Fake{}
+	err := client(f).CopyVolumeToDir(context.Background(), "asb-p-1-home", "/tmp/staging", "img", labels.VolumeInit("asb-p-1-home", labels.Volume(project.Project{Root: "/src/p", ID: "p-1"})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := f.CallsWith("run", "--rm")
+	if len(calls) != 1 || !slices.Contains(calls[0], labels.VolumeName+"=asb-p-1-home") {
+		t.Errorf("CopyVolumeToDir argv = %q", calls)
+	}
+}
+
+// A prune plan built from the real listing: Apple's labels and IDs are what
+// prune's container removal names.
+
+func TestAppleEngineNeverRetriesExecOn125(t *testing.T) {
+	if client(&applecontainertest.Fake{}).RetriesExecOn125() {
+		t.Error("Apple container RetriesExecOn125 = true, want false")
+	}
+	if !client(&applecontainertest.Fake{}).ContainerIDsAreNames() {
+		t.Error("Apple container ContainerIDsAreNames = false, want true")
+	}
+}
+
+// A container's descriptor digest identifies the image it actually runs,
+// even after its tag moved to a newer image ID. The old image is still in
+// use and must not be removed.

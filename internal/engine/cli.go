@@ -37,20 +37,86 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		return out, &ExitError{Command: c.command(), Args: args, Code: ee.ExitCode(), Stderr: stderr.String()}
 	}
 	return out, err
 }
 
+// OutputTail implements Runner. stdout and stderr stream through
+// TailBuffers, so the memory used is bounded by max however much the
+// command prints.
+func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, c.bin(), args...)
+	killGroupOnCancel(cmd)
+	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err := cmd.Run()
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		return stdout.Bytes(), &ExitError{Command: c.command(), Args: args, Code: ee.ExitCode(), Stderr: string(stderr.Bytes())}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+// TailBuffer is an io.Writer that keeps only the last Max bytes written
+// (Max must be positive) in a buffer of at most 2*Max bytes. Once anything
+// was dropped, Bytes leaves out the first kept line, which may be partial,
+// so a cut line is never mistaken for a whole one.
+type TailBuffer struct {
+	Max       int
+	buf       []byte
+	truncated bool
+}
+
+// Write implements io.Writer; it never fails.
+func (t *TailBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if t.buf == nil {
+		t.buf = make([]byte, 0, 2*t.Max)
+	}
+	if len(p) >= t.Max {
+		t.truncated = t.truncated || len(t.buf) > 0 || len(p) > t.Max
+		t.buf = append(t.buf[:0], p[len(p)-t.Max:]...)
+		return n, nil
+	}
+	if len(t.buf)+len(p) > 2*t.Max {
+		// Keep the last Max bytes; then len(buf)+len(p) < 2*Max.
+		t.buf = append(t.buf[:0], t.buf[len(t.buf)-t.Max:]...)
+		t.truncated = true
+	}
+	t.buf = append(t.buf, p...)
+	return n, nil
+}
+
+// Bytes returns a copy of the kept tail: at most Max bytes, without the
+// leading (possibly partial) line if anything was dropped.
+func (t *TailBuffer) Bytes() []byte {
+	b, truncated := t.buf, t.truncated
+	if len(b) > t.Max {
+		b, truncated = b[len(b)-t.Max:], true
+	}
+	if truncated {
+		i := bytes.IndexByte(b, '\n')
+		if i < 0 {
+			return nil
+		}
+		b = b[i+1:]
+	}
+	return bytes.Clone(b)
+}
+
 // Stream implements Runner. It is meant for long-running interactive
-// commands: SIGINT and SIGQUIT reach the engine directly through the
+// commands: SIGINT and SIGQUIT reach the child directly through the
 // terminal's process group, so the wrapper ignores them; SIGTERM and SIGHUP
-// are forwarded. An engine killed by a signal reports 128+signal, like a
-// shell.
-func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
-	cmd := exec.Command(c.bin(), args...)
+// are forwarded. A child killed by a signal reports 128+signal, like a shell.
+func (c CLI) Stream(ctx context.Context, s Stdio, args ...string) (int, error) {
+	// Honour ctx: non-interactive callers (log reads) bound it, and the
+	// session exec passes a context without cancellation, so an interactive
+	// session is unaffected.
+	cmd := exec.CommandContext(ctx, c.bin(), args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.In, s.Out, s.Err
 
 	sigs := make(chan os.Signal, 1)
@@ -71,8 +137,7 @@ func (c CLI) Stream(_ context.Context, s Stdio, args ...string) (int, error) {
 		}
 	}()
 	err := cmd.Wait()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			return 128 + int(ws.Signal()), nil
 		}
@@ -127,8 +192,7 @@ func ExitCode(ctx context.Context, err error) (int, error) {
 	if err == nil {
 		return 0, nil
 	}
-	var ee *ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*ExitError](err); ok {
 		return ee.Code, nil
 	}
 	return -1, err

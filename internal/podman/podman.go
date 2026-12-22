@@ -20,6 +20,7 @@ import (
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 )
 
 // The engine seam's shared types; aliases keep the podman package's
@@ -189,6 +190,10 @@ func VolumeInitArgs(volume string, uid, gid int, image, seedDir string, existing
 // Name implements engine.Engine.
 func (c Client) Name() string { return "podman" }
 
+// RetriesExecOn125 implements engine.Engine: podman reserves exit 125 for its
+// own failures, including a vanished container.
+func (c Client) RetriesExecOn125() bool { return true }
+
 // ContainerIDsAreNames implements engine.Engine: podman IDs are hashes.
 func (c Client) ContainerIDsAreNames() bool { return false }
 
@@ -224,20 +229,20 @@ func (c Client) Exec(ctx context.Context, stdio Stdio, spec engine.ExecSpec) (in
 	return c.R.Stream(ctx, stdio, spec.Args...)
 }
 
-// ProbeReady implements engine.Engine with the ready-file check.
+// ReadyArgs is the readiness probe's argv (spec 4.2): the staged binary's
+// _ready subcommand, by absolute path, as nobody, in /. Running a
+// PATH-resolved `test` as the container's root would let a mount on root's
+// PATH substitute a program that runs with the sandbox's added capabilities.
+func ReadyArgs(container string) []string {
+	nobody := strconv.Itoa(initd.NobodyID)
+	return []string{"exec", "--user", nobody + ":" + nobody, "--workdir", "/", container, mounts.BinaryPath, "_ready"}
+}
+
+// ProbeReady implements engine.Engine. It runs through Output, which stops
+// with ctx, unlike the interactive Stream.
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
-	_, err := c.R.Output(ctx, "exec", container, "test", "-s", initd.ReadyFile)
-	if err == nil {
-		return 0, nil
-	}
-	var ee *ExitError
-	if errors.As(err, &ee) {
-		return ee.Code, nil
-	}
-	if ctx.Err() != nil {
-		return -1, ctx.Err()
-	}
-	return -1, err
+	_, err := c.R.Output(ctx, ReadyArgs(container)...)
+	return engine.ExitCode(ctx, err)
 }
 
 // SessionCount implements engine.Engine through podman top.
@@ -317,17 +322,16 @@ func (c Client) VolumeCreate(ctx context.Context, name string, labels map[string
 	return err
 }
 
-// CopyVolumeToDir implements engine.Engine. Podman keeps named volumes
-// (spec 3.5), so host-directory migration is refused.
-func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
-	return errors.New("podman uses named volumes, not host-directory volume migration")
-}
-
 // VolumeRemove force-removes a named volume. Force also removes every
 // container that uses it: only for volumes no container can use yet.
 func (c Client) VolumeRemove(ctx context.Context, name string) error {
 	_, err := c.R.Output(ctx, "volume", "rm", "--force", name)
 	return err
+}
+
+// CopyVolumeToDir is unused on podman: it keeps named volumes (spec 3.5).
+func (c Client) CopyVolumeToDir(context.Context, string, string, string, map[string]string) error {
+	return errors.New("podman uses named volumes, not host-directory volume migration")
 }
 
 // VolumeRemoveUnused removes a named volume; podman refuses if a container

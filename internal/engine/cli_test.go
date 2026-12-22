@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // A process group that is already gone is not an error: exec.Cmd treats
@@ -59,5 +62,112 @@ func TestKillGroupWaitedProcessIsDone(t *testing.T) {
 	}
 	if err := killGroup(cmd.Process); !errors.Is(err, os.ErrProcessDone) {
 		t.Errorf("killGroup(waited) = %v, want os.ErrProcessDone", err)
+	}
+}
+
+func TestTailBufferKeepsBoundedTail(t *testing.T) {
+	tb := &TailBuffer{Max: 1024}
+	line := []byte("agent-sandbox _proxy: denied attacker-chosen.example\n")
+	for range 200000 { // ~10 MB
+		if _, err := tb.Write(line); err != nil {
+			t.Fatal(err)
+		}
+		if cap(tb.buf) > 2*tb.Max {
+			t.Fatalf("buffer grew to %d bytes", cap(tb.buf))
+		}
+	}
+	if _, err := tb.Write([]byte("agent-sandbox _init: exit status 7\n")); err != nil {
+		t.Fatal(err)
+	}
+	got := tb.Bytes()
+	if len(got) > tb.Max {
+		t.Errorf("tail is %d bytes, want at most %d", len(got), tb.Max)
+	}
+	if !bytes.HasSuffix(got, []byte("agent-sandbox _init: exit status 7\n")) {
+		t.Errorf("tail lacks the last line: %q", got[max(0, len(got)-80):])
+	}
+	if !bytes.HasPrefix(got, line) {
+		t.Errorf("tail does not start at a line boundary: %q", got[:min(len(got), 80)])
+	}
+	small := &TailBuffer{Max: 1024}
+	_, _ = small.Write([]byte("a\nb\n"))
+	if string(small.Bytes()) != "a\nb\n" {
+		t.Errorf("untruncated tail = %q", small.Bytes())
+	}
+}
+
+// A process group that is already gone is not an error: exec.Cmd treats
+// os.ErrProcessDone as "the process finished first", so the cancel race must
+// not turn a successful command into a failure. A live child that is not a
+// group leader passes the p.Signal(0) check while no group has its id, so
+// the group kill fails with ESRCH, as in the window after the check.
+
+func TestOutputTailIsBounded(t *testing.T) {
+	script := `i=0; while [ $i -lt 50000 ]; do echo "agent-sandbox _proxy: denied host-$i.example"; i=$((i+1)); done; echo "agent-sandbox _init: exit status 7"`
+	out, err := (CLI{Bin: "/bin/sh"}).OutputTail(context.Background(), 4096, "-c", script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) > 4096 {
+		t.Errorf("OutputTail returned %d bytes, want at most 4096", len(out))
+	}
+	if !strings.HasSuffix(string(out), "agent-sandbox _init: exit status 7\n") {
+		t.Errorf("tail lacks the last line: %q", out[max(0, len(out)-80):])
+	}
+	if !strings.HasPrefix(string(out), "agent-sandbox _proxy: denied host-") {
+		t.Errorf("tail does not start at a line boundary: %q", out[:min(len(out), 80)])
+	}
+	// A failing command is an *ExitError carrying (bounded) stderr.
+	_, err = (CLI{Bin: "/bin/sh"}).OutputTail(context.Background(), 4096, "-c", "echo boom >&2; exit 3")
+	var ee *ExitError
+	if !errors.As(err, &ee) || ee.Code != 3 || !strings.Contains(ee.Stderr, "boom") {
+		t.Errorf("failing OutputTail = %v, want ExitError code 3 with stderr", err)
+	}
+	// The context still ends the command. The shell keeps a child around
+	// (`sleep 10 & wait`), like an engine CLI that runs its work in a
+	// child: killing only the shell must not leave Wait blocked on the
+	// child's copy of stdout. The bound is below WaitDelay (1s), so only the
+	// process-group kill can meet it, not WaitDelay giving up on the I/O.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := (CLI{Bin: "/bin/sh"}).OutputTail(ctx, 4096, "-c", "sleep 10 & wait"); err == nil {
+		t.Error("cancelled OutputTail succeeded")
+	}
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Errorf("cancelled OutputTail took %v, want well under WaitDelay: the process group was not killed", d)
+	}
+}
+
+// Output stops at the context like OutputTail: the shell keeps a child
+// holding stdout (`sleep 10 & wait`), so only killing the process group
+// returns before WaitDelay (1s) instead of after the child's 10s.
+
+func TestOutputStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := (CLI{Bin: "/bin/sh"}).Output(ctx, "-c", "sleep 10 & wait"); err == nil {
+		t.Error("cancelled Output succeeded")
+	}
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Errorf("cancelled Output took %v, want well under WaitDelay: the process group was not killed", d)
+	}
+}
+
+// Stream honours ctx: a cancelled context stops the child instead of
+// running it to completion (the log reads are bounded this way, and the
+// session passes a context without cancellation).
+
+func TestStreamStopsWithContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	c := CLI{Bin: "sleep"}
+	start := time.Now()
+	if _, err := c.Stream(ctx, Stdio{}, "5"); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Stream ran %v, want it stopped at the context", d)
 	}
 }

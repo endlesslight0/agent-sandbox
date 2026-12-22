@@ -224,8 +224,18 @@ func startProxy(o Options) (int, error) {
 	}
 }
 
+// sessionExcluder reports whether pid is not a session: the allowlist proxy
+// and the nobody-uid probes the Apple engine runs (`_ready`, `_sessions`),
+// matching podman's SessionCount. Counting a probe would reset the idle
+// timer and keep a sandbox without real sessions alive.
+func sessionExcluder(procDir string) func(pid int) bool {
+	return func(pid int) bool {
+		uid, ok := procUID(procDir, pid)
+		return ok && (uid == ProxyID || uid == NobodyID)
+	}
+}
+
 func supervise(o Options, proxyPID int, sigs <-chan os.Signal, log io.Writer) int {
-	isProxy := func(pid int) bool { return proxyPID != 0 && pid == proxyPID }
 	tick := time.NewTicker(o.Interval)
 	defer tick.Stop()
 	idle := idleTracker{timeout: o.Idle, lastActive: time.Now()}
@@ -246,7 +256,7 @@ func supervise(o Options, proxyPID int, sigs <-chan os.Signal, log io.Writer) in
 				fmt.Fprintln(log, "agent-sandbox _init: the proxy exited, exiting")
 				return 1
 			}
-			n, err := CountSessions(o.ProcDir, isProxy)
+			n, err := CountSessions(o.ProcDir, sessionExcluder(o.ProcDir))
 			if err != nil {
 				// Keep running: a scan error must not end live sessions.
 				fmt.Fprintf(log, "agent-sandbox _init: scanning sessions: %v\n", err)
