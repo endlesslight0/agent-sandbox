@@ -20,11 +20,27 @@ import (
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
+	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
+
+// sandboxContainers filters out one-shot volume helper containers (init and
+// migration), which carry the project labels but are not sandboxes (spec 2.1,
+// 3.5).
+func sandboxContainers(cs []engine.Container) []engine.Container {
+	out := make([]engine.Container, 0, len(cs))
+	for _, c := range cs {
+		if c.Labels[labels.VolumeName] != "" {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
 
 // shortID abbreviates a container ID the way podman ps does.
 func shortID(id string) string {
@@ -56,6 +72,7 @@ func (e *env) status(ctx context.Context, all bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	cs = sandboxContainers(cs)
 	binHash := ""
 	if exe, err := executable(); err == nil {
 		binHash, _ = selfbin.HashForHost(exe)
@@ -98,14 +115,9 @@ func (e *env) status(ctx context.Context, all bool, out io.Writer) error {
 		return nil
 	}
 
-	vs, err := e.pm.ListVolumes(ctx, labels.Owned())
+	byProject, err := e.volumeNames(ctx)
 	if err != nil {
 		return err
-	}
-	byProject := map[string][]string{}
-	for _, v := range vs {
-		id := v.Labels[labels.ProjectID]
-		byProject[id] = append(byProject[id], v.Name)
 	}
 	if len(byProject) == 0 {
 		return nil
@@ -125,6 +137,32 @@ func (e *env) status(ctx context.Context, all bool, out io.Writer) error {
 	}
 	fmt.Fprintln(tw, "\t(remove with: agent-sandbox prune volumes, in the project; --orphaned for deleted projects)")
 	return tw.Flush()
+}
+
+// volumeNames lists every project's home/cache state by logical volume name:
+// runtime named volumes (podman) plus host-directory-backed volumes (Apple
+// container, spec 3.5).
+func (e *env) volumeNames(ctx context.Context) (map[string][]string, error) {
+	vs, err := e.pm.ListVolumes(ctx, labels.Owned())
+	if err != nil {
+		return nil, err
+	}
+	byProject := map[string][]string{}
+	for _, v := range vs {
+		id := v.Labels[labels.ProjectID]
+		byProject[id] = append(byProject[id], v.Name)
+	}
+	hostDirs, err := volstore.List(volstore.Root(e.paths.DataDir))
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range hostDirs {
+		name := mounts.VolumeName(v.ProjectID, v.Suffix)
+		if !slices.Contains(byProject[v.ProjectID], name) {
+			byProject[v.ProjectID] = append(byProject[v.ProjectID], name)
+		}
+	}
+	return byProject, nil
 }
 
 // isStale reports whether a sandbox runs an older binary, or an image whose
@@ -169,17 +207,29 @@ func Stop(ctx context.Context, name string, all bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	cs = sandboxContainers(cs)
 	if len(cs) == 0 {
 		fmt.Fprintln(out, "no sandbox to stop")
 		return nil
 	}
+	return e.stopContainers(ctx, cs, out)
+}
+
+// stopContainers stops every given container, collecting per-container
+// errors so one sandbox's cleanup failure does not leave the others running.
+func (e *env) stopContainers(ctx context.Context, cs []engine.Container, out io.Writer) error {
+	var errs []error
 	for _, c := range cs {
 		if err := e.stopContainer(ctx, c); err != nil {
-			return err
+			errs = append(errs, err)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
 		}
 		fmt.Fprintf(out, "stopped %s\n", c.Labels[labels.Name])
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
@@ -201,8 +251,9 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 	// a fresh container the listing called stopped.
 	cur, cerr := e.currentContainer(ctx, c)
 	if cerr != nil {
-		// Presence is unknown: never touch the network.
-		return cerr
+		// Presence is unknown: still clear the staged copies (they can hold
+		// a kubeconfig), but never touch the network.
+		return errors.Join(cerr, engine.RemoveStaged(e.paths.DataDir, name))
 	}
 	if cur != nil {
 		c = *cur
@@ -229,8 +280,12 @@ func (e *env) stopContainer(ctx context.Context, c engine.Container) error {
 			gone = true
 		}
 	}
-	// The network is Apple container's, the sandbox's own, named after it,
-	// and is removed only when the container is actually gone.
+	// The staged copies go even if removal failed: they can hold a
+	// kubeconfig. The network is Apple container's, the sandbox's own, named
+	// after it, and is removed only when the container is actually gone.
+	if err := engine.RemoveStaged(e.paths.DataDir, name); err != nil {
+		errs = append(errs, err)
+	}
 	if gone {
 		if err := e.pm.NetworkRemove(ctx, name, containerNetworkLabels(c)); err != nil {
 			errs = append(errs, err)

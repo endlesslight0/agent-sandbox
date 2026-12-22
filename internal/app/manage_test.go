@@ -412,3 +412,212 @@ func TestStopContainerRemovesNetworkWhenContainerGone(t *testing.T) {
 		t.Errorf("network delete calls = %d, want 1", netDeletes)
 	}
 }
+
+func listedAs(cs []engine.Container, h func([]string) applecontainertest.Result) func([]string) applecontainertest.Result {
+	return func(args []string) applecontainertest.Result {
+		if args[0] == "list" {
+			var out []map[string]any
+			for _, c := range cs {
+				out = append(out, map[string]any{
+					"id":            c.ID,
+					"configuration": map[string]any{"labels": c.Labels},
+					"status":        map[string]any{"state": c.State},
+				})
+			}
+			b, _ := json.Marshal(out)
+			return applecontainertest.Result{Out: string(b)}
+		}
+		return h(args)
+	}
+}
+
+func TestStopContainerRemovesStagedFilesWhenNetworkRemovalFails(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "0", "config"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	c := engine.Container{ID: name, Names: []string{name}, Labels: labels.Container(proj, "default", "ro", "img", "")}
+	netLabels, _ := json.Marshal(labels.Network(proj, "default"))
+	f := &applecontainertest.Fake{Handler: listedAs([]engine.Container{c}, func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":` + string(netLabels) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		case args[0] == "network" && args[1] == "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: network is in use"}
+		}
+		return applecontainertest.Result{}
+	})}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.stopContainer(context.Background(), c)
+	if err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Errorf("err = %v, want the network error", err)
+	}
+	if _, serr := os.Stat(staged); !os.IsNotExist(serr) {
+		t.Errorf("staged files survived a failed network removal: %v", serr)
+	}
+}
+
+func TestStopContainerFailureCleansStagedAndKeepsNetwork(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "0", "config"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	c := engine.Container{
+		ID: name, Names: []string{name}, State: "running",
+		Labels: labels.Container(proj, "default", "ro", "img", ""),
+	}
+	f := &applecontainertest.Fake{Handler: listedAs([]engine.Container{c}, func(args []string) applecontainertest.Result {
+		switch args[0] {
+		case "stop":
+			return applecontainertest.Result{}
+		case "delete":
+			return applecontainertest.Result{Code: 1, Out: "Error: delete failed"}
+		case "network":
+			return applecontainertest.Result{Code: 1, Out: "network should not be touched"}
+		}
+		return applecontainertest.Result{}
+	})}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	err := e.stopContainer(context.Background(), c)
+	if err == nil || !strings.Contains(err.Error(), "delete failed") {
+		t.Errorf("err = %v, want the delete error", err)
+	}
+	if len(f.CallsWith("delete")) != 1 {
+		t.Errorf("remove calls = %q", f.CallsWith("delete"))
+	}
+	if len(f.CallsWith("network")) != 0 {
+		t.Errorf("network touched while container remained: %q", f.CallsWith("network"))
+	}
+	if _, serr := os.Stat(staged); !os.IsNotExist(serr) {
+		t.Errorf("staged files survived failed removal: %v", serr)
+	}
+}
+
+// One-shot volume helper containers carry project labels but must never
+// appear as sandboxes in status or be stopped by stop --all.
+func TestSandboxContainersExcludeVolumeHelpers(t *testing.T) {
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	cs := []engine.Container{
+		{ID: "sandbox", Labels: labels.Container(proj, "default", "ro", "img", "")},
+		{ID: "helper", State: "running", Labels: labels.VolumeInit("asb-p-1-home", labels.Volume(proj))},
+	}
+	got := sandboxContainers(cs)
+	if len(got) != 1 || got[0].ID != "sandbox" {
+		t.Errorf("sandboxContainers = %+v, want only the sandbox container", got)
+	}
+}
+
+func TestStopContainersContinuesAfterNetworkDeleteFailure(t *testing.T) {
+	data := t.TempDir()
+	proj := project.Project{Root: "/src/p", ID: "p-12345678"}
+	names := []string{"default", "dev"}
+	networkJSON := func(name string) string {
+		lb, _ := json.Marshal(labels.Network(proj, name))
+		return fmt.Sprintf(
+			`[{"id":%q,"configuration":{"name":%q,"labels":%s},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`,
+			project.ContainerName(proj.ID, name), project.ContainerName(proj.ID, name), lb)
+	}
+	var cs []engine.Container
+	for _, name := range names {
+		id := project.ContainerName(proj.ID, name)
+		cs = append(cs, engine.Container{
+			ID: id, Names: []string{id}, State: "running",
+			Labels: labels.Container(proj, name, "ro", "img", ""),
+		})
+	}
+	f := &applecontainertest.Fake{Handler: listedAs(cs, func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "network" && args[1] == "inspect":
+			name := filepath.Base(args[2])
+			network := map[string]string{
+				project.ContainerName(proj.ID, "default"): names[0],
+				project.ContainerName(proj.ID, "dev"):     names[1],
+			}[name]
+			if network == "" {
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+			}
+			return applecontainertest.Result{Out: networkJSON(network)}
+		case args[0] == "network" && args[1] == "delete":
+			if args[2] == project.ContainerName(proj.ID, "default") {
+				return applecontainertest.Result{Code: 1, Out: "Error: network is in use"}
+			}
+			return applecontainertest.Result{}
+		}
+		return applecontainertest.Result{}
+	})}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		proj:  proj,
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	var out bytes.Buffer
+	err := e.stopContainers(context.Background(), cs, &out)
+	if err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("stopContainers error = %v, want network delete error", err)
+	}
+	if !strings.Contains(out.String(), "stopped dev\n") || strings.Contains(out.String(), "stopped default") {
+		t.Errorf("stopped output = %q, want only the successful dev stop", out.String())
+	}
+	for _, name := range names {
+		id := project.ContainerName(proj.ID, name)
+		if len(f.CallsWith("stop", "--time", "10", id)) != 1 {
+			t.Errorf("stop calls for %s = %q", name, f.CallsWith("stop"))
+		}
+		if len(f.CallsWith("delete", "--force", id)) != 1 {
+			t.Errorf("delete calls for %s = %q", name, f.CallsWith("delete"))
+		}
+	}
+}
+
+// A listing error after the lock still clears the staged copies (they can
+// hold a kubeconfig), and leaves the network alone.
+func TestStopContainerListingErrorStillClearsStaged(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	staged := engine.StagedDir(data, name)
+	if err := os.MkdirAll(filepath.Join(staged, "0"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staged, "0", "kind.yaml"), []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		if args[0] == "list" {
+			return applecontainertest.Result{Code: 1, Out: "Error: service unavailable"}
+		}
+		if args[0] == "network" {
+			t.Errorf("network touched without knowing the container: %q", args)
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	c := engine.Container{ID: name, Names: []string{name}, State: "running", Labels: labels.Container(proj, "default", "ro", "img", "")}
+	if err := e.stopContainer(context.Background(), c); err == nil || !strings.Contains(err.Error(), "service unavailable") {
+		t.Errorf("err = %v, want the listing error", err)
+	}
+	if _, serr := os.Stat(staged); !os.IsNotExist(serr) {
+		t.Errorf("staged files survived a listing error: %v", serr)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"text/tabwriter"
 
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
@@ -19,6 +20,7 @@ import (
 	"k8c.io/agent-sandbox/internal/prune"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
@@ -48,7 +50,7 @@ func Prune(ctx context.Context, o PruneOptions, out io.Writer) error {
 	} else {
 		// Other projects' resources: this may run outside any project.
 		var p paths.Paths
-		p, err = paths.FromEnv(os.Getenv)
+		p, err = hostPaths(os.Getenv)
 		e = &env{paths: p, pm: newEngine()}
 	}
 	if err != nil {
@@ -117,7 +119,7 @@ func (e *env) prune(ctx context.Context, o PruneOptions, out, log io.Writer, con
 			fmt.Fprintf(log, "agent-sandbox: kept %s %s: it changed since it was listed\n", listed.Kind, listed.Name)
 			continue
 		}
-		if blocked[it.ProjectID] && it.Kind == prune.Network {
+		if blocked[it.ProjectID] && (it.Kind == prune.Network || (it.Kind == prune.Volume && (it.HostVolume != nil || it.Stale != nil))) {
 			fmt.Fprintf(log, "agent-sandbox: kept %s %s: a container of this project could not be removed\n", it.Kind, it.Name)
 			continue
 		}
@@ -126,10 +128,15 @@ func (e *env) prune(ctx context.Context, o PruneOptions, out, log io.Writer, con
 			failed++
 			if it.Kind == prune.Container {
 				// Any failed container removal blocks its project's
-				// network even if the container no longer appears in the
-				// listing: the removal may have partially succeeded and the
-				// network is kept conservatively.
+				// volumes and network even if the container no longer
+				// appears in the listing: the removal may have partially
+				// succeeded and the spec keeps them conservatively.
 				blocked[it.ProjectID] = true
+				if present, perr := e.containerPresent(ctx, it.Ref, it.Name); perr != nil {
+					fmt.Fprintf(log, "agent-sandbox: checking whether container %s remains: %v\n", it.Name, perr)
+				} else if present {
+					fmt.Fprintf(log, "agent-sandbox: container %s still exists after the failed removal\n", it.Name)
+				}
 			}
 			continue
 		}
@@ -151,10 +158,22 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 	if inv.Volumes, err = e.pm.ListVolumes(ctx, labels.Owned()); err != nil {
 		return inv, err
 	}
+	if inv.VolumeDirs, err = volstore.List(volstore.Root(e.paths.DataDir)); err != nil {
+		return inv, err
+	}
+	if inv.StaleDirs, err = volstore.ListStale(volstore.Root(e.paths.DataDir)); err != nil {
+		return inv, err
+	}
 	if inv.Networks, err = e.pm.ListNetworks(ctx, labels.Owned()); err != nil {
 		return inv, err
 	}
 	if inv.Images, err = e.pm.ListImages(ctx); err != nil {
+		return inv, err
+	}
+	// After the container listing: under the prune lock no start is between
+	// staging and container run, so a staged entry without a listed
+	// container is orphaned.
+	if inv.Staged, err = engine.ListStaged(e.paths.DataDir); err != nil {
 		return inv, err
 	}
 	inv.Dirs, err = pruneDirs(e.paths.DataDir)
@@ -199,15 +218,32 @@ func pruneDirs(dataDir string) ([]prune.Dir, error) {
 func (e *env) pruneItem(ctx context.Context, it prune.Item) error {
 	switch it.Kind {
 	case prune.Container:
+		var errs []error
 		if it.Stop {
 			if err := e.pm.Stop(ctx, it.Ref, 10); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
-		return e.pm.Remove(ctx, it.Ref)
+		if err := e.pm.Remove(ctx, it.Ref); err != nil {
+			errs = append(errs, err)
+		}
+		// Staged copies can hold a kubeconfig; remove them even when the
+		// container removal failed.
+		if err := engine.RemoveStaged(e.paths.DataDir, it.Name); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	case prune.Network:
 		return e.pm.NetworkRemove(ctx, it.Ref, it.NetworkLabels)
+	case prune.Staged:
+		return engine.RemoveStaged(e.paths.DataDir, it.Ref)
 	case prune.Volume:
+		if it.HostVolume != nil {
+			return volstore.RemoveVolume(volstore.Root(e.paths.DataDir), *it.HostVolume)
+		}
+		if it.Stale != nil {
+			return volstore.RemoveStale(volstore.Root(e.paths.DataDir), *it.Stale)
+		}
 		return e.pm.VolumeRemoveUnused(ctx, it.Ref)
 	case prune.Image:
 		return e.pm.ImageRemove(ctx, it.Ref)
@@ -267,7 +303,7 @@ func printPlan(w io.Writer, p prune.Plan, dryRun bool) error {
 	}
 	if len(p.Unknown) > 0 {
 		fmt.Fprintf(w, "Kept everything of %d project(s) whose directory was never recorded (agent-sandbox before prune): %s.\n"+
-			"Remove it with --all-projects, or delete their volumes with podman volume rm.\n",
+			"Remove it with --all-projects, or remove their volumes with 'agent-sandbox prune volumes --all-projects'.\n",
 			len(p.Unknown), strings.Join(p.Unknown, ", "))
 	}
 	return nil

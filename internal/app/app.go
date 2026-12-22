@@ -29,9 +29,41 @@ type env struct {
 	pm    engine.Engine
 }
 
+// canonicalHostPath resolves symlinks and the on-disk case/firmlink spelling
+// of p, keeping missing trailing components.
+func canonicalHostPath(p string) string {
+	return fspath.Canonical(fspath.Real(p))
+}
+
+// canonicalPaths canonicalizes the host config, data and runtime directories
+// so one on-disk spelling is used for project IDs, trust, baselines, volumes
+// and mounts. Home is kept as the raw $HOME spelling because it is the guest
+// home path (the home-volume mount destination and session HOME); host-side
+// comparisons and protected-path checks canonicalize it where needed.
+func canonicalPaths(p paths.Paths) paths.Paths {
+	p.ConfigHome = canonicalHostPath(p.ConfigHome)
+	p.DataHome = canonicalHostPath(p.DataHome)
+	p.XDGRuntime = canonicalHostPath(p.XDGRuntime)
+	p.ConfigDir = canonicalHostPath(p.ConfigDir)
+	p.DataDir = canonicalHostPath(p.DataDir)
+	p.RuntimeDir = canonicalHostPath(p.RuntimeDir)
+	return p
+}
+
+// hostPaths is paths.FromEnv canonicalized (canonicalPaths): every command,
+// in a project or not, uses the one on-disk spelling of the config, data and
+// runtime directories, which the no-follow volume store walks require.
+func hostPaths(getenv func(string) string) (paths.Paths, error) {
+	p, err := paths.FromEnv(getenv)
+	if err != nil {
+		return paths.Paths{}, err
+	}
+	return canonicalPaths(p), nil
+}
+
 // resolve finds the paths and the project for the current directory.
 func resolve() (*env, error) {
-	p, err := paths.FromEnv(os.Getenv)
+	p, err := hostPaths(os.Getenv)
 	if err != nil {
 		return nil, err
 	}
@@ -43,9 +75,13 @@ func resolve() (*env, error) {
 	if err != nil {
 		return nil, err
 	}
+	cwd = canonicalHostPath(cwd)
 	proj := project.Resolve(cwd)
-	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(p.Home, ".ssh"), filepath.Join(p.Home, ".gnupg")}
-	if err := project.CheckRoot(proj.Root, fspath.Real(p.Home), protected); err != nil {
+	proj.Root = canonicalHostPath(proj.Root)
+	proj.ID = project.ComputeID(proj.Root)
+	resolvedHome := canonicalHostPath(p.Home)
+	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(resolvedHome, ".ssh"), filepath.Join(resolvedHome, ".gnupg")}
+	if err := project.CheckRoot(proj.Root, resolvedHome, protected); err != nil {
 		return nil, err
 	}
 	return &env{paths: p, cwd: cwd, proj: proj, pm: newEngine()}, nil
