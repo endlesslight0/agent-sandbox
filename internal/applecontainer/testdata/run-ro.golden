@@ -7,7 +7,7 @@ agent-sandbox=1
 --label
 agent-sandbox.binary=beef
 --label
-agent-sandbox.config=3c0da737750c660e1596e60bd8ad2c6644671d9e41553d7dfdaeb99688c2cda1
+agent-sandbox.config=077488e47e85a812ac752137c48d18c8134b9ec6c84d01572485cab0a558f8d4
 --label
 agent-sandbox.git-mode=ro
 --label
@@ -52,6 +52,12 @@ type=bind,source=/Users/u/.local/share/agent-sandbox/volumes/proj-1a2b3c4d/home,
 type=bind,source=/Users/u/.local/share/agent-sandbox/volumes/proj-1a2b3c4d/go-mod,target=/cache/go-mod
 --mount
 type=bind,source=/Users/u/.local/share/agent-sandbox/volumes/proj-1a2b3c4d/go-build,target=/cache/go-build
+--masked-path
+/Users/u/.agent-sandbox-volume
+--masked-path
+/cache/go-mod/.agent-sandbox-volume
+--masked-path
+/cache/go-build/.agent-sandbox-volume
 --env-file
 /Users/u/.config/agent-sandbox/secrets.env
 localhost/agent-sandbox-base:0123456789abcdef

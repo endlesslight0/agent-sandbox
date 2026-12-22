@@ -174,6 +174,32 @@ func TestProxyEnv(t *testing.T) {
 	}
 }
 
+// Session env order: pass-through names, anti-telemetry defaults, config env
+// sorted by key (which may override the pass-through/default names), then
+// wrapperEnv entries (cache/GIT_CONFIG/proxy), which win over config env.
+func TestSessionEnvArgsOrdering(t *testing.T) {
+	env := SessionEnv(
+		map[string]string{"TERM": "xterm", "DISABLE_TELEMETRY": "0", "A": "1"},
+		[]string{"GOCACHE=/cache", "HTTP_PROXY=http://127.0.0.1:3128"},
+	)
+	want := []string{
+		"--env", "TERM",
+		"--env", "COLORTERM",
+		"--env", "LANG",
+		"--env", "ZELLIJ",
+		"--env", "DISABLE_TELEMETRY=1",
+		"--env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+		"--env", "A=1",
+		"--env", "DISABLE_TELEMETRY=0",
+		"--env", "TERM=xterm",
+		"--env", "GOCACHE=/cache",
+		"--env", "HTTP_PROXY=http://127.0.0.1:3128",
+	}
+	if diff := cmp.Diff(want, SessionEnvArgs(env)); diff != "" {
+		t.Errorf("SessionEnvArgs (-want +got):\n%s", diff)
+	}
+}
+
 func TestConfigHash(t *testing.T) {
 	p, cfg, plan := goldenPlan(t)
 	base := RunInput{

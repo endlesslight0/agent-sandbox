@@ -40,10 +40,11 @@ func parseMountinfo(data []byte) map[string]mountinfoEntry {
 }
 
 // CheckReadOnlyMounts verifies that every target is a mount point with the
-// "ro" option in /proc/self/mountinfo. _init applies guest-side read-only
-// binds (Apple container cannot mount single files from the host), and any
-// failure must stop startup before /run/asb/ready exists: a writable
-// .envrc or .git would silently undo the deny-list (spec 4.2, 5.2).
+// "ro" option in /proc/self/mountinfo. The Apple container runtime applies
+// read-only directory mounts and native --read-only-path files (which silently
+// skip missing paths), and _init applies its staged --ro-bind-from binds; any
+// failure must stop startup before /run/asb/ready exists: a writable .envrc
+// or .git would silently undo the deny-list (spec 4.2, 5.2).
 func CheckReadOnlyMounts(mountinfo []byte, targets []string) error {
 	mounted := parseMountinfo(mountinfo)
 	for _, t := range targets {

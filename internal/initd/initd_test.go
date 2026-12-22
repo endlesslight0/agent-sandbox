@@ -138,9 +138,9 @@ func TestValidate(t *testing.T) {
 		{Network: "allowlist", Idle: time.Minute, UID: 1000, AllowDomains: []string{"api.anthropic.com"}},
 		{Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb-my-project"},
 		{Network: "restricted", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/home/u/.claude"}},
-		{Network: "restricted", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/src/proj/.claude/hooks"}},
+		{Network: "restricted", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/src/proj/.claude/hooks", "/home/u/src/proj/.envrc"}},
 		{Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
-		{Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"/p/.git"}, RoBindFrom: []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}}},
+		{Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}}},
 		{Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "/run/asb-shares/0/cfg", Dst: "/home/u/.cfg"}}, Detach: []string{"/run/asb-shares/0"}},
 	} {
 		if err := ok.Validate(); err != nil {
@@ -164,7 +164,6 @@ func TestValidate(t *testing.T) {
 		"hostname dot":          {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "asb.example"},
 		"hostname long":         {Network: "open", Idle: time.Minute, UID: 1000, Hostname: strings.Repeat("a", 64)},
 		"hostname dash":         {Network: "open", Idle: time.Minute, UID: 1000, Hostname: "-asb"},
-		"ro-bind relative":      {Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"p/.git"}},
 		"ro-bind-from relative": {Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "src", Dst: "/p/.envrc"}}},
 		"ro-bind-from no dst":   {Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "/run/asb-files/0"}}},
 		"bind-from relative":    {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "cfg", Dst: "/home/u/.cfg"}}},

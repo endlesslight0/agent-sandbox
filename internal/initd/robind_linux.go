@@ -17,12 +17,14 @@ import (
 // applyBinds creates the missing file-bind targets, makes the ancestor
 // directories of read-only overlays mountpoints (lockAncestors) so renaming
 // a parent cannot move an overlay away, binds the read-write file mounts
-// (rwFrom), detaches their shared parent directories (detach), then makes
-// each read-only path read-only inside the guest and verifies the result in
+// (rwFrom), detaches their shared parent directories (detach), binds the
+// staged read-only files (roFrom), and verifies the result in
 // /proc/self/mountinfo before returning. Any failure is fatal: setup must not
-// write /run/asb/ready with a writable deny-list path. The read-only
-// overlays come last, so they win over a read-write file where they overlap.
-func applyBinds(ro []string, roFrom, rwFrom []Bind, detach, lockAncestors, roRuntime []string) error {
+// write /run/asb/ready with a writable deny-list path. The staged read-only
+// overlays come last, so they win over a read-write file where they overlap;
+// native --read-only-path overlays were already applied by the runtime and
+// are verified through roRuntime.
+func applyBinds(roFrom, rwFrom []Bind, detach, lockAncestors, roRuntime []string) error {
 	// Create every missing file-bind target before locking ancestors, so a
 	// missing parent directory (for example ~/.kube for ~/.kube/config) exists
 	// and is itself locked read-only-overlay style.
@@ -65,13 +67,7 @@ func applyBinds(ro []string, roFrom, rwFrom []Bind, detach, lockAncestors, roRun
 			return err
 		}
 	}
-	targets := make([]string, 0, len(ro)+len(roFrom))
-	for _, p := range ro {
-		if err := bindRO(p, p); err != nil {
-			return err
-		}
-		targets = append(targets, p)
-	}
+	targets := make([]string, 0, len(roFrom))
 	for _, b := range roFrom {
 		if err := bindRO(b.Src, b.Dst); err != nil {
 			return err
@@ -86,13 +82,14 @@ func applyBinds(ro []string, roFrom, rwFrom []Bind, detach, lockAncestors, roRun
 }
 
 // verifyBinds checks the guest binds after they are applied: every lock
-// ancestor is a mountpoint, every read-only target is mounted read-only, and
-// every runtime read-only directory target is still attached and read-only.
-// Apple container applies the runtime read-only directory mounts before
-// _init runs, so checking them after the ancestor locks and guest binds
-// proves a concurrent rename in the startup window did not leave a writable
-// directory at a protected runtime path. Pure, so the fail-closed checks are
-// unit-testable.
+// ancestor is a mountpoint, every staged read-only target is mounted
+// read-only, and every runtime read-only path target (directory mount or
+// --read-only-path file) is still attached and read-only. Apple container
+// applies the runtime read-only paths before _init runs, so checking them
+// after the ancestor locks and guest binds proves a concurrent rename in the
+// startup window did not leave a writable path at a protected location (and
+// catches a native --read-only-path target the runtime skipped as missing).
+// Pure, so the fail-closed checks are unit-testable.
 func verifyBinds(mi []byte, lockAncestors, targets, roRuntime []string) error {
 	if err := CheckMountPoints(mi, lockAncestors); err != nil {
 		return err

@@ -39,7 +39,7 @@ func client(f *applecontainertest.Fake) applecontainer.Client {
 
 func TestCheck(t *testing.T) {
 	const (
-		okVersion  = `[{"appName":"container","buildType":"release","version":"1.7.1"}]`
+		okVersion  = `[{"appName":"container","buildType":"release","version":"1.8.0"}]`
 		okStatus   = `{"status":"running","host":{"operatingSystem":"Version 26.7.3 (Build 25G342)","architecture":"arm64"}}`
 		stoppedJSN = `{"status":"unregistered"}`
 	)
@@ -59,7 +59,13 @@ func TestCheck(t *testing.T) {
 	if err := run(okVersion, okStatus, 0); err != nil {
 		t.Errorf("Check: %v", err)
 	}
-	if err := run(`[{"appName":"container","version":"1.6.2"}]`, okStatus, 0); err == nil || !strings.Contains(err.Error(), "1.7.0") {
+	if err := run(`[{"appName":"container","version":"1.7.1"}]`, okStatus, 0); err == nil || !strings.Contains(err.Error(), "1.8.0") {
+		t.Errorf("old 1.7.1 version: %v", err)
+	}
+	if err := run(`[{"appName":"container","version":"1.7.0"}]`, okStatus, 0); err == nil || !strings.Contains(err.Error(), "1.8.0") {
+		t.Errorf("old 1.7.0 version: %v", err)
+	}
+	if err := run(`[{"appName":"container","version":"1.6.2"}]`, okStatus, 0); err == nil || !strings.Contains(err.Error(), "1.8.0") {
 		t.Errorf("old version: %v", err)
 	}
 	if err := run(okVersion, stoppedJSN, 1); err == nil || !strings.Contains(err.Error(), "container system start") {
@@ -95,9 +101,51 @@ func fixture(t *testing.T) string {
 	return string(b)
 }
 
+// The fake has no native label filtering: apply the --label key=value args
+// to the fixture the way the real 1.8.0 CLI does, so the test verifies the
+// client passes the native filter and trusts its result.
+func filteredFixture(t *testing.T, args []string) string {
+	t.Helper()
+	var objs []json.RawMessage
+	if err := json.Unmarshal([]byte(fixture(t)), &objs); err != nil {
+		t.Fatal(err)
+	}
+	var out []json.RawMessage
+	for _, raw := range objs {
+		var meta struct {
+			Configuration struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"configuration"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil {
+			t.Fatal(err)
+		}
+		match := true
+		for i := 0; i < len(args); i++ {
+			if args[i] != "--label" || i+1 >= len(args) {
+				continue
+			}
+			k, v, ok := strings.Cut(args[i+1], "=")
+			if !ok || meta.Configuration.Labels[k] != v {
+				match = false
+				break
+			}
+			i++
+		}
+		if match {
+			out = append(out, raw)
+		}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestListContainersFiltersLabels(t *testing.T) {
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
-		return applecontainertest.Result{Out: fixture(t)}
+		return applecontainertest.Result{Out: filteredFixture(t, args)}
 	}}
 	ctx := context.Background()
 
@@ -115,15 +163,23 @@ func TestListContainersFiltersLabels(t *testing.T) {
 	if c.StartedAt == 0 {
 		t.Error("StartedAt not parsed")
 	}
-	// Apple's list has no --filter: the client filters, so the argv must not
-	// grow one and nothing from another project may leak through.
-	if diff := cmp.Diff([]string{"list", "--all", "--format", "json"}, f.Calls()[0]); diff != "" {
+	// The 1.8.0 CLI filters natively: repeated --label key=value flags are
+	// passed in sorted key order and no client-side label filter remains.
+	wantArgs := []string{
+		"list", "--all", "--format", "json",
+		"--label", "agent-sandbox=1",
+		"--label", "agent-sandbox.project-id=proj-12345678",
+	}
+	if diff := cmp.Diff(wantArgs, f.Calls()[0]); diff != "" {
 		t.Errorf("argv (-want +got):\n%s", diff)
 	}
 
 	all, err := client(f).ListContainers(ctx, nil)
 	if err != nil || len(all) != 2 {
 		t.Errorf("unfiltered = %d, %v; want 2", len(all), err)
+	}
+	if diff := cmp.Diff([]string{"list", "--all", "--format", "json"}, f.Calls()[1]); diff != "" {
+		t.Errorf("unfiltered argv (-want +got):\n%s", diff)
 	}
 	// Apple's list has no exit code for a stopped container: without one,
 	// report it as unknown rather than a successful exit.
@@ -402,6 +458,189 @@ func TestNotFoundRequiresExitOneAndTargetKind(t *testing.T) {
 	}
 }
 
+// 1.8.0 reports missing containers from stop/delete as
+// `Error: notFound: "container with ID <name> not found"`. Only that exact
+// container diagnostic counts as missing; a wrapped diagnostic for another
+// kind, another exit code or a malformed wrapper is still an error.
+func TestStopRemoveMissingContainer18Diagnostic(t *testing.T) {
+	const missing = `Error: notFound: "container with ID c not found"`
+	ctx := context.Background()
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: missing}
+	}}
+	c := client(f)
+	if err := c.Stop(ctx, "c", 10); err != nil {
+		t.Errorf("Stop(missing) = %v, want nil", err)
+	}
+	if err := c.Remove(ctx, "c"); err != nil {
+		t.Errorf("Remove(missing) = %v, want nil", err)
+	}
+	// The same diagnostic with another exit code is not missing.
+	f.Handler = func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 2, Out: missing}
+	}
+	if err := c.Stop(ctx, "c", 10); err == nil {
+		t.Error("Stop ignored a non-exit-1 notFound diagnostic")
+	}
+	if err := c.Remove(ctx, "c"); err == nil {
+		t.Error("Remove ignored a non-exit-1 notFound diagnostic")
+	}
+	// A wrapped container diagnostic must not make an image or volume inspect
+	// look missing.
+	f.Handler = func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Code: 1, Out: missing}
+	}
+	if ok, err := c.ImageExists(ctx, "img"); ok || err == nil {
+		t.Errorf("ImageExists(container notFound) = %v, %v; want error", ok, err)
+	}
+	if ok, err := c.VolumeExists(ctx, "vol"); ok || err == nil {
+		t.Errorf("VolumeExists(container notFound) = %v, %v; want error", ok, err)
+	}
+	for _, out := range []string{
+		`Error: notFound: "container with ID c"`,
+		`Error: notFound: "container c not found"`,
+		`Error: notFound: "config file not found"`,
+		`Error: notFound: "image with ID img not found"`,
+	} {
+		f.Handler = func(args []string) applecontainertest.Result {
+			return applecontainertest.Result{Code: 1, Out: out}
+		}
+		if err := c.Remove(ctx, "c"); err == nil {
+			t.Errorf("Remove accepted unrelated diagnostic %q", out)
+		}
+	}
+}
+
+// 1.8.0 volume delete reports a missing volume as the generic "failed to
+// delete one or more volumes" diagnostic. VolumeRemove confirms with inspect
+// before ignoring it, so an in-use volume or a real delete failure is still
+// an error.
+func TestVolumeRemove18Diagnostics(t *testing.T) {
+	ctx := context.Background()
+	const missing = `Error: failed to delete one or more volumes: ["v"]`
+	t.Run("missing is idempotent", func(t *testing.T) {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "volume" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: missing}
+			case args[0] == "volume" && args[1] == "inspect":
+				return applecontainertest.Result{Code: 1, Out: "Error: volume not found: v"}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).VolumeRemove(ctx, "v"); err != nil {
+			t.Errorf("VolumeRemove(missing) = %v, want nil", err)
+		}
+		if n := len(f.CallsWith("volume", "inspect", "v")); n != 1 {
+			t.Errorf("post-delete inspect calls = %d, want 1", n)
+		}
+	})
+	t.Run("in-use is an error", func(t *testing.T) {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "volume" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: `Error: delete failed for one or more volumes: ["v"]`}
+			case args[0] == "volume" && args[1] == "inspect":
+				return applecontainertest.Result{Out: `[{"id":"v","configuration":{"name":"v"}}]`}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).VolumeRemove(ctx, "v"); err == nil || !strings.Contains(err.Error(), "delete failed") {
+			t.Errorf("VolumeRemove(in-use) = %v, want the delete error", err)
+		}
+	})
+	t.Run("ambiguous failure with existing volume is an error", func(t *testing.T) {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "volume" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: missing}
+			case args[0] == "volume" && args[1] == "inspect":
+				return applecontainertest.Result{Out: `[{"id":"v","configuration":{"name":"v"}}]`}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).VolumeRemove(ctx, "v"); err == nil {
+			t.Error("VolumeRemove ignored an ambiguous failure while the volume still exists")
+		}
+	})
+	t.Run("inspect failure keeps the delete error", func(t *testing.T) {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "volume" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: missing}
+			case args[0] == "volume" && args[1] == "inspect":
+				return applecontainertest.Result{Code: 1, Out: "Error: permission denied"}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).VolumeRemove(ctx, "v"); err == nil {
+			t.Error("VolumeRemove ignored a delete failure whose inspect failed")
+		}
+	})
+}
+
+// 1.8.0 network delete reports a network that vanished between inspect and
+// delete as the generic "failed to delete one or more networks" diagnostic.
+// NetworkRemove confirms with a post-delete inspect, so an in-use network is
+// still an error.
+func TestNetworkRemove18Diagnostics(t *testing.T) {
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	ctx := context.Background()
+	network := func(args []string) applecontainertest.Result {
+		return applecontainertest.Result{Out: "[" + networkJSON(args[2], "192.168.65.0/24", "192.168.65.1", want) + "]"}
+	}
+	t.Run("vanished before delete is idempotent", func(t *testing.T) {
+		inspects := 0
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "network" && args[1] == "inspect":
+				inspects++
+				if inspects == 1 {
+					return network(args)
+				}
+				return applecontainertest.Result{Code: 1, Out: "Error: network not found: asb-p-default"}
+			case args[0] == "network" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: `Error: failed to delete one or more networks: ["asb-p-default"]`}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).NetworkRemove(ctx, "asb-p-default", want); err != nil {
+			t.Errorf("NetworkRemove(vanished) = %v, want nil", err)
+		}
+		if inspects != 2 {
+			t.Errorf("inspect calls = %d, want 2 (pre- and post-delete)", inspects)
+		}
+	})
+	t.Run("in-use is an error", func(t *testing.T) {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "network" && args[1] == "inspect":
+				return network(args)
+			case args[0] == "network" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: `Error: delete failed for one or more networks: ["asb-p-default"]`}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).NetworkRemove(ctx, "asb-p-default", want); err == nil || !strings.Contains(err.Error(), "delete failed") {
+			t.Errorf("NetworkRemove(in-use) = %v, want the delete error", err)
+		}
+	})
+	t.Run("ambiguous failure with existing network is an error", func(t *testing.T) {
+		f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+			switch {
+			case args[0] == "network" && args[1] == "inspect":
+				return network(args)
+			case args[0] == "network" && args[1] == "delete":
+				return applecontainertest.Result{Code: 1, Out: `Error: failed to delete one or more networks: ["asb-p-default"]`}
+			}
+			return applecontainertest.Result{}
+		}}
+		if err := client(f).NetworkRemove(ctx, "asb-p-default", want); err == nil {
+			t.Error("NetworkRemove ignored an ambiguous failure while the network still exists")
+		}
+	})
+}
+
 func TestImages(t *testing.T) {
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
@@ -532,7 +771,8 @@ func TestPrunePlanFromAppleListing(t *testing.T) {
 }
 
 // `container image delete` removes an image a container uses (verified on
-// 1.7.1), so ImageRemove must refuse itself.
+// 1.7.1; 1.8.0 still does not check container use), so ImageRemove must
+// refuse itself. `--force` only ignores not-found images.
 func TestImageRemoveRefusesImagesInUse(t *testing.T) {
 	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
 		switch {
@@ -557,12 +797,50 @@ func TestImageRemoveRefusesImagesInUse(t *testing.T) {
 	if err := c.ImageRemove(ctx, "docker.io/library/python:3.12-slim"); err != nil {
 		t.Fatal(err)
 	}
-	if diff := cmp.Diff([][]string{{"image", "delete", "docker.io/library/python:3.12-slim"}}, f.CallsWith("image", "delete")); diff != "" {
+	if diff := cmp.Diff([][]string{{"image", "delete", "--force", "docker.io/library/python:3.12-slim"}}, f.CallsWith("image", "delete")); diff != "" {
 		t.Errorf("delete calls (-want +got):\n%s", diff)
 	}
-	// An unknown reference is passed on: the CLI reports it.
+	// An unknown reference is passed on with --force: the CLI treats a
+	// missing image as already gone (exit 0).
 	if err := c.ImageRemove(ctx, "nope"); err != nil {
 		t.Errorf("unknown ref: %v", err)
+	}
+}
+
+// `image delete --force` ignores only not-found images; a real delete
+// failure is still returned, and the manual in-use guard still runs first.
+func TestImageRemoveForceIgnoresOnlyNotFound(t *testing.T) {
+	ctx := context.Background()
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: imageJSON}
+		case args[0] == "list":
+			return applecontainertest.Result{Out: containerListJSON}
+		case args[0] == "image" && args[1] == "delete":
+			return applecontainertest.Result{Code: 1, Out: `Error: failed to delete one or more images: ["docker.io/library/python:3.12-slim"]`}
+		}
+		return applecontainertest.Result{}
+	}}
+	c := client(f)
+	if err := c.ImageRemove(ctx, "docker.io/library/python:3.12-slim"); err == nil {
+		t.Error("ImageRemove swallowed a real image delete failure")
+	}
+	if diff := cmp.Diff([][]string{{"image", "delete", "--force", "docker.io/library/python:3.12-slim"}}, f.CallsWith("image", "delete")); diff != "" {
+		t.Errorf("delete calls (-want +got):\n%s", diff)
+	}
+	// A missing image makes --force exit 0 (real 1.8.0 behavior).
+	f.Handler = func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "image" && args[1] == "list":
+			return applecontainertest.Result{Out: imageJSON}
+		case args[0] == "list":
+			return applecontainertest.Result{Out: containerListJSON}
+		}
+		return applecontainertest.Result{}
+	}
+	if err := c.ImageRemove(ctx, "missing"); err != nil {
+		t.Errorf("ImageRemove(missing) = %v, want nil", err)
 	}
 }
 
@@ -701,14 +979,14 @@ func TestListImagesCountsMovedTagByDigest(t *testing.T) {
 	if err := c.ImageRemove(ctx, "bbb"); err != nil {
 		t.Errorf("ImageRemove(new image ID): %v", err)
 	}
-	if diff := cmp.Diff([][]string{{"image", "delete", "bbb"}}, f.CallsWith("image", "delete")); diff != "" {
+	if diff := cmp.Diff([][]string{{"image", "delete", "--force", "bbb"}}, f.CallsWith("image", "delete")); diff != "" {
 		t.Errorf("delete calls (-want +got):\n%s", diff)
 	}
 }
 
 // `container exec` on a container that is not running exits 1, like the
-// probe's own "no file yet" (verified on 1.7.1). Only the first is mapped to
-// the engine failure code, which makes waitReady check the container.
+// probe's own "no file yet" (verified on 1.7.1 and 1.8.0). Only the first is
+// mapped to the engine failure code, which makes waitReady check the container.
 func TestProbeReadyTellsAGoneContainerFromAMissingFile(t *testing.T) {
 	for out, want := range map[string]int{
 		"":                                  1,
@@ -1290,7 +1568,9 @@ func TestEnsureNetworkGivesUpOnAStuckPendingCreate(t *testing.T) {
 }
 
 // The wedged-helper hint names the sandbox's network; `network list` has
-// none, so it must not invent one from its last argument.
+// none, so it must not invent one from its last argument. Both lead with the
+// supported `container system stop`/`start` recovery and keep launchctl as
+// the targeted fallback.
 func TestNetworkTimeoutHint(t *testing.T) {
 	del := applecontainer.NetworkTimeoutError([]string{"delete", "asb-p-default"}).Error()
 	if !strings.Contains(del, "container-network-vmnet.asb-p-default`") {
@@ -1300,8 +1580,15 @@ func TestNetworkTimeoutHint(t *testing.T) {
 	if strings.Contains(list, "vmnet.json") {
 		t.Errorf("list hint names a network: %q", list)
 	}
-	if !strings.Contains(list, "launchctl bootout") || !strings.Contains(list, "container network list") {
-		t.Errorf("list hint lacks the launchctl bootout fix or the command: %q", list)
+	if !strings.Contains(list, "container network list") {
+		t.Errorf("list hint lacks the command: %q", list)
+	}
+	for name, hint := range map[string]string{"delete": del, "list": list} {
+		for _, want := range []string{"container system stop", "container system start", "launchctl bootout"} {
+			if !strings.Contains(hint, want) {
+				t.Errorf("%s hint lacks %q: %q", name, want, hint)
+			}
+		}
 	}
 }
 
@@ -1345,7 +1632,8 @@ func TestNotFoundIsCaseInsensitiveForNetworkInspect(t *testing.T) {
 }
 
 // `container image delete` removes an image a container uses (verified on
-// 1.7.1), so ImageRemove must refuse itself.
+// 1.7.1; 1.8.0 still does not check container use), so ImageRemove must
+// refuse itself.
 
 func TestListContainersReadsExitFromInitLogs(t *testing.T) {
 	list := `[{"id":"done","configuration":{"labels":{"agent-sandbox":"1"}},"status":{"state":"stopped"}},
@@ -1420,6 +1708,17 @@ func TestListContainersReadsBoundedLogTail(t *testing.T) {
 	}
 }
 
+// hasLabelArg reports whether args carries a native --label key=value flag
+// for key, mirroring the real CLI's filtering for fake handlers.
+func hasLabelArg(args []string, key string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--label" && strings.HasPrefix(args[i+1], key+"=") {
+			return true
+		}
+	}
+	return false
+}
+
 func TestAppleSandboxRecoversLeftoverVolumeInit(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -1463,7 +1762,7 @@ func TestAppleSandboxRecoversLeftoverVolumeInit(t *testing.T) {
 			}
 			return applecontainertest.Result{}
 		case args[0] == "list":
-			if leftover {
+			if leftover && hasLabelArg(args, labels.VolumeName) {
 				l, _ := json.Marshal(helperLabels)
 				return applecontainertest.Result{Out: fmt.Sprintf(
 					`[{"id":"init-old","configuration":{"labels":%s},"status":{"state":"running","exitCode":0}}]`, l)}

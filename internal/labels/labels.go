@@ -103,8 +103,8 @@ func ProjectImage(root, projectID string) map[string]string {
 	return map[string]string{Managed: ManagedValue, Kind: KindProject, Project: root, ProjectID: projectID}
 }
 
-// Args returns --label flags for podman run, build and volume create,
-// sorted by key so the argv is deterministic.
+// Args returns --label flags for podman run, build and volume create and
+// Apple container list, sorted by key so the argv is deterministic.
 func Args(l map[string]string) []string {
 	args := make([]string, 0, 2*len(l))
 	for _, k := range slices.Sorted(maps.Keys(l)) {

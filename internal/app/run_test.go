@@ -19,6 +19,7 @@ import (
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/labels"
@@ -1081,6 +1082,47 @@ func TestAppleStageRevalidatesHostVolumeSource(t *testing.T) {
 	}
 	if err := verifyAppleMountSources(lowered.Sources, nil); err == nil || !strings.Contains(err.Error(), "changed type") {
 		t.Errorf("host volume swapped to file = %v, want changed-type refusal", err)
+	}
+}
+
+// The internal .agent-sandbox-volume marker in host-backed volumes is hidden
+// with native --masked-path, which follows symlinks; Stage refuses a symlink
+// or non-regular marker before container run.
+func TestAppleStageValidatesHostVolumeMarkers(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "home")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plan := mounts.Plan{Mounts: []mounts.Mount{{Src: dir, Dst: "/Users/u", HostVolume: true}}}
+	// A missing marker is allowed: there is no host marker to protect.
+	if err := verifyAppleHostVolumeMarkers(plan); err != nil {
+		t.Errorf("missing marker: %v", err)
+	}
+	marker := filepath.Join(dir, engine.VolumeMarker)
+	if err := os.WriteFile(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleHostVolumeMarkers(plan); err != nil {
+		t.Errorf("regular marker: %v", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "target"), marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleHostVolumeMarkers(plan); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("symlink marker = %v, want refusal", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleHostVolumeMarkers(plan); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("directory marker = %v, want refusal", err)
 	}
 }
 

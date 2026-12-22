@@ -95,13 +95,16 @@ func (e *env) buildRun(rs *runState) error {
 		if err := verifyAppleMountTargets(rs.plan, lowered.Sources); err != nil {
 			return err
 		}
+		if err := verifyAppleHostVolumeMarkers(rs.plan); err != nil {
+			return err
+		}
 		if err := applecontainer.PrepareStaged(rs.dataDir, rs.container, lowered.Staged); err != nil {
 			return fmt.Errorf("staging file mounts: %w", err)
 		}
 		return nil
 	}
 	rs.runArgv, rs.cfgHash = lowered.Args, lowered.Hash
-	rs.guestOverlaid = slices.Clone(binds.Ro)
+	rs.guestOverlaid = slices.Clone(binds.ReadOnlyPaths)
 	// Every mount destination counts, as podman lists them all on Linux.
 	for _, b := range slices.Concat(binds.RoFrom, binds.RwFrom) {
 		rs.guestOverlaid = append(rs.guestOverlaid, b.Dst)

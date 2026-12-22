@@ -170,6 +170,32 @@ func TestCheckSecrets(t *testing.T) {
 	if _, err := CheckSecrets(dir); err == nil {
 		t.Error("directory accepted as secrets file")
 	}
+	link := filepath.Join(dir, "secrets-link.env")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := CheckSecrets(link); ok || err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("symlink to 0600 file: %v, %v; want not a regular file", ok, err)
+	}
+	dangling := filepath.Join(dir, "dangling.env")
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := CheckSecrets(dangling); ok || err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("dangling symlink: %v, %v; want not a regular file", ok, err)
+	}
+}
+
+// Pass-through names and anti-telemetry defaults are emitted before config
+// env and are intentionally not reserved, so config env may override them.
+func TestConfigEnvAllowsPassThroughAndTelemetryDefaults(t *testing.T) {
+	c, err := load(t, "", `env = { TERM = "xterm", COLORTERM = "truecolor", LANG = "C", ZELLIJ = "0", DISABLE_TELEMETRY = "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "0" }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Env["TERM"] != "xterm" || c.Env["DISABLE_TELEMETRY"] != "0" {
+		t.Errorf("config env = %+v", c.Env)
+	}
 }
 
 func TestAllowDomainsWithDefaults(t *testing.T) {

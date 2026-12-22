@@ -372,7 +372,8 @@ func runMountNamespaceTest(t *testing.T, helperEnv string) {
 // Renaming a parent directory of a read-only overlay would move the mount
 // with it and leave a writable path on the host (the original critical
 // bypass). With the ancestor lock applied, the parent is a mount point and
-// rename fails with EBUSY. Run in a private mount namespace via unshare.
+// rename fails with EBUSY, and a native runtime read-only path below it stays
+// mounted read-only. Run in a private mount namespace via unshare.
 func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
 	if os.Getenv("ASB_MOUNT_LOCK_HELPER") == "1" {
 		base := t.TempDir()
@@ -385,7 +386,17 @@ func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
 		if err := os.WriteFile(settings, []byte("{}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := applyBinds([]string{hooks, settings}, nil, nil, nil, []string{claude}, nil); err != nil {
+		// Simulate the runtime's native --read-only-path overlays, which are
+		// applied before _init runs.
+		for _, p := range []string{hooks, settings} {
+			if err := unix.Mount(p, p, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+				t.Fatalf("bind %s: %v", p, err)
+			}
+			if err := unix.Mount("", p, "", unix.MS_BIND|unix.MS_REMOUNT|unix.MS_RDONLY, ""); err != nil {
+				t.Fatalf("remount %s ro: %v", p, err)
+			}
+		}
+		if err := applyBinds(nil, nil, nil, []string{claude}, []string{hooks, settings}); err != nil {
 			t.Fatalf("applyBinds: %v", err)
 		}
 		t.Cleanup(func() {
@@ -434,7 +445,7 @@ func TestApplyBindsRWFileDetachAndReadOnlyOverlap(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = unix.Unmount(shared, unix.MNT_DETACH) })
 		dst := filepath.Join(base, "home", ".tool", "config")
-		if err := applyBinds(nil, nil, []Bind{{Src: filepath.Join(shared, "cfg"), Dst: dst}}, []string{shared}, nil, nil); err != nil {
+		if err := applyBinds(nil, []Bind{{Src: filepath.Join(shared, "cfg"), Dst: dst}}, []string{shared}, nil, nil); err != nil {
 			t.Fatalf("applyBinds rw bind: %v", err)
 		}
 		if b, err := os.ReadFile(dst); err != nil || string(b) != "one\n" {
@@ -465,7 +476,7 @@ func TestApplyBindsRWFileDetachAndReadOnlyOverlap(t *testing.T) {
 		if err := os.WriteFile(roSrc, []byte("ro\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := applyBinds(nil, []Bind{{Src: roSrc, Dst: dst}}, nil, nil, nil, nil); err != nil {
+		if err := applyBinds([]Bind{{Src: roSrc, Dst: dst}}, nil, nil, nil, nil); err != nil {
 			t.Fatalf("applyBinds ro overlay: %v", err)
 		}
 		t.Cleanup(func() {
@@ -481,7 +492,7 @@ func TestApplyBindsRWFileDetachAndReadOnlyOverlap(t *testing.T) {
 			t.Errorf("writing the read-only overlay = %v, want EROFS/EACCES", err)
 		}
 		// Detaching a directory that is not mounted fails closed.
-		if err := applyBinds(nil, nil, nil, []string{shared}, nil, nil); err == nil || !strings.Contains(err.Error(), "detaching") {
+		if err := applyBinds(nil, nil, []string{shared}, nil, nil); err == nil || !strings.Contains(err.Error(), "detaching") {
 			t.Errorf("detaching a non-mount = %v, want error", err)
 		}
 		return
@@ -493,7 +504,7 @@ func TestApplyBindsRWFileDetachAndReadOnlyOverlap(t *testing.T) {
 func TestApplyBindsRefusesMissingRWSource(t *testing.T) {
 	base := t.TempDir()
 	dst := filepath.Join(base, "dst")
-	if err := applyBinds(nil, nil, []Bind{{Src: filepath.Join(base, "missing"), Dst: dst}}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "bind source") {
+	if err := applyBinds(nil, []Bind{{Src: filepath.Join(base, "missing"), Dst: dst}}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "bind source") {
 		t.Errorf("missing rw source = %v, want bind source refusal", err)
 	}
 }

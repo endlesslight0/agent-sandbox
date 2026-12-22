@@ -27,7 +27,7 @@ Linux; Apple container's per-sandbox VM and the `_session` shim on macOS), multi
 Intel Macs, and podman/Podman Desktop on macOS.
 
 Primary target host: Fedora, rootless podman 6.x, SELinux enforcing, ext4/btrfs. Secondary: macOS 26+ on Apple silicon,
-Apple `container` 1.7+ (section 12).
+Apple `container` 1.8+ (section 12).
 
 ## 2. CLI and project identity
 
@@ -346,9 +346,9 @@ Validation:
 ### 3.2 Secrets
 
 `~/.config/agent-sandbox/secrets.env` is optional and global only: a project's `.agent-sandbox/config.toml` cannot
-name another env file, and `env` there is for non-secret settings. If the file exists it must be a regular file with
-mode exactly `0600`; otherwise agent-sandbox refuses to start and prints the `chmod` to run. Its contents are read by
-the runtime's native `--env-file` support: `podman run --env-file <file>` on Linux and
+name another env file, and `env` there is for non-secret settings. If the file exists it must be a regular file (not
+a symlink) with mode exactly `0600`; otherwise agent-sandbox refuses to start and prints the `chmod` to run. Its
+contents are read by the runtime's native `--env-file` support: `podman run --env-file <file>` on Linux and
 `container run --env-file <file>` on macOS. Since home volumes are per project (section 3.5), this is the way to
 authenticate agents once for all projects: it holds `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or
 `ANTHROPIC_API_KEY`, plus the equivalent tokens for codex and opencode. agent-sandbox does not parse, rewrite or
@@ -618,11 +618,12 @@ podman run -d
   (section 12.3); `_init` recursively self-binds each so renaming or unlinking the parent fails with `EBUSY`.
   Linux containers run without `CAP_SYS_ADMIN` (`--cap-drop=all --cap-add=NET_ADMIN,SETUID,SETGID`), so the podman
   mount plan adds no ancestor-lock mounts; Linux runtime named-volume overlays (the home/cache volumes) exist only
-  inside the session-owned volume, not as host files. Apple container applies read-only directory binds (including
-  deny-list directory overlays) before `_init` runs; lowering passes those targets as `_init --ro-runtime=PATH`, and
+  inside the session-owned volume, not as host files. Apple container applies read-only directory binds and native
+  `--read-only-path` file overlays before `_init` runs; lowering passes those targets as `_init --ro-runtime=PATH`, and
   after the ancestor locks and guest binds `_init` verifies each is still present and read-only in
-  `/proc/self/mountinfo` before writing ready (fail closed if it was moved away or became writable). The concurrent
-  same-project session rename window before `_init` locks is a documented residual risk (section 11).
+  `/proc/self/mountinfo` before writing ready (fail closed if it was moved away, became writable or the runtime
+  silently skipped a missing path). The concurrent same-project session rename window before `_init` locks is a
+  documented residual risk (section 11).
 
 ### 4.2 `_init` (PID 1)
 
@@ -653,13 +654,16 @@ podman run -d
    - if the proxy exits, exit non-zero (fail closed rather than run without a proxy);
    - SIGTERM: exit promptly (used by `stop`).
 
-On Apple container only (it cannot mount single files), `_init` also creates missing file-bind targets no-follow,
+On Apple container only (it cannot mount single files), the runtime marks in-place read-only file overlays with
+`--read-only-path` and hides the internal host-volume markers with `--masked-path` before `_init` runs. `_init` also
+creates missing file-bind targets no-follow,
 ensures each `--lock-ancestor` directory exists and recursively self-binds it, applies the read-write file binds
 (`--bind-from`) and detaches their shared parent directories (`--detach`, verifying they are gone), and applies the
-read-only guest overlays (`--ro-bind=PATH`, `--ro-bind-from=SRC:DST`) before the privilege drop; after the locks and
-binds it verifies each read-only target and every expected runtime read-only directory mount target
-(`--ro-runtime=PATH`, including deny-list directory overlays) is present and `ro` in `/proc/self/mountinfo`. Any
-missing, writable or still-mounted target fails closed before ready (section 12.4).
+staged read-only file binds (`--ro-bind-from=SRC:DST`) before the privilege drop; after the locks and binds it
+verifies each staged read-only target and every expected runtime read-only path target (`--ro-runtime=PATH`,
+including read-only directory mounts, deny-list directory overlays and `--read-only-path` files) is present and `ro`
+in `/proc/self/mountinfo`. The runtime skips missing `--read-only-path` targets silently, so this verification is
+fail-closed: any missing, writable or still-mounted target fails closed before ready (section 12.4).
 
 If any of steps 1 to 4 fails, exit non-zero before writing `ready`. **Never run unfiltered.**
 
@@ -846,8 +850,8 @@ each path component is checked with `Lstat` relative to the canonical root. A bi
 overlaying `.envrc -> ~/.ssh/id_ed25519` would expose the target inside the sandbox, and the symlink itself could
 not be protected. On Apple containers, ancestor directories of nested overlays below a writable host-bind root or
 host-directory-backed volume are mountpoints (`_init --lock-ancestor`; spec 4.1, 12.3, 12.4), so a session cannot
-rename or unlink the parent directory to move the read-only overlay away and create a new writable file at the
-protected host path. Linux drops `CAP_SYS_ADMIN` and the podman plan adds no ancestor-lock mounts; Linux runtime
+rename or unlink the parent directory to move the read-only overlay (native `--read-only-path` file overlay or
+read-only directory mount) away and create a new writable file at the protected host path. Linux drops `CAP_SYS_ADMIN` and the podman plan adds no ancestor-lock mounts; Linux runtime
 named-volume overlays live only inside the session-owned volume, not host files.
 
 `readonly` from the config extends the list. Paths that do not exist are skipped. This is a known gap: the agent can
@@ -948,7 +952,7 @@ Fail closed, and never fall back to less isolation.
 | Situation                                   | Behavior                                                                        |
 |---------------------------------------------|---------------------------------------------------------------------------------|
 | podman missing or < 5.0                     | hard error with the detected version                                            |
-| Apple `container` missing/< 1.7/system stopped | hard error; `container system start` hint when the service is down            |
+| Apple `container` missing/< 1.8/system stopped | hard error; `container system start` hint when the service is down            |
 | config invalid / unknown key                | error naming file, key, reason                                                  |
 | mount source refused / reserved env key     | error naming the entry and the rule it hit                                      |
 | trust not approved                          | exit 1 with diff (TTY) or `run 'agent-sandbox trust'`                          |
@@ -1157,13 +1161,14 @@ The README states these plainly:
   volumes and writable external directory mounts) is validated no-follow against the deepest covering host source
   before each start, refusing symlink or non-directory components and allowing missing ones; a concurrent session of
   the same project sharing that outer directory could still race that check.
-- macOS `_init` startup window: Apple container applies read-only directory mounts (including deny-list directory
-  overlays) before `_init` runs, while `--lock-ancestor` self-binds are applied inside `_init`. A concurrent session
-  of the same project can rename an ancestor in the window between the runtime applying a directory mount and
-  `_init` installing the lock. `_init` verifies every expected runtime read-only directory target
-  (`--ro-runtime`, passed by lowering) is still present and `ro` in `/proc/self/mountinfo` after the locks and guest
-  binds and fails closed before `/run/asb/ready` if it is missing or writable, which catches a moved-away/writable
-  target at verification time but does not eliminate the concurrent-session startup rename window itself.
+- macOS `_init` startup window: Apple container applies read-only directory mounts and native `--read-only-path`
+  file overlays before `_init` runs, while `--lock-ancestor` self-binds are applied inside `_init`. A concurrent
+  session of the same project can rename an ancestor in the window between the runtime applying a read-only path
+  and `_init` installing the lock. `_init` verifies every expected runtime read-only path target (`--ro-runtime`,
+  passed by lowering, covering directory mounts and `--read-only-path` files) is still present and `ro` in
+  `/proc/self/mountinfo` after the locks and guest binds and fails closed before `/run/asb/ready` if it is missing or
+  writable, which catches a moved-away/writable target at verification time but does not eliminate the
+  concurrent-session startup rename window itself.
 
 ## 12. Apple container engine (macOS)
 
@@ -1178,28 +1183,30 @@ be weaker. The engine is chosen at build time for the host OS (the darwin build 
 podman; `internal/app/host_darwin.go` / `host_other.go` isolate the platform wiring); `internal/engine.Engine` is the
 seam, with `internal/podman` and `internal/applecontainer` as the only implementations. The podman mount plan itself
 is unchanged; Linux has no ancestor-lock mounts or `_init --lock-ancestor`/`--ro-runtime` flags (its containers drop
-`CAP_SYS_ADMIN` and it lowers no Apple runtime directory mounts), and the Linux golden changes are only the
+`CAP_SYS_ADMIN` and it lowers no Apple runtime read-only paths), and the Linux golden changes are only the
 `agent-sandbox.config` policy-hash labels (the hash normalizes the staged binary path). The Apple goldens are
-`run-ro`, `run-worktree`, `init-binds` and `exec-tty`; `run-ro` and `run-worktree` include guest `--lock-ancestor`
-and `--ro-runtime` flags, `run-worktree` and `init-binds` cover the guest file binds/detach (section 12.8).
+`run-ro`, `run-worktree`, `init-binds` and `exec-tty`; `run-ro` and `run-worktree` include native
+`--read-only-path`/`--masked-path` flags and guest `--lock-ancestor`/`--ro-runtime` flags, `run-worktree` and
+`init-binds` cover the guest file binds/detach (section 12.8).
 
-Checked at startup (`engine.Check`): macOS >= 26, arm64, `container system version` >= 1.7.0 (verified against 1.7.1),
-and `container system status` == running. agent-sandbox never starts the service; it prints `container system start`.
+Checked at startup (`engine.Check`): macOS >= 26, arm64, `container system version` >= 1.8.0 (verified on 1.8.0),
+and `container system status` == running. agent-sandbox never starts the service; it prints
+`container system start`.
 
-### 12.2 Verified facts (macOS 26.7.3, container CLI 1.7.1)
+### 12.2 Verified facts (macOS 26.7.3/26.7.5, container CLI 1.8.0)
 
 | Area | Fact | Consequence |
 |---|---|---|
 | Isolation | One VM per container; no user namespace, no seccomp, no no-new-privileges by default. In a plain container an unprivileged process can open `AF_VSOCK` sockets and call `personality(1)`. | `_init` and `_session` install podman's default seccomp profile; sessions go through `_session`; caps are dropped at the `_init` drop. |
 | Caps | `--cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SYS_ADMIN [--cap-add DAC_OVERRIDE]` works; exec as uid 1000 gives CapEff=0 but the bounding set keeps added caps. | Without NNP a setuid-root binary could regain caps; `_session` sets NNP and verifies. |
 | Namespaces | `container exec` joins PID 1's mount and pid namespaces; the container uses the VM's root net namespace. | `_init`'s binds and nftables rules apply to every session. |
-| Bind mounts | Directories only; single files fail (`is not a directory`). `--mount type=bind,...,readonly` is enforced. | File-level read-only overlays are guest binds; a read-write file is bound from its shared, then detached, parent directory. |
+| Bind mounts | Directories only; single files fail (`is not a directory`). `--mount type=bind,...,readonly` is enforced. 1.8.0's experimental `--read-only-path` bind-mounts an existing path (file or directory, including under a host bind) onto itself read-only, skipping missing paths silently and following symlinks; `--masked-path` replaces a file with `/dev/null` or a directory with an empty read-only tmpfs, also skipping missing paths. | In-place read-only file overlays use `--read-only-path` and are verified fail-closed by `_init --ro-runtime`; host volume markers are hidden with `--masked-path` (Stage refuses symlink/non-regular markers because it follows symlinks). Staged read-only files and read-write files keep `_init` binds; a read-write file is bound from its shared, then detached, parent directory. |
 | Ownership | virtiofs shows every shared file and directory as owned by the uid:gid of the process looking at it (root sees 0:0, uid 502 sees 502:20), except that for about the first second after the sandbox starts the mounts' roots (the project, `.git`) show as 0:0; any guest uid can read and write what is shared, and writes land on the host owned by the Mac user. Named volumes are ext4. | Guest permission checks are not the boundary: what is mounted, and read-only binds, are; sessions run as the host uid, so ownership matches on both sides; git needs `safe.directory=*` in both git modes (an early session would see "dubious ownership"). |
 | Volume attachment | A named volume can attach to only one VM at a time (a second container fails with VZ "The storage device attachment is invalid"); two containers can bind the same host directory concurrently and see each other's writes immediately. | Per-project home/cache state is host directories under `<data>/volumes/<project-id>/`, bind-mounted writable, instead of named volumes (3.5); old named volumes migrate automatically. |
-| In-guest binds | With SYS_ADMIN, `mount --bind F F && mount -o remount,bind,ro F` makes files read-only (EROFS). | `_init --ro-bind` / `--ro-bind-from`. |
+| In-guest binds | With SYS_ADMIN, `_init` can bind files, detach shares, self-bind ancestor locks and verify mountinfo; the runtime applies native path flags before `_init`. | `container run --read-only-path` / `--masked-path`; `_init --ro-bind-from`, `--bind-from`, `--detach`, `--lock-ancestor`, `--ro-runtime`. |
 | Case bypass | On default APFS, writing `.ENVRC` modifies the read-only-protected `.envrc` from the host or the guest; directories are safe. | The case gate and the opt-in (12.6). |
 | Network | vmnet `default` = 192.168.64.0/24, gateway/DNS 192.168.64.1; containers on one network reach each other. `network create` gives a /24 from 192.168.64.0/18 with its own bridge, gateway and DNS forwarder (`x.y.z.1`); separate networks cannot reach each other, even from a root guest that readdresses itself. | One network per sandbox; the `vmnet` nftables profile with that network's gateway. |
-| CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; the name is the default hostname. | `_init --hostname`; `nproc`; `_sessions`; client-side label filtering. |
+| CLI | No `--hostname`, `--pids-limit`, `--security-opt`, `--userns`, `top`, or list `--filter`; 1.8.0 adds `container list --label`, `--read-only-path` and `--masked-path`; volume/network/image lists have no label filter; the name is the default hostname. | `_init --hostname`; `nproc`; `_sessions`; native `--label` for container listings; volume/network/image lists stay client-side. |
 | Builder | `container build` runs BuildKit in a separate builder VM (default 2 CPU / 2 GB). | The Fedora 45 base (node + agents) builds in ~150 s; no `-m` needed. |
 | Exit codes | `container exec` propagates exit codes; `container list`/`inspect` do not report a stopped container's exit code; `container logs` returns PID 1's output. | `_init` ends its log with `agent-sandbox _init: exit status N`; listing reads it for stopped containers keeping only a bounded tail of the log (the marker is last, and a sandbox can flood its log), and without it (a killed `_init`) the code is unknown and the logs are printed (section 2.4 step 6). |
 
@@ -1225,6 +1232,8 @@ to a symlink or non-directory); a `Share` source also re-runs `CheckShare` on th
 without `CheckShare` refuses it), since the VM sees that whole folder. Nested-target validation uses those
 validated types so a swapped directory source cannot skip it. `lowerRWFile` never
 re-resolves the source; it shares the validated parent and re-runs `CheckShare` on that directory.
+`Stage` also refuses a host-volume marker (`<volume>/.agent-sandbox-volume`) that exists but is a symlink or
+non-regular file, because `--masked-path` follows symlinks; a missing marker is allowed (nothing to mask).
 The policy hash also includes each staged read-only file's host `Src` in mount order, so changing a source with the
 same basename and destination changes the config hash; when a secrets file exists, `--env-file <path>` is part of
 the lowered `container run` argv and therefore of the hash too (editing the values does not change the hash, but
@@ -1249,10 +1258,15 @@ named volume (whose contents cannot be inspected host-side) is refused conservat
   `GuestBinds.RoRuntime` and emitted as `_init --ro-runtime=PATH` so `_init` verifies it stays mounted read-only
   after ancestor locking and guest binds; host-backed home/cache mounts (plan marks them
   `HostVolume`, source `<data>/volumes/<project-id>/<suffix>`) are lowered without `Stat` to writable
-  `--mount type=bind,source=...,target=...` binds, so concurrent sandbox VMs share them. Runtime named volume
+  `--mount type=bind,source=...,target=...` binds, so concurrent sandbox VMs share them, and each mount's internal
+  `.agent-sandbox-volume` marker is hidden with `--masked-path PATH` so sessions cannot modify or delete host-managed
+  volume state. Runtime named volume
   mounts are not produced by macOS plans and are refused fail-closed rather than lowered to a writable `-v`
   form; read-only host-backed volume mounts are refused too;
-- read-only files that a host bind already shows (project, worktree, main `.git`): guest `--ro-bind=PATH`. This is
+- read-only files that a host bind already shows (project, worktree, main `.git`): native
+  `--read-only-path PATH` in the `container run` argv, and the path is recorded in `GuestBinds.RoRuntime` and emitted
+  as `_init --ro-runtime=PATH` so `_init` verifies it is present and read-only after the ancestor locks (the runtime
+  skips missing paths silently and follows symlinks; exact-path mountinfo verification fails closed for both). This is
   only for a file whose guest path is provided by the deepest mount covering it, if that is a host bind mapping the
   path to exactly the file's source; a volume in between, or a bind of another directory, means the guest path is not
   that file, and it is staged instead;
@@ -1263,13 +1277,16 @@ named volume (whose contents cannot be inspected host-side) is refused conservat
   under a read-only cover or a runtime named volume add nothing. Segments under the sandbox-private host-backed
   home/cache volumes are locked defensively (guest mount points stay stable; no host file is protected, those
   directories are the sandbox's own state). Lowering passes them as `_init --lock-ancestor=PATH`; `_init`
-  recursively self-binds each so renaming the parent fails with `EBUSY` while any nested runtime directory mount
-  underneath is preserved. Runtime named volume providers are never guest-locked; lowering also passes every
-  runtime read-only directory mount target as `--ro-runtime=PATH`, verified in `/proc/self/mountinfo` after the locks
-  and binds;
+  recursively self-binds each so renaming the parent fails with `EBUSY` while any nested runtime read-only mount
+  underneath is preserved. Native `--read-only-path` does not lock ancestors (verified: renaming the parent moves
+  the read-only file mount away and leaves a writable path), so those ancestors are locked too. Runtime named
+  volume providers are never guest-locked; lowering also passes every runtime read-only path target (read-only
+  directory mounts and `--read-only-path` files) as `--ro-runtime=PATH`, verified in `/proc/self/mountinfo` after the
+  locks and binds;
 - all other read-only files (a `mounts` entry such as `~/.kube/kind.yaml`): copied to
   `<data>/staged/<container>/<n>/` and mounted read-only at `/run/asb-files/<n>`, then
-  `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>`; `/run/asb-files/<n>` is recorded in `RoRuntime` like every
+  `_init --ro-bind-from=/run/asb-files/<n>/<file>:<dst>` (the native `--read-only-path` cannot bind a different
+  source); `/run/asb-files/<n>` is recorded in `RoRuntime` like every
   other read-only directory bind target, so `_init` verifies it stays read-only; the staged file's basename is
   validated for the same
   `:`/`,`/`=` characters as other Apple mount paths before the bind is appended, so an unrepresentable basename is
@@ -1295,8 +1312,9 @@ named volume (whose contents cannot be inspected host-side) is refused conservat
 
 Run flags: `run -d --name asb-<id>-<name> <labels> --cap-drop ALL --cap-add NET_ADMIN --cap-add SETUID --cap-add
 SETGID --cap-add SYS_ADMIN --cap-add DAC_OVERRIDE --memory M --cpus C --ulimit nproc=P --network asb-<id>-<name>
-<mounts> [--env-file <secrets>] <image> /opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet
---hostname=asb-<dir> --vmnet-gateway=<gw> … [--lock-ancestor…] [--ro-bind…] [--ro-bind-from…] [--bind-from…
+<mounts> [--read-only-path PATH…] [--masked-path PATH…] [--env-file <secrets>] <image>
+/opt/agent-sandbox/bin/agent-sandbox _init --network=… --net-profile=vmnet
+--hostname=asb-<dir> --vmnet-gateway=<gw> … [--lock-ancestor…] [--ro-bind-from…] [--bind-from…
 --detach…] [--ro-runtime…]`. When a secrets file exists it is passed to `container run` with native `--env-file`,
 the same model as Linux (section 3.2); its path is part of the argv and policy hash. File
 mounts are staged only when a container is about to start (`Sandbox.Stage`), after a previous one and its staged
@@ -1306,7 +1324,7 @@ copies first and then the network, and reports both errors if both fail: a netwo
 keep a copy of a kubeconfig on disk. Staged copies are also removed when container removal fails (in stop, replace,
 exited-container cleanup and prune), while the network is removed only once the container is actually gone.
 
-Apple's CLI differs from podman's in two verified ways (container 1.7.1) that the code accounts for:
+Apple's CLI differs from podman's in two verified ways (container 1.8.0) that the code accounts for:
 `container exec` on a stopped or missing container exits 1 (`Error: container X is not running`, `... not found`),
 never 125, and a command's own exit code passes through unchanged. The idle-race retry of section 2.4 therefore never
 fires: retrying on 1 could not be told from the command's own exit 1 and might run it twice, so a lost race is
@@ -1317,12 +1335,20 @@ an early `_init` failure with its logs instead of polling to the timeout; it par
 `container <name> not found`/`container <name> is not running` diagnostics (via the shared not-found parser and an
 explicit not-running check) so sandbox names containing `helper` still map to 125 while config-file or unrelated
 helper diagnostics do not. And `container image delete` removes an
-image a container uses, so `ImageRemove` refuses any image a container in any state uses — including a foreign
+image a container uses (1.8.0 still does not check container use), so `ImageRemove` refuses any
+image a container in any state uses — including a foreign
 container using another tag of the same image ID — which keeps `prune` and the project-image cleanup from removing it.
 Missing-object detection requires exit code 1 and the CLI's object-not-found diagnostic shape
-`Error: <kind> [name] not found[: name]` naming the object kind (image, volume, network, container); other
+`Error: <kind> [name] not found[: name]` naming the object kind (image, volume, network, container), or 1.8.0's
+stop/delete wrapper `Error: notFound: "<kind> with ID <name> not found"`; other
 failures, even with an unrelated `not found` message such as `image config file not found` or
-`container config file not found`, are errors. `ListImages` counts containers by the parsed
+`container config file not found`, are errors. Volume and network delete in 1.8.0 report a missing object as
+`Error: failed to delete one or more <kind>s: [names]`, which does not say why deletion failed; `VolumeRemove` and
+`NetworkRemove` confirm the object is gone with a post-delete inspect before ignoring it, so in-use or other real
+failures still error. `ImageRemove` passes `image delete --force` (ignoring only not-found images; the same delete text is used for missing
+and failed images) while keeping its manual in-use guard.
+`ListContainers` passes repeated native `--label key=value` flags (1.8.0) and trusts the CLI's filtering; volume,
+network and image lists have no label filter and remain client-side. `ListImages` counts containers by the parsed
 `configuration.image.descriptor.digest` matched to image list IDs (normalizing the `sha256:` prefix), falling back
 to the image ID label and reference/tag when no digest matches, so a moved tag does not undercount an old image and
 `ImageRemove` still refuses it. `ImageTags` and `ListImages` share one predicate skipping empty, `<none>` and
@@ -1378,7 +1404,8 @@ helper above are the only volume helpers.
 The policy hash (`ConfigHash`) is the sha256 of the lowered argv without labels, image, the content-addressed path
 of the staged agent-sandbox binary and `--host-addr`, plus the host `Src` of every staged read-only file in mount
 order, computed from the same single lowering that produced the returned argv, so it covers network, mounts,
-resources, staged file sources, the secrets env file path when present and the `_init` flags, while upgrading
+resources, native `--read-only-path`/`--masked-path` flags, staged file sources, the secrets env file path when
+present and the `_init` flags, while upgrading
 agent-sandbox changes only the binary label (stale), not the policy hash. Editing the secrets file's values does not
 change the hash, but creating or deleting the file changes the `--env-file` argument and therefore the hash; the
 values are read only when the container starts either way. Labels are the same constants as podman.
@@ -1394,10 +1421,12 @@ inheritable/permitted/effective/ambient capability sets, `NoNewPrivs: 1` and `Se
 killing the proxy and failing the setup otherwise. It creates missing file-bind
 targets fd-relative no-follow, ensures each `--lock-ancestor` directory exists and recursively self-binds it
 (verifying each is a mount point in `/proc/self/mountinfo`), then applies `--bind-from` and `--detach` (verifying the
-shares are gone) and `--ro-bind`/`--ro-bind-from` after nftables and before the privilege drop, and verifies every
-read-only target and every expected runtime read-only directory target from `--ro-runtime=PATH` is present and has
+shares are gone) and `--ro-bind-from` after nftables and before the privilege drop, and verifies every staged
+read-only target and every expected runtime read-only path target from `--ro-runtime=PATH` (read-only directory
+mounts and `--read-only-path` files) is present and has
 `ro` in `/proc/self/mountinfo` (the flag validates clean absolute paths other than `/`); any failure exits before
-`/run/asb/ready`. For a staged file
+`/run/asb/ready`. The native runtime path flags (`--read-only-path`/`--masked-path`) are applied before `_init`
+runs; `--read-only-path` skips missing paths silently, which `--ro-runtime` catches fail-closed. For a staged file
 bind, missing parent directories (for example `~/.kube`) are created no-follow (refusing a symlink or
 non-directory parent) before the `--lock-ancestor` self-bind, which opens the directory no-follow. `--ro-bind-from` and `--bind-from` values are `SRC:DST` with both paths absolute and neither containing `:`, which the encoding cannot express; `_init` validates both. Its last log line is `agent-sandbox _init: exit status N`, also when its arguments do not parse: cobra hands `_init`'s raw arguments to `initd.MainArgs`, so every argument error (a malformed `SRC:DST` bind, a bad value such as `--idle=bogus`, an unknown flag or a positional argument) is logged as `agent-sandbox _init: …` and followed by the marker on the vmnet profile, wherever `--net-profile` appears; `initd`'s one exit path writes the marker for argument errors and for `Main` alike. A malformed `/proc/self/mountinfo` line that still carries a mount point is never treated as absent: the read-only and mount-point checks reject that target, and the detach check treats it as still mounted (all fail closed). `_session` is the no-new-privileges
 replacement (section 4.3): it sets `no_new_privs` on every thread (AllThreadsSyscall), installs the same filter with
@@ -1465,7 +1494,8 @@ container; `prune` removes it with its container, or when its container is gone 
 Networks without `--subnet` take /24s from vmnet's
 192.168.64.0/18 pool (64, `default` included); creating one beyond that makes Apple's network helper hang, so
 `EnsureNetwork` refuses at 64 and every `container network` call has a 15 s timeout whose error names the
-`launchctl bootout` fix (for `list`, generically, since it names no single network). Every listed network whose
+`container system stop`/`start` recovery and the `launchctl bootout` fallback (for `list`, generically, since it
+names no single network). Every listed network whose
 subnet overlaps the pool, or whose subnet is missing or unparseable, counts toward the 64-entry cap: the check fails
 closed on a listing it does not understand (no fallback), so a malformed or foreign listing can refuse a create
 before 64 valid pool entries exist, with the same pool-full error. `container network prune`
@@ -1576,16 +1606,20 @@ labels.
 ### 12.8 Testing
 
 Unit tests cover the lowering goldens in `internal/applecontainer/testdata/`: `run-ro` and `run-worktree` (both
-built with production `CommandWithBinds` PID 1 binds, `--lock-ancestor`/`--ro-runtime` flags and policy hash,
-including the staged binary directory target `/opt/agent-sandbox/bin`; `run-ro` also includes `--env-file`),
+built with production `CommandWithBinds` PID 1 binds, native `--read-only-path`/`--masked-path` flags,
+`--lock-ancestor`/`--ro-runtime` flags and policy hash, including the staged binary directory target
+`/opt/agent-sandbox/bin`; `run-ro` also includes `--env-file`),
 `exec-tty` (`container exec` through `_session --uid --gid` with the session env order and no secret names), and
-`init-binds` (`--lock-ancestor`, `--ro-bind`, `--ro-bind-from`, `--bind-from`, `--detach`, `--ro-runtime`). Unit
-tests also cover single-pass lowering and one `Stat` per mount, source symlink-swap and
+`init-binds` (`--lock-ancestor`, `--ro-bind-from`, `--bind-from`, `--detach`, `--ro-runtime`). Unit
+tests also cover single-pass lowering and one `Stat` per mount, native `--label` container filtering argv, source
+symlink-swap and
 type-swap refusal, staged-source and env-file policy hashing, `CheckShare` revalidation, staged read-only file
-basename validation, host-volume source lexical validation and Stage symlink/non-directory revalidation, the vmnet
+basename validation, host-volume source lexical validation and Stage symlink/non-directory revalidation plus
+host-volume marker validation for `--masked-path`, the vmnet
 rulesets, shared `/proc/status` parser table tests covering both `_session` and unprivileged verifiers (including
 requested uid/gid and gid 0 refusal), shared mountinfo parsing/escaping tests for all three predicates, runtime
-read-only directory mountinfo validation (present `ro` passes; missing/writable fail), the seccomp filter's decisions
+read-only runtime path mountinfo validation (present `ro` passes; missing/writable fail, including native
+`--read-only-path` files), the seccomp filter's decisions
 (run in a small BPF interpreter), network create/remove/prune planning (labels, ownership, pool cap, ambiguous and
 parallel creates, timeout hints), the exit marker, `_sessions`, `_ready`, selfbin byte staging and live-hash
 pruning, staged copies (including removal on failed run and fresh ready-check errors), volume-init recovery with
