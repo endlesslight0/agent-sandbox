@@ -98,26 +98,35 @@ type RunArgs struct {
 }
 
 // GuestBinds are the guest-side binds the Apple container's PID 1 applies
-// after nftables and before the privilege drop: Ro entries are remounted
-// read-only, RoFrom entries are bound from a staged read-only directory over
-// their destination, RwFrom entries are bound read-write from a shared parent
-// directory, Detach are those parent directories' mounts removed once the
-// files are bound, Lock entries are made recursive self-bind mountpoints so
-// a protected overlay's parent cannot be renamed away, and RoRuntime entries
-// are runtime read-only directory targets to verify before writing ready.
+// after nftables and before the privilege drop, plus the native runtime path
+// flags. ReadOnlyPaths are marked read-only by container run --read-only-path
+// (1.8.0); RoFrom entries are bound from a staged read-only directory over
+// their destination; RwFrom entries are bound read-write from a shared parent
+// directory; Detach are those parent directories' mounts removed once the
+// files are bound; Lock entries are made recursive self-bind mountpoints so
+// a protected overlay's parent cannot be renamed away; MaskedPaths are
+// internal paths hidden by container run --masked-path; and RoRuntime entries
+// are runtime read-only path targets verified before writing ready.
 type GuestBinds struct {
-	Ro     []string
-	RoFrom []initd.Bind
-	RwFrom []initd.Bind
-	Detach []string
+	// ReadOnlyPaths are paths already visible through a host bind that the
+	// container runtime marks read-only with --read-only-path; each is also
+	// listed in RoRuntime so _init verifies it before writing ready.
+	ReadOnlyPaths []string
+	// MaskedPaths are internal paths hidden from the guest with
+	// --masked-path (the .agent-sandbox-volume marker in host-backed volumes).
+	MaskedPaths []string
+	RoFrom      []initd.Bind
+	RwFrom      []initd.Bind
+	Detach      []string
 	// Lock are ancestor directories of read-only overlays that _init makes
 	// recursive self-bind mountpoints, so renaming a parent cannot move an
 	// overlay away and expose a writable path.
 	Lock []string
-	// RoRuntime are read-only directory mount targets applied by Apple
-	// container before _init runs; _init verifies each is still present and
-	// read-only after applying locks and binds, so a runtime directory
-	// overlay moved away during startup fails closed.
+	// RoRuntime are runtime read-only path targets (read-only directory
+	// mounts and --read-only-path files) applied by Apple container before
+	// _init runs; _init verifies each is still present and read-only after
+	// applying locks and binds, so a runtime read-only overlay moved away or
+	// silently skipped (missing path) during startup fails closed.
 	RoRuntime []string
 }
 
@@ -129,10 +138,15 @@ type GuestBinds struct {
 // describe different filesystems.
 //
 // Apple's CLI cannot mount single files (only directories), so file-level
-// overlays happen inside the guest. A read-only file that no host bind
-// already shows is staged (copied) into a directory mounted at
-// /run/asb-files/<n>; a read-write file is shared from its real parent
-// directory at /run/asb-shares/<n> (lowerRWFile).
+// overlays happen inside the guest or through the 1.8.0 path flags. A
+// read-only file that a host bind already shows is marked read-only with the
+// native --read-only-path (and verified by _init via --ro-runtime); a
+// read-only file not shown by a host bind is staged (copied) into a directory
+// mounted at /run/asb-files/<n> and bound over its destination by _init
+// --ro-bind-from (the native flag cannot bind a different source); a
+// read-write file is shared from its real parent directory at
+// /run/asb-shares/<n> (lowerRWFile). Host-backed volume internal markers are
+// hidden with the native --masked-path.
 func Lower(in Input) (RunArgs, GuestBinds, error) {
 	lm, err := lowerMounts(in)
 	if err != nil {
@@ -234,6 +248,10 @@ func lowerMounts(in Input) (loweredMounts, error) {
 			}
 			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: m.Src, Type: SourceDirectory})
 			push("--mount", "type=bind,source="+m.Src+",target="+m.Dst)
+			// The volume marker is host-managed internal state; hide it from
+			// the guest with the native --masked-path so sessions cannot
+			// modify or delete it.
+			lm.binds.MaskedPaths = append(lm.binds.MaskedPaths, filepath.Join(m.Dst, engine.VolumeMarker))
 		case m.Volume:
 			// Apple plans always use HostVolume for home/cache state; reject
 			// a raw named runtime volume mount fail-closed rather than
@@ -254,9 +272,11 @@ func lowerMounts(in Input) (loweredMounts, error) {
 			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: m.Src, Type: kind})
 			if !isDir {
 				if m.RO && mounts.ProvidedInPlace(m, in.Plan.Mounts, i) {
-					// A host bind already shows this very file; _init binds
-					// it to itself and remounts it read-only.
-					lm.binds.Ro = append(lm.binds.Ro, m.Dst)
+					// A host bind already shows this very file; the 1.8.0
+					// runtime marks it read-only with --read-only-path
+					// before _init runs, and _init verifies it in RoRuntime.
+					lm.binds.ReadOnlyPaths = append(lm.binds.ReadOnlyPaths, m.Dst)
+					lm.binds.RoRuntime = append(lm.binds.RoRuntime, m.Dst)
 					continue
 				}
 				if !m.RO {
@@ -302,6 +322,12 @@ func lowerMounts(in Input) (loweredMounts, error) {
 			}
 			push("--mount", spec)
 		}
+	}
+	for _, p := range lm.binds.ReadOnlyPaths {
+		push("--read-only-path", p)
+	}
+	for _, p := range lm.binds.MaskedPaths {
+		push("--masked-path", p)
 	}
 	lm.binds.Lock = mounts.OverlayAncestors(in.Plan.Mounts)
 	return lm, nil
@@ -444,17 +470,17 @@ func ExecArgs(in sandbox.ExecInput) []string {
 }
 
 // InitCommand is the Apple container's PID 1: the staged binary's _init plus
-// the guest-side read-only binds, the hostname, which Apple's CLI cannot set
-// (podman's --hostname does it on Linux), and the gateway of the sandbox's
-// own network, its DNS forwarder.
+// the guest-side read-only binds from staged files, the read-write file binds
+// and share detach, the ancestor locks, and verification of runtime
+// read-only paths (including --read-only-path files); the native
+// --read-only-path/--masked-path flags themselves are in the run argv.
+// Apple's CLI cannot set the hostname (podman's --hostname does it on Linux),
+// so _init sets it from the sandbox's own network gateway.
 func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname, gateway string, binds GuestBinds) []string {
 	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
 	cmd = append(cmd, "--net-profile=vmnet", "--hostname="+hostname, "--vmnet-gateway="+gateway)
 	for _, p := range binds.Lock {
 		cmd = append(cmd, "--lock-ancestor="+p)
-	}
-	for _, p := range binds.Ro {
-		cmd = append(cmd, "--ro-bind="+p)
 	}
 	for _, b := range binds.RoFrom {
 		cmd = append(cmd, "--ro-bind-from="+b.String())

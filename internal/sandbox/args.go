@@ -154,7 +154,10 @@ var passEnv = []string{"TERM", "COLORTERM", "LANG", "ZELLIJ"}
 var sessionEnv = []string{"DISABLE_TELEMETRY=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"}
 
 // SessionEnv orders session env: config env sorted by key, then the
-// wrapper's own entries, which therefore win.
+// wrapper's own wrapperEnv entries (cache vars, GIT_CONFIG_*, allowlist
+// proxy), which therefore win over config env. Pass-through names and the
+// anti-telemetry defaults are emitted earlier by SessionEnvArgs and are not
+// reserved, so config env may override those.
 func SessionEnv(cfgEnv map[string]string, wrapperEnv []string) []string {
 	var env []string
 	for _, k := range slices.Sorted(maps.Keys(cfgEnv)) {
@@ -202,7 +205,10 @@ func GitConfigAdd(env []string, key, value string) []string {
 
 // SessionEnvArgs returns the flat --env flags every engine's session argv
 // shares: the host's terminal variables, the wrapper's anti-telemetry
-// defaults, then the caller's env.
+// defaults, then the caller's env (SessionEnv's config env sorted by key,
+// followed by wrapperEnv). Config env may override the pass-through names and
+// defaults; wrapperEnv entries (cache vars, GIT_CONFIG_*, allowlist proxy)
+// come last and are reserved in config validation (spec 4.3).
 func SessionEnvArgs(env []string) []string {
 	var args []string
 	for _, k := range passEnv {

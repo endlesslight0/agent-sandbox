@@ -132,10 +132,10 @@ func setup(o Options, log io.Writer) (int, error) {
 			return 0, err
 		}
 	}
-	// 3. Guest-side file binds and read-only overlays. Apple container cannot
-	// bind single files from the host; these run while PID 1 still has
-	// CAP_SYS_ADMIN.
-	if err := applyBinds(o.RoBinds, o.RoBindFrom, o.BindFrom, o.Detach, o.LockAncestors, o.RoRuntime); err != nil {
+	// 3. Guest-side file binds and share detach. Apple container cannot bind
+	// single files from the host (in-place overlays use the native
+	// --read-only-path); these run while PID 1 still has CAP_SYS_ADMIN.
+	if err := applyBinds(o.RoBindFrom, o.BindFrom, o.Detach, o.LockAncestors, o.RoRuntime); err != nil {
 		return 0, fmt.Errorf("applying guest binds: %w", err)
 	}
 	// 4. Drop privileges for good.

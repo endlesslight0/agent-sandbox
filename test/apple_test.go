@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/hostgit"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
@@ -378,6 +380,25 @@ func TestAppleHomeVolumeIsWritable(t *testing.T) {
 
 // Production geometry: the data dir lives under $HOME outside $TMPDIR and
 // two projects share it while keeping isolated per-project home state.
+// The host-managed .agent-sandbox-volume marker inside host-backed volumes is
+// hidden from sessions by the native --masked-path (a /dev/null bind): the
+// guest cannot modify or unlink the host marker.
+func TestAppleVolumeMarkerMasked(t *testing.T) {
+	e := newAppleProject(t)
+	got := e.mustRun(e.root, "", "--", "sh", "-c",
+		`if [ -c "$HOME/.agent-sandbox-volume" ]; then echo masked; else echo unmasked; fi
+echo x > "$HOME/.agent-sandbox-volume" || echo write-failed
+if [ -c "$HOME/.agent-sandbox-volume" ]; then echo still-masked; fi`)
+	if got != "masked\nstill-masked\n" {
+		t.Errorf("volume marker mask = %q, want masked and still-masked", got)
+	}
+	marker := filepath.Join(volstore.Root(e.dataHome), e.id, "home", ".agent-sandbox-volume")
+	fi, err := os.Lstat(marker)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("host volume marker %s = %v, %v; want a regular file", marker, fi, err)
+	}
+}
+
 func TestAppleHomeVolumeIsPerProjectUnderHomeDataDir(t *testing.T) {
 	home := os.Getenv("HOME")
 	if !filepath.IsAbs(home) {
@@ -1362,6 +1383,31 @@ func (e *appleEnv) hostVolumeDirs() []volstore.Entry {
 		}
 	}
 	return mine
+}
+
+// Cleanup of missing objects is idempotent against the real CLI diagnostics:
+// 1.8.0's stop/delete notFound wrapper, volume delete's generic failure and
+// image delete --force all succeed for absent objects.
+func TestAppleMissingObjectCleanupIsIdempotent(t *testing.T) {
+	c := applecontainer.Client{R: engine.CLI{Bin: "container"}}
+	ctx := context.Background()
+	name := fmt.Sprintf("asb-it-missing-%d", os.Getpid())
+	if err := c.Stop(ctx, name, 1); err != nil {
+		t.Errorf("Stop(missing): %v", err)
+	}
+	if err := c.Remove(ctx, name); err != nil {
+		t.Errorf("Remove(missing): %v", err)
+	}
+	if err := c.VolumeRemove(ctx, name); err != nil {
+		t.Errorf("VolumeRemove(missing): %v", err)
+	}
+	if err := c.ImageRemove(ctx, name); err != nil {
+		t.Errorf("ImageRemove(missing): %v", err)
+	}
+	want := labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default")
+	if err := c.NetworkRemove(ctx, name, want); err != nil {
+		t.Errorf("NetworkRemove(missing): %v", err)
+	}
 }
 
 func TestApplePruneProject(t *testing.T) {

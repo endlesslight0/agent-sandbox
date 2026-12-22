@@ -166,7 +166,8 @@ func (s *Sandbox) Exec(ctx context.Context, execArgv []string) (int, error) {
 	// Other engines (Apple container) pass a command's own exit code through
 	// unchanged, so a command exiting 125 must never be retried there. Apple's
 	// CLI also never uses 125 for a stopped/missing container: exec exits 1
-	// (verified on 1.7.1), which cannot be told from the command's own exit 1,
+	// (verified on 1.7.1 and 1.8.0), which cannot be told from the command's
+	// own exit 1,
 	// and retrying could run the command twice. A lost idle race surfaces as
 	// the CLI's error and the user runs the command again (spec 2.4).
 	if err == nil && code == 125 && s.Engine.RetriesExecOn125() {

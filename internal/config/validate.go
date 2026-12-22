@@ -65,6 +65,8 @@ var (
 
 // reservedEnv reports whether config env may not set key: agent-sandbox sets
 // these itself, and letting config override them would undo its settings.
+// Pass-through names and the anti-telemetry defaults are emitted before
+// config env and are intentionally not reserved (spec 4.3).
 func reservedEnv(key string) bool {
 	if strings.HasPrefix(key, "GIT_CONFIG") {
 		return true

@@ -198,7 +198,7 @@ func TestLowerGoldenRO(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(binds.Ro) != 0 || len(binds.RoFrom) != 0 || len(args.Staged) != 0 {
+	if len(binds.ReadOnlyPaths) != 0 || len(binds.RoFrom) != 0 || len(args.Staged) != 0 {
 		t.Errorf("unexpected binds/staged: %+v %+v", binds, args.Staged)
 	}
 	wantRoRuntime := []string{
@@ -212,6 +212,11 @@ func TestLowerGoldenRO(t *testing.T) {
 	for _, target := range []string{p.Root + "/.git", p.Root + "/.agent-sandbox", "/opt/agent-sandbox/bin"} {
 		if !slices.Contains(args.Args, "--ro-runtime="+target) {
 			t.Errorf("PID 1 argv lacks --ro-runtime=%s: %q", target, args.Args)
+		}
+	}
+	for _, target := range []string{home, "/cache/go-mod", "/cache/go-build"} {
+		if !containsSeq(args.Args, []string{"--masked-path", target + "/.agent-sandbox-volume"}) {
+			t.Errorf("run argv lacks --masked-path for %s marker: %q", target, args.Args)
 		}
 	}
 	if args.Args[3] != project.ContainerName(p.ID, "default") {
@@ -256,8 +261,8 @@ func TestLowerEvaluatesStatOncePerMount(t *testing.T) {
 	if !containsSeq(args.Args, wantMount) {
 		t.Errorf("argv lacks the read-only overlay decided by the single Stat: %q", args.Args)
 	}
-	if len(binds.Ro) != 0 {
-		t.Errorf("binds.Ro = %q, want none for a directory", binds.Ro)
+	if len(binds.ReadOnlyPaths) != 0 {
+		t.Errorf("binds.ReadOnlyPaths = %q, want none for a directory", binds.ReadOnlyPaths)
 	}
 	stable := in
 	stable.Stat = func(p string) (bool, error) { return true, nil }
@@ -281,7 +286,7 @@ func TestLowerCommandWithBindsUsesOnePass(t *testing.T) {
 	calls := 0
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
 		calls++
-		return []string{"_init", "--ro-bind=" + strings.Join(b.Ro, ",")}
+		return []string{"_init", "--hostname=test"}
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -290,10 +295,16 @@ func TestLowerCommandWithBindsUsesOnePass(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("CommandWithBinds called %d times, want 1", calls)
 	}
-	if diff := cmp.Diff([]string{envrc}, binds.Ro); diff != "" {
-		t.Errorf("Ro (-want +got):\n%s", diff)
+	if diff := cmp.Diff([]string{envrc}, binds.ReadOnlyPaths); diff != "" {
+		t.Errorf("ReadOnlyPaths (-want +got):\n%s", diff)
 	}
-	if got := args.Args[len(args.Args)-2:]; !slices.Equal(got, []string{"_init", "--ro-bind=" + envrc}) {
+	if !slices.Contains(binds.RoRuntime, envrc) {
+		t.Errorf("RoRuntime = %q, want native read-only path %s", binds.RoRuntime, envrc)
+	}
+	if !containsSeq(args.Args, []string{"--read-only-path", envrc}) {
+		t.Errorf("run argv lacks --read-only-path %s: %q", envrc, args.Args)
+	}
+	if got := args.Args[len(args.Args)-2:]; !slices.Equal(got, []string{"_init", "--hostname=test"}) {
 		t.Errorf("PID 1 command = %q", got)
 	}
 	// Changing the command changes the hash, since it is part of the argv.
@@ -316,14 +327,23 @@ func TestLowerFileOverlays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A deny-list file inside the project is bound read-only inside the
-	// guest; Apple cannot mount single files from the host.
-	if diff := cmp.Diff([]string{"/Users/u/src/proj/.envrc"}, binds.Ro); diff != "" {
-		t.Errorf("Ro binds (-want +got):\n%s", diff)
+	// A deny-list file inside the project is marked read-only by the native
+	// runtime flag; Apple cannot mount single files from the host.
+	if diff := cmp.Diff([]string{"/Users/u/src/proj/.envrc"}, binds.ReadOnlyPaths); diff != "" {
+		t.Errorf("ReadOnlyPaths (-want +got):\n%s", diff)
+	}
+	if !containsSeq(args.Args, []string{"--read-only-path", "/Users/u/src/proj/.envrc"}) {
+		t.Errorf("run argv lacks native read-only path for .envrc: %q", args.Args)
+	}
+	if !slices.Contains(binds.RoRuntime, "/Users/u/src/proj/.envrc") {
+		t.Errorf("RoRuntime lacks .envrc verification target: %q", binds.RoRuntime)
 	}
 	for _, a := range args.Args {
 		if strings.HasPrefix(a, "type=bind,source=") && strings.Contains(a, ".envrc") {
 			t.Errorf("project file overlay mounted from the host: %q", a)
+		}
+		if strings.Contains(a, "--ro-bind=") {
+			t.Errorf("run argv still carries removed _init --ro-bind flag: %q", a)
 		}
 	}
 	// A read-only file mount outside the project is staged as a directory
@@ -345,8 +365,10 @@ func TestLowerFileOverlays(t *testing.T) {
 		t.Errorf("RoRuntime lacks the staged directory /run/asb-files/0: %q", binds.RoRuntime)
 	}
 	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds)
-	if !slices.Contains(cmd, "--ro-runtime=/run/asb-files/0") {
-		t.Errorf("init command lacks --ro-runtime=/run/asb-files/0: %q", cmd)
+	for _, a := range []string{"--ro-runtime=/run/asb-files/0", "--ro-runtime=/Users/u/src/proj/.envrc"} {
+		if !slices.Contains(cmd, a) {
+			t.Errorf("init command lacks %s: %q", a, cmd)
+		}
 	}
 }
 
@@ -691,6 +713,11 @@ func TestLowerHostVolumeDirs(t *testing.T) {
 	if strings.Contains(strings.Join(args.Args, " "), volRoot+"/home,target="+home+",readonly") {
 		t.Errorf("home host volume is read-only: %q", args.Args)
 	}
+	for _, target := range []string{home, "/cache/go-mod", "/cache/go-build"} {
+		if !containsSeq(args.Args, []string{"--masked-path", target + "/.agent-sandbox-volume"}) {
+			t.Errorf("run argv lacks --masked-path for %s marker: %q", target, args.Args)
+		}
+	}
 }
 
 // Read-only overlays below a host bind get ancestor lock directories in
@@ -726,8 +753,8 @@ func TestLowerLocksOverlayAncestorsInGuest(t *testing.T) {
 	if !slices.Equal(binds.Lock, []string{claude}) {
 		t.Errorf("Lock = %q, want [%s]", binds.Lock, claude)
 	}
-	if !slices.Equal(binds.Ro, []string{settings}) {
-		t.Errorf("Ro = %q, want [%s]", binds.Ro, settings)
+	if !slices.Equal(binds.ReadOnlyPaths, []string{settings}) {
+		t.Errorf("ReadOnlyPaths = %q, want [%s]", binds.ReadOnlyPaths, settings)
 	}
 	// The lock ancestor is a guest self-bind, not a host bind.
 	for _, a := range args.Args {
@@ -738,14 +765,19 @@ func TestLowerLocksOverlayAncestorsInGuest(t *testing.T) {
 	if !containsSeq(args.Args, []string{"--mount", "type=bind,source=" + hooks + ",target=" + hooks + ",readonly"}) {
 		t.Errorf("read-only directory overlay missing: %q", args.Args)
 	}
+	if !containsSeq(args.Args, []string{"--read-only-path", settings}) {
+		t.Errorf("run argv lacks native read-only path for the file overlay: %q", args.Args)
+	}
 	if !slices.Contains(args.Args, "--lock-ancestor="+claude) {
 		t.Errorf("PID 1 argv lacks lock ancestor: %q", args.Args)
 	}
-	if !slices.Equal(binds.RoRuntime, []string{hooks}) {
-		t.Errorf("RoRuntime = %q, want [%s]", binds.RoRuntime, hooks)
+	if !slices.Equal(binds.RoRuntime, []string{settings, hooks}) {
+		t.Errorf("RoRuntime = %q, want [%s %s]", binds.RoRuntime, settings, hooks)
 	}
-	if !slices.Contains(args.Args, "--ro-runtime="+hooks) {
-		t.Errorf("PID 1 argv lacks runtime read-only directory target: %q", args.Args)
+	for _, target := range []string{settings, hooks} {
+		if !slices.Contains(args.Args, "--ro-runtime="+target) {
+			t.Errorf("PID 1 argv lacks runtime read-only target %s: %q", target, args.Args)
+		}
 	}
 }
 
@@ -778,8 +810,11 @@ func TestLowerLocksConfigOverlayAncestor(t *testing.T) {
 	if !slices.Equal(binds.Lock, []string{"/mnt/data/sub"}) {
 		t.Errorf("Lock = %q, want [/mnt/data/sub]", binds.Lock)
 	}
-	if !slices.Equal(binds.Ro, []string{"/mnt/data/sub/config"}) {
-		t.Errorf("Ro = %q, want [/mnt/data/sub/config]", binds.Ro)
+	if !slices.Equal(binds.ReadOnlyPaths, []string{"/mnt/data/sub/config"}) {
+		t.Errorf("ReadOnlyPaths = %q, want [/mnt/data/sub/config]", binds.ReadOnlyPaths)
+	}
+	if !slices.Contains(binds.RoRuntime, "/mnt/data/sub/config") {
+		t.Errorf("RoRuntime = %q, want the nested read-only file target", binds.RoRuntime)
 	}
 	if !slices.Contains(args.Args, "--lock-ancestor=/mnt/data/sub") {
 		t.Errorf("PID 1 argv lacks lock ancestor: %q", args.Args)
@@ -816,11 +851,10 @@ func TestInitCommandGoldenBinds(t *testing.T) {
 	cfg := config.Defaults()
 	binds := applecontainer.GuestBinds{
 		Lock:      []string{"/Users/u/src/proj/.claude"},
-		Ro:        []string{"/Users/u/src/proj/.envrc"},
 		RoFrom:    []initd.Bind{{Src: "/run/asb-files/0/kind.yaml", Dst: "/Users/u/.kube/config"}},
 		RwFrom:    []initd.Bind{{Src: "/run/asb-shares/0/settings.json", Dst: "/Users/u/.config/x/settings.json"}},
 		Detach:    []string{"/run/asb-shares/0"},
-		RoRuntime: []string{"/Users/u/src/proj/.claude/hooks", "/run/asb-files/0"},
+		RoRuntime: []string{"/Users/u/src/proj/.envrc", "/Users/u/src/proj/.claude/hooks", "/run/asb-files/0"},
 	}
 	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds))
 }
@@ -890,7 +924,7 @@ func TestLowerROFileInPlaceOnlyFromItsOwnBind(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(c.wantInPlc, binds.Ro); diff != "" {
+			if diff := cmp.Diff(c.wantInPlc, binds.ReadOnlyPaths); diff != "" {
 				t.Errorf("in place (-want +got):\n%s", diff)
 			}
 			var staged []string
@@ -992,6 +1026,7 @@ func TestLowerRWFileMount(t *testing.T) {
 		t.Errorf("parent shared %d times in run mounts", n)
 	}
 	want := applecontainer.GuestBinds{
+		MaskedPaths: []string{"/Users/u/.agent-sandbox-volume"},
 		RwFrom: []initd.Bind{
 			{Src: "/run/asb-shares/0/kind.yaml", Dst: "/Users/u/.kube/config"},
 			{Src: "/run/asb-shares/0/other.yaml", Dst: "/Users/u/.kube/other"},
@@ -1162,8 +1197,8 @@ func TestLowerWorktree(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantBinds := []string{wt + "/.git", admin + "/commondir", admin + "/gitdir", admin + "/config.worktree"}
-	if diff := cmp.Diff(wantBinds, binds.Ro); diff != "" {
-		t.Errorf("Ro binds (-want +got):\n%s", diff)
+	if diff := cmp.Diff(wantBinds, binds.ReadOnlyPaths); diff != "" {
+		t.Errorf("ReadOnlyPaths (-want +got):\n%s", diff)
 	}
 	if len(binds.RoFrom) != 0 || len(args.Staged) != 0 {
 		t.Errorf("unexpected staged/from: %+v %+v", args.Staged, binds.RoFrom)
@@ -1175,8 +1210,16 @@ func TestLowerWorktree(t *testing.T) {
 		t.Errorf("PID 1 argv lacks staged binary --ro-runtime: %q", args.Args)
 	}
 	for _, b := range wantBinds {
-		if !slices.Contains(args.Args, "--ro-bind="+b) {
-			t.Errorf("PID 1 argv lacks the real worktree bind %s: %q", b, args.Args)
+		if !containsSeq(args.Args, []string{"--read-only-path", b}) {
+			t.Errorf("run argv lacks the native read-only path %s: %q", b, args.Args)
+		}
+		if !slices.Contains(args.Args, "--ro-runtime="+b) {
+			t.Errorf("PID 1 argv lacks --ro-runtime for %s: %q", b, args.Args)
+		}
+	}
+	for _, target := range []string{home, "/cache/go-mod", "/cache/go-build"} {
+		if !containsSeq(args.Args, []string{"--masked-path", target + "/.agent-sandbox-volume"}) {
+			t.Errorf("run argv lacks --masked-path for %s marker: %q", target, args.Args)
 		}
 	}
 	golden(t, "run-worktree", args.Args)

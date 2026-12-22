@@ -13,7 +13,7 @@ LAN by default, and optionally no exfiltration. The design and its reasoning are
 
 - Linux with rootless podman 5.0 or newer (developed on Fedora with podman 6, SELinux enforcing)
 - the `nf_tables` kernel module (`sudo modprobe nf_tables` if `_init` cannot apply its rules)
-- or macOS 26 or newer on Apple silicon, with Apple `container` 1.7.0 or newer (`brew install container`) and its
+- or macOS 26 or newer on Apple silicon, with Apple `container` 1.8.0 or newer (`brew install container`) and its
   service running (`container system start`; agent-sandbox never starts it for you)
 - Go 1.27 to build
 
@@ -80,7 +80,7 @@ chmod 600 ~/.config/agent-sandbox/secrets.env
 
 ## macOS (Apple container)
 
-Requirements: macOS 26 or newer, Apple silicon (Intel Macs are not supported), Apple `container` 1.7.0 or newer.
+Requirements: macOS 26 or newer, Apple silicon (Intel Macs are not supported), Apple `container` 1.8.0 or newer.
 Install it with `brew install container`, then start its service once:
 
 ```sh
@@ -103,8 +103,9 @@ Differences on macOS:
   `--uid`/`--gid`), capability and seccomp state, and only then execs. Sessions run as your uid with no capabilities;
   `su` and setuid binaries cannot regain the sandbox's `NET_ADMIN`/`SYS_ADMIN`.
 - **Directories only.** Apple `container` cannot mount a single file. Read-only files inside the project (`.envrc`,
-  `.claude/settings.json`, ...) are bound read-only inside the guest by `_init`; a read-only `mounts` entry for a file
-  is staged into a directory and bound the same way. A **read-write single-file** `mounts` entry works as on Linux
+  `.claude/settings.json`, ...) are marked read-only by the native `--read-only-path` flag inside the guest; a
+  read-only `mounts` entry for a file outside the project is staged into a directory and bound the same way by
+  `_init`. A **read-write single-file** `mounts` entry works as on Linux
   (edits flow both ways), but only if the file's folder could itself be mounted read-write: that whole folder is
   shared with the sandbox's VM while it runs (`_init` binds the file and detaches the folder before any session
   starts, so sessions see only the file). A folder that is `$HOME`, protected (`~/.ssh`, `~/.config`, `~/Library`,
@@ -128,13 +129,16 @@ Differences on macOS:
   and logs it, a pre-existing network is never removed, and the cleanup is bounded by a short timeout even when the
   start was cancelled. `stop` and `prune` remove only networks carrying the complete expected labels (unknown-root or
   incomplete own-label ownership metadata is kept conservatively). Every `container network` call has a 15-second
-  timeout naming the `launchctl bootout` fix for a wedged helper. Apple allocates at most 63 such networks
+  timeout naming the `container system stop`/`start` recovery and the `launchctl bootout` fallback for a wedged
+  helper. Apple allocates at most 63 such networks
   automatically (`vmnet`'s pool has 64 /24s including `default`); agent-sandbox refuses to create more (run
   `agent-sandbox prune`), because Apple's network helper hangs instead of failing.
 - **Shared per-project home/cache directories.** Apple `container` can attach a named volume to only one VM at a time,
   so on macOS the project's home and cache state lives in host directories under
   `~/.local/share/agent-sandbox/volumes/<project-id>/` and is bind-mounted read-write into every sandbox VM of that
-  project. Concurrent named sandboxes and worktree sandboxes therefore work and share logins, history and caches
+  project; the internal `.agent-sandbox-volume` marker in each host-backed volume is hidden from sessions with the
+  native `--masked-path` (Stage refuses a symlink or non-regular marker before start). Concurrent named sandboxes and
+  worktree sandboxes therefore work and share logins, history and caches
   (still never across projects). On Linux these remain podman named volumes. Existing named volumes from earlier
   versions are migrated automatically on first use (initialized volumes only; a failed or interrupted copy keeps the
   old volume intact and retries next start, and the old volume is removed once the new directory is complete;
@@ -217,9 +221,9 @@ ANTHROPIC_API_KEY=sk-ant-api03-...
 OPENAI_API_KEY=sk-...
 ```
 
-- The file is optional. If it exists it must be a regular file with mode exactly `0600`; otherwise agent-sandbox
-  refuses to start (a wrong mode prints the `chmod` to run). Its contents are read by the runtime's native
-  `--env-file` support; agent-sandbox does not parse or rewrite the file.
+- The file is optional. If it exists it must be a regular file (not a symlink) with mode exactly `0600`; otherwise
+  agent-sandbox refuses to start (a wrong mode prints the `chmod` to run). Its contents are read by the runtime's
+  native `--env-file` support; agent-sandbox does not parse or rewrite the file.
 - It is global only. A project's `.agent-sandbox/config.toml` cannot name another env file, and `env` there is for
   non-secret settings: it is part of the repository and shown in the trust prompt.
 - It is read when the sandbox container starts. Editing it does not affect a running sandbox; run
@@ -305,7 +309,9 @@ them in config `env`: `HOME`, `PATH`, `USER`, the proxy variables (`HTTP_PROXY`,
 `https_proxy`, `NO_PROXY`, `no_proxy`), any `GIT_CONFIG*` key, and the cache variables (`GOMODCACHE`, `GOCACHE`,
 `npm_config_cache`, `PIP_CACHE_DIR`). Pass-through variables (`TERM`, `COLORTERM`, `LANG`, `ZELLIJ`) and the
 anti-telemetry defaults (`DISABLE_TELEMETRY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`) are passed to sessions
-too. `resources.cpus` must be a whole number on macOS: Apple container's `--cpus` takes an integer.
+before config `env`, so config `env` may override them; wrapper-set cache, `GIT_CONFIG*` and proxy entries are
+appended after config `env` and win. `resources.cpus` must be a whole number on macOS: Apple container's `--cpus`
+takes an integer.
 
 `allow_case_insensitive_fs = true` is **global only** (`~/.config/agent-sandbox/config.toml`) and off by default. On macOS,
 where the default APFS volume is case-insensitive, agent-sandbox refuses to start when the project, the worktree, the
@@ -417,10 +423,11 @@ and `config.worktree` files in it) also stops the sandbox from starting. On macO
 self-binds every ancestor directory of a read-only overlay between a writable host-bind root or host-directory-backed
 volume and the overlay (Apple containers have `CAP_SYS_ADMIN`), so renaming or unlinking the parent directory fails
 instead of moving the read-only overlay away and exposing a writable host path. `_init` also verifies every runtime
-read-only directory mount target (`--ro-runtime`, including deny-list directory overlays such as `.claude/hooks`) is
-present and `ro` in `/proc/self/mountinfo` after applying the ancestor locks and guest binds, failing closed before the
-ready file if it was moved away or became writable; the concurrent-session startup rename window is a documented
-residual risk. Linux containers drop `CAP_SYS_ADMIN` and the podman plan adds no ancestor-lock mounts; Linux runtime
+read-only path target (`--ro-runtime`, including read-only directory mounts, deny-list directory overlays such as
+`.claude/hooks`, and native `--read-only-path` files) is present and `ro` in `/proc/self/mountinfo` after applying the
+ancestor locks and guest binds, failing closed before the ready file if it was moved away, became writable or was
+silently skipped as missing by the runtime; the concurrent-session startup rename window is a documented residual
+risk. Linux containers drop `CAP_SYS_ADMIN` and the podman plan adds no ancestor-lock mounts; Linux runtime
 named-volume overlays (the home/cache volumes) exist only inside the session-owned volume, not host files. The
 post-session scan never follows symlinked parent components into their target, but reports the in-tree deny-list path
 reached through one as a finding.
@@ -490,10 +497,11 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
   external mounts) is checked no-follow against the deepest covering host directory, refusing symlink or
   non-directory components. Apple's CLI opens directory paths in the runtime afterwards, so a concurrent host
   writer able to replace a source or a session of the same project sharing an outer directory in that narrow
-  window is a residual TOCTOU risk. In addition, Apple applies read-only directory mounts before `_init` runs; after
-  applying the ancestor locks and guest binds `_init` verifies every expected runtime read-only directory target is
-  present and `ro` in `/proc/self/mountinfo` and fails closed before ready otherwise, but a concurrent session of the
-  same project can still rename an ancestor in the window between the runtime mount and the `_init` locks.
+  window is a residual TOCTOU risk. In addition, Apple applies read-only directory mounts and native
+  `--read-only-path` file overlays before `_init` runs; after applying the ancestor locks and guest binds `_init`
+  verifies every expected runtime read-only path target is present and `ro` in `/proc/self/mountinfo` and fails closed
+  before ready otherwise, but a concurrent session of the same project can still rename an ancestor in the window
+  between the runtime applying a read-only path and the `_init` locks.
 - macOS with `allow_case_insensitive_fs = true`: on a case-insensitive volume, a protected file can be modified through
   a differently cased name (directory deny-list overlays stay read-only; file entries are affected). This is detected
   after the session, not prevented; deleting the findings file after reviewing accepts the current protected files,

@@ -8,9 +8,10 @@ import (
 )
 
 // CheckSecrets reports whether the secrets env file exists (spec 3.2). It
-// refuses a file that is not a regular file or whose mode is not exactly 0600.
+// refuses a path that is not a regular file (including a symlink, checked
+// with Lstat) or whose mode is not exactly 0600.
 func CheckSecrets(path string) (bool, error) {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

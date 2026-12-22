@@ -50,11 +50,11 @@ type Options struct {
 	AllowCIDRs   []string // extra reachable CIDRs (restricted, allowlist)
 	AllowDomains []string // allowlist mode: hosts the proxy allows
 	HostAddrs    []string // the host's own interface addresses, addr/bits
-	// RoBinds and RoBindFrom are guest-side read-only overlays: Apple
-	// container cannot mount single files from the host, so _init binds
-	// them after nftables and before the privilege drop (spec 4.2).
-	RoBinds    []string // paths remounted read-only in place
-	RoBindFrom []Bind   // staged files bound over Dst
+	// RoBindFrom are staged read-only files bound over Dst: Apple container
+	// cannot mount single files from the host and the native --read-only-path
+	// flag cannot bind a different source, so _init binds them after nftables
+	// and before the privilege drop (spec 4.2).
+	RoBindFrom []Bind // staged files bound over Dst
 	// BindFrom are read-write file mounts (Apple container): files in a
 	// shared parent directory bound over Dst, applied before the read-only
 	// overlays so those win where they overlap. Detach are those shared
@@ -66,9 +66,11 @@ type Options struct {
 	// read-only overlay's parent directory cannot be renamed to move the
 	// overlay away and expose a writable path.
 	LockAncestors []string
-	// RoRuntime are expected runtime read-only directory mount targets
-	// (Apple container applies them before _init runs). _init verifies each
-	// is present and read-only in /proc/self/mountinfo before writing ready.
+	// RoRuntime are expected runtime read-only path targets (read-only
+	// directory mounts and native --read-only-path files applied by Apple
+	// container before _init runs). _init verifies each is present and
+	// read-only in /proc/self/mountinfo before writing ready; a missing path
+	// is skipped silently by the runtime, so this check is fail-closed.
 	RoRuntime []string
 	// Hostname is set by _init before the privilege drop. Apple container
 	// has no --hostname, so this gives the guest the name podman's
@@ -113,11 +115,6 @@ func (o Options) Validate() error {
 			return fmt.Errorf("--host-addr %q: %w", a, err)
 		}
 	}
-	for _, p := range o.RoBinds {
-		if !filepath.IsAbs(p) {
-			return fmt.Errorf("--ro-bind %q: path must be absolute", p)
-		}
-	}
 	for _, b := range o.RoBindFrom {
 		if err := b.Validate("ro-bind-from"); err != nil {
 			return err
@@ -134,12 +131,12 @@ func (o Options) Validate() error {
 		}
 	}
 	for _, p := range o.LockAncestors {
-		if err := validateCleanAbsDir("lock-ancestor", p); err != nil {
+		if err := validateCleanAbsPath("lock-ancestor", p); err != nil {
 			return err
 		}
 	}
 	for _, p := range o.RoRuntime {
-		if err := validateCleanAbsDir("ro-runtime", p); err != nil {
+		if err := validateCleanAbsPath("ro-runtime", p); err != nil {
 			return err
 		}
 	}
@@ -157,9 +154,9 @@ func (o Options) Validate() error {
 	return nil
 }
 
-func validateCleanAbsDir(flag, p string) error {
+func validateCleanAbsPath(flag, p string) error {
 	if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
-		return fmt.Errorf("--%s %q: want a clean absolute directory path other than /", flag, p)
+		return fmt.Errorf("--%s %q: want a clean absolute path other than /", flag, p)
 	}
 	return nil
 }

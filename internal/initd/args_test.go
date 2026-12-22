@@ -13,10 +13,10 @@ func TestParseArgs(t *testing.T) {
 	got, err := ParseArgs([]string{
 		"--network=allowlist", "--net-profile=vmnet", "--idle=10m", "--uid=501",
 		"--allow-cidr=10.0.0.0/8", "--allow-domain=example.com", "--host-addr=192.168.1.2/24",
-		"--ro-bind=/p/.git", "--ro-bind-from=/run/asb-files/0:/p/.envrc",
+		"--ro-bind-from=/run/asb-files/0:/p/.envrc",
 		"--ro-bind-from=/run/asb-files/1:/p/.mcp.json",
 		"--bind-from=/run/asb-shares/0/f:/h/f", "--detach=/run/asb-shares/0",
-		"--lock-ancestor=/p", "--ro-runtime=/p/.git",
+		"--lock-ancestor=/p", "--ro-runtime=/p/.git", "--ro-runtime=/p/.envrc",
 		"--hostname=asb-x", "--vmnet-gateway=192.168.64.1",
 	})
 	if err != nil {
@@ -25,11 +25,10 @@ func TestParseArgs(t *testing.T) {
 	want := Options{
 		Network: "allowlist", Profile: "vmnet", Idle: 10 * time.Minute, UID: 501,
 		AllowCIDRs: []string{"10.0.0.0/8"}, AllowDomains: []string{"example.com"}, HostAddrs: []string{"192.168.1.2/24"},
-		RoBinds:       []string{"/p/.git"},
 		RoBindFrom:    []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}, {Src: "/run/asb-files/1", Dst: "/p/.mcp.json"}},
 		BindFrom:      []Bind{{Src: "/run/asb-shares/0/f", Dst: "/h/f"}},
 		Detach:        []string{"/run/asb-shares/0"},
-		LockAncestors: []string{"/p"}, RoRuntime: []string{"/p/.git"},
+		LockAncestors: []string{"/p"}, RoRuntime: []string{"/p/.git", "/p/.envrc"},
 		Hostname: "asb-x", VmnetGateway: "192.168.64.1",
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
@@ -39,6 +38,7 @@ func TestParseArgs(t *testing.T) {
 
 func TestParseArgsRefuses(t *testing.T) {
 	for _, args := range [][]string{
+		{"--ro-bind=/p/.git"},
 		{"--ro-bind-from=/a:/x:/b"},
 		{"--bind-from=/a"},
 		{"--ro-bind-from=relative:/x"},

@@ -27,9 +27,9 @@ import (
 // The lowering mounts a staged directory read-only here.
 const BinaryPath = "/opt/agent-sandbox/bin/agent-sandbox"
 
-// MinVersion is the oldest Apple container CLI accepted; the 1.7.x series
-// was verified on 1.7.1.
-const MinVersion = "1.7.0"
+// MinVersion is the oldest Apple container CLI accepted; 1.8.0 is the first
+// version with native list --label and the experimental path flags.
+const MinVersion = "1.8.0"
 
 // Client implements engine.Engine on top of a Runner.
 type Client struct {
@@ -83,7 +83,7 @@ func (c Client) hostVersion(ctx context.Context) (string, error) {
 }
 
 // Check implements engine.Engine: macOS >= 26, Apple silicon, container CLI
-// >= 1.7.0 and a running service. It never starts the service implicitly.
+// >= 1.8.0 and a running service. It never starts the service implicitly.
 func (c Client) Check(ctx context.Context) error {
 	if hostOS, arch := c.hostOS(), c.hostArch(); hostOS != "darwin" || arch != "arm64" {
 		return fmt.Errorf("this build runs on %s/%s; Apple container requires macOS on Apple silicon", hostOS, arch)
@@ -257,18 +257,17 @@ func matches(got, want map[string]string) bool {
 	return true
 }
 
-// ListContainers implements engine.Engine. The CLI has no --filter, so the
-// labels are matched client-side.
+// ListContainers implements engine.Engine using the CLI's native --label
+// filter (1.8.0): repeated --label key=value flags are ANDed. Volume, network
+// and image lists have no label filter and stay client-side.
 func (c Client) ListContainers(ctx context.Context, want map[string]string) ([]engine.Container, error) {
+	args := append([]string{"list", "--all", "--format", "json"}, labels.Args(want)...)
 	var raw []containerJSON
-	if err := c.listJSON(ctx, []string{"list", "--all", "--format", "json"}, &raw); err != nil {
+	if err := c.listJSON(ctx, args, &raw); err != nil {
 		return nil, err
 	}
 	var out []engine.Container
 	for _, cj := range raw {
-		if !matches(cj.Configuration.Labels, want) {
-			continue
-		}
 		ec := cj.engineContainer()
 		// The exit code comes from the logs, and only agent-sandbox
 		// containers have _init's exit marker: never read (or keep in
@@ -336,8 +335,10 @@ func (c Client) ImageID(ctx context.Context, ref string) (string, error) {
 }
 
 // ImageRemove implements engine.Engine. The CLI deletes an image even if a
-// container uses it (verified on 1.7.1), so a reference, or an ID, that a
-// container in any state uses is refused here.
+// container uses it (verified on 1.7.1; 1.8.0's delete still does not check
+// container use), so a reference, or an ID, that a container in any state
+// uses is refused here. `image delete --force` (supported since 1.7.0) only
+// ignores not-found images; real deletion failures still error.
 func (c Client) ImageRemove(ctx context.Context, ref string) error {
 	ims, err := c.ListImages(ctx)
 	if err != nil {
@@ -348,8 +349,8 @@ func (c Client) ImageRemove(ctx context.Context, ref string) error {
 			return fmt.Errorf("image %s is in use by %d container(s); remove them first", ref, im.Containers)
 		}
 	}
-	_, err = c.R.Output(ctx, "image", "delete", ref)
-	return err
+	_, err = c.R.Output(ctx, "image", "delete", "--force", ref)
+	return ignoreNotFound(err, "image")
 }
 
 // ImageTags implements engine.Engine: every real tag name with this image ID,
@@ -529,10 +530,22 @@ func (c Client) VolumeCreate(ctx context.Context, name string, l map[string]stri
 
 // VolumeRemove implements engine.Engine. Apple's volume delete has no
 // --force: a volume a container uses is refused; a missing volume is not an
-// error, so cleanup is idempotent.
+// error, so cleanup is idempotent. The 1.8.0 CLI reports a missing volume as
+// the generic "failed to delete one or more volumes" diagnostic, so that
+// error is confirmed by inspecting existence before it is ignored; an in-use
+// volume still exists and its error is returned.
 func (c Client) VolumeRemove(ctx context.Context, name string) error {
 	_, err := c.R.Output(ctx, "volume", "delete", name)
-	return ignoreNotFound(err, "volume")
+	if err == nil || isNotFound(err, "volume") {
+		return nil
+	}
+	if isDeleteFailureDiagnostic(err, "volume") {
+		// Treat it as missing only when inspect proves the volume is gone.
+		if ok, ierr := c.VolumeExists(ctx, name); ierr == nil && !ok {
+			return nil
+		}
+	}
+	return err
 }
 
 // VolumeRemoveUnused implements engine.Engine; a missing or in-use volume is
@@ -593,9 +606,9 @@ func execAsNobody(container string, argv ...string) []string {
 // ProbeReady implements engine.Engine. It runs through Output, which stops
 // with ctx, unlike the interactive Stream. `container exec` on a container
 // that is not running exits 1, the probe's own "no file yet" code (verified
-// on 1.7.1), so those diagnostics are reported as 125 (the engine's own
-// failure): waitReady then checks the container instead of polling a dead
-// one until the timeout.
+// on 1.7.1 and 1.8.0), so those diagnostics are reported as 125 (the
+// engine's own failure): waitReady then checks the container instead of
+// polling a dead one until the timeout.
 func (c Client) ProbeReady(ctx context.Context, container string) (int, error) {
 	_, err := c.R.Output(ctx, ReadyArgs(container)...)
 	code, cerr := engine.ExitCode(ctx, err)
@@ -642,7 +655,8 @@ func diagnosticText(ee *engine.ExitError) string {
 	return low
 }
 
-// Stop implements engine.Engine. A missing container is not an error.
+// Stop implements engine.Engine. A missing container is not an error (both
+// 1.7's "container <name> not found" and 1.8.0's notFound wrapper).
 func (c Client) Stop(ctx context.Context, nameOrID string, timeout int) error {
 	_, err := c.R.Output(ctx, "stop", "--time", strconv.Itoa(timeout), nameOrID)
 	return ignoreNotFound(err, "container")
@@ -663,11 +677,28 @@ func ignoreNotFound(err error, kind string) error {
 	return err
 }
 
+// isDeleteFailureDiagnostic reports whether err is the 1.8.0 CLI's exit-1
+// "failed to delete one or more <kind>s: [names]" diagnostic. Volume and
+// network delete emit it when the object is missing, but the text alone does
+// not say why deletion failed, so callers re-inspect existence before treating
+// it as an idempotent removal. Image delete uses the same text for both
+// missing images and real delete failures, so ImageRemove uses --force
+// instead.
+func isDeleteFailureDiagnostic(err error, kind string) bool {
+	var ee *engine.ExitError
+	if !errors.As(err, &ee) || ee.Code != 1 {
+		return false
+	}
+	return strings.HasPrefix(diagnosticText(ee), "failed to delete one or more "+strings.ToLower(kind)+"s:")
+}
+
 // isNotFound reports whether err is the CLI's exit-1 "not found" diagnostic
 // for the given object kind ("image", "volume", "network" or "container").
-// Only the diagnostic shape "Error: <kind> [name] not found[: name]" counts;
-// other exit codes, or unrelated "not found" messages (a missing config file,
-// helper or wrapper error), are not a missing object.
+// Accepted shapes are the 1.7/inspect/exec form "Error: <kind> [name] not
+// found[: name]" and the 1.8.0 stop/delete form
+// `Error: notFound: "<kind> with ID <name> not found"`. Other exit codes, or
+// unrelated "not found" messages (a missing config file, helper or wrapper
+// error), are not a missing object.
 func isNotFound(err error, kind string) bool {
 	var ee *engine.ExitError
 	if !errors.As(err, &ee) || ee.Code != 1 {
@@ -675,6 +706,18 @@ func isNotFound(err error, kind string) bool {
 	}
 	low := diagnosticText(ee)
 	kind = strings.ToLower(kind)
+	if wrapped, ok := strings.CutPrefix(low, `notfound: "`); ok {
+		inner, ok := strings.CutSuffix(wrapped, `"`)
+		if !ok {
+			return false
+		}
+		rest, ok := strings.CutPrefix(inner, kind+" with id ")
+		if !ok {
+			return false
+		}
+		name, tail, ok := strings.Cut(rest, " ")
+		return ok && name != "" && strings.TrimSpace(tail) == "not found"
+	}
 	if !strings.HasPrefix(low, kind) {
 		return false
 	}
@@ -802,16 +845,19 @@ func (c Client) networkOutput(ctx context.Context, args ...string) ([]byte, erro
 // networkTimeoutError explains a hung `container network` call. Every
 // subcommand but list ends in the name of the one network it works on, which
 // names the helper to restart; list has no single network, so it names the
-// launchctl command generically.
+// recovery generically. The supported CLI recovery leads; removing just the
+// wedged helper with launchctl stays as the targeted fallback (verified on
+// 1.8.0: the helper labels still exist under gui/<uid>).
 func networkTimeoutError(args []string) error {
 	if args[0] == "list" {
 		return fmt.Errorf("`container network list` did not finish in %s: Apple's network helpers may be wedged; "+
-			"find the stuck helper with `launchctl list | grep container-network-vmnet` and remove it with "+
-			"`launchctl bootout gui/%d/<label>` (or `container system stop` and `container system start`), then retry",
+			"try `container system stop` and `container system start`; if only one helper is stuck, find it with "+
+			"`launchctl list | grep container-network-vmnet` and remove it with `launchctl bootout gui/%d/<label>`, then retry",
 			networkTimeout, os.Getuid())
 	}
 	return fmt.Errorf("`container network %s` did not finish in %s: Apple's network helper may be wedged; "+
-		"try `launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`, then retry",
+		"try `container system stop` and `container system start` (or remove just the helper with "+
+		"`launchctl bootout gui/%d/com.apple.container.container-network-vmnet.%s`), then retry",
 		args[0], networkTimeout, os.Getuid(), args[len(args)-1])
 }
 
@@ -1008,7 +1054,10 @@ func (c Client) EnsureNetwork(ctx context.Context, name string, want map[string]
 // full ownership are checked first; an unlabelled network or one with another
 // sandbox's labels is never deleted. The expected labels are validated as the
 // complete labels.Network set (managed plus project root, project ID and
-// sandbox name) before inspecting anything.
+// sandbox name) before inspecting anything. A 1.8.0 "failed to delete one or
+// more networks" diagnostic is confirmed by re-inspecting existence, so a
+// network that vanished between inspect and delete is idempotent while an
+// in-use network's error is returned.
 func (c Client) NetworkRemove(ctx context.Context, name string, want map[string]string) error {
 	if err := requireCompleteNetworkLabels(want); err != nil {
 		return fmt.Errorf("refusing to remove network %s: %w", name, err)
@@ -1021,7 +1070,16 @@ func (c Client) NetworkRemove(ctx context.Context, name string, want map[string]
 		return err
 	}
 	_, err = c.networkOutput(ctx, "delete", name)
-	return ignoreNotFound(err, "network")
+	if err == nil || isNotFound(err, "network") {
+		return nil
+	}
+	if isDeleteFailureDiagnostic(err, "network") {
+		// Treat it as missing only when inspect proves the network is gone.
+		if _, exists, ierr := c.inspectNetwork(ctx, name); ierr == nil && !exists {
+			return nil
+		}
+	}
+	return err
 }
 
 // ListNetworks implements engine.Engine. Apple's list has no --filter.

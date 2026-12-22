@@ -943,6 +943,33 @@ func verifyAppleMountSources(sources []applecontainer.SourceCheck, checkShare fu
 	return nil
 }
 
+// verifyAppleHostVolumeMarkers refuses a symlinked or non-regular internal
+// volume marker in any host-backed volume directory immediately before
+// container run. Lowering passes the marker path to the native --masked-path,
+// which follows symlinks; a session-writable home could otherwise swap the
+// marker for a symlink and hide another guest path. A missing marker is
+// allowed (the runtime skips missing masked paths; there is no host marker to
+// protect).
+func verifyAppleHostVolumeMarkers(plan mounts.Plan) error {
+	for _, m := range plan.Mounts {
+		if !m.HostVolume {
+			continue
+		}
+		p := filepath.Join(m.Src, engine.VolumeMarker)
+		fi, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("host volume marker %s is not a regular file; refusing to start", p)
+		}
+	}
+	return nil
+}
+
 // liveBinaryHashes returns the binary labels of all existing containers.
 // listOK is false when the container list could not be read; callers then
 // skip pruning staged binaries rather than risking a live directory.
