@@ -350,24 +350,34 @@ func WorktreeList(ctx context.Context, out io.Writer) error {
 	if err := e.prepare(ctx); err != nil {
 		return err
 	}
-	dir := filepath.Dir(worktree.Path(e.paths.DataDir, e.proj.ID, "x"))
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && len(entries) == 0) {
-		fmt.Fprintln(out, "no worktrees")
-		return nil
-	}
+	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, hostVolumes())
 	if err != nil {
 		return err
+	}
+	var paths []string
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				paths = append(paths, filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
+	if len(paths) == 0 {
+		fmt.Fprintln(out, "no worktrees")
+		return nil
 	}
 	git := hostgit.Runner{}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tBRANCH\tAHEAD\tDIRTY\tRUNNING\tPATH")
-	for _, ent := range entries {
-		if !ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		path := filepath.Join(dir, name)
+	for _, path := range paths {
+		name := filepath.Base(path)
 		branch := worktree.Branch(name)
 		ahead := "?"
 		if b, err := git.Run(ctx, e.proj.Root, "rev-list", "--count", "HEAD.."+branch); err == nil {
@@ -435,7 +445,11 @@ func WorktreeRm(ctx context.Context, name string, force, deleteBranch bool, out 
 	}
 
 	git := hostgit.Runner{}
-	path := worktree.Path(e.paths.DataDir, e.proj.ID, name)
+	dirs, err := worktree.Dirs(e.paths.DataDir, e.proj.Root, e.proj.ID, hostVolumes())
+	if err != nil {
+		return err
+	}
+	path := worktree.Find(dirs, name)
 	if _, err := os.Lstat(path); err == nil {
 		dirty, err := worktreeDirty(ctx, git, path)
 		if err != nil {

@@ -23,10 +23,6 @@ func newEngine() engine.Engine {
 // hostProtectedPaths are the extra host paths protected only on this host.
 func hostProtectedPaths() []string { return nil }
 
-// checkGitModeSupported refuses git modes whose lowering is not available on
-// this host.
-func checkGitModeSupported(string) error { return nil }
-
 // volumesDir is empty on podman: volumes are runtime named volumes.
 func (e *env) volumesDir(string) string { return "" }
 

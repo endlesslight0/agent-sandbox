@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
+	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
@@ -176,27 +179,68 @@ func (e *env) pruneInventory(ctx context.Context) (prune.Inventory, error) {
 	if inv.Staged, err = engine.ListStaged(e.paths.DataDir); err != nil {
 		return inv, err
 	}
-	inv.Dirs, err = pruneDirs(e.paths.DataDir)
+	inv.Dirs, err = pruneDirs(e.paths.DataDir, nil)
 	return inv, err
 }
 
+// worktreeRoots returns the worktree directories of the projects' own
+// volumes for the mount points, deduplicated: on macOS "/" and
+// "/System/Volumes/Data" are the same tree through the firmlink, so both
+// spellings would otherwise list one directory twice.
+func worktreeRoots(mps []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, mp := range mps {
+		mp = fspath.Canonical(mp)
+		if seen[mp] {
+			continue
+		}
+		seen[mp] = true
+		out = append(out, filepath.Join(mp, worktree.VolumeDirName))
+	}
+	return out
+}
+
 // pruneDirs lists the per-project directories in the data dir. Empty
-// worktree dirs are left out: there is nothing to warn about.
-func pruneDirs(dataDir string) ([]prune.Dir, error) {
+// worktree dirs are left out: there is nothing to warn about. localMountPoints
+// supplies the local mount points for projects' own-volume worktrees; nil
+// means hostfs.LocalMountPoints.
+func pruneDirs(dataDir string, localMountPoints func() ([]string, error)) ([]prune.Dir, error) {
+	if localMountPoints == nil {
+		localMountPoints = hostfs.LocalMountPoints
+	}
 	var dirs []prune.Dir
-	for _, src := range []struct {
-		kind prune.Kind
-		dir  string
-	}{
-		{prune.Trust, trust.StoresDir(dataDir)},
-		{prune.Findings, scan.StatesDir(dataDir)},
-		{prune.Worktrees, worktree.ProjectsDir(dataDir)},
-	} {
+	type source struct {
+		kind         prune.Kind
+		dir          string
+		mountDerived bool
+	}
+	sources := []source{
+		{prune.Trust, trust.StoresDir(dataDir), false},
+		{prune.Findings, scan.StatesDir(dataDir), false},
+		{prune.Worktrees, worktree.ProjectsDir(dataDir), false},
+	}
+	// Worktrees on projects' own volumes (spec 5.3). These come from every
+	// local mount point, including hidden system volumes (for example
+	// macOS /System/Volumes/Preboot) that an ordinary user cannot read; an
+	// inaccessible or non-directory mount-derived root is treated as absent,
+	// while configured data-dir paths still fail closed on errors.
+	mps, err := localMountPoints()
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range worktreeRoots(mps) {
+		sources = append(sources, source{prune.Worktrees, dir, true})
+	}
+	for _, src := range sources {
 		entries, err := os.ReadDir(src.dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
+			if src.mountDerived && (errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOTDIR)) {
+				continue
+			}
 			return nil, err
 		}
 		for _, ent := range entries {

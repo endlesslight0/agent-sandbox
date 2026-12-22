@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
@@ -23,15 +22,6 @@ import (
 func TestAppleEngineSelectedOnDarwin(t *testing.T) {
 	if got := newEngine().Name(); got != "container" {
 		t.Errorf("newEngine().Name() = %q, want container", got)
-	}
-}
-
-func TestCheckGitModeSupportedRefusesWorktree(t *testing.T) {
-	if err := checkGitModeSupported("ro"); err != nil {
-		t.Errorf("ro refused: %v", err)
-	}
-	if err := checkGitModeSupported("worktree"); err == nil || !strings.Contains(err.Error(), "not supported on macOS") {
-		t.Errorf("worktree = %v, want a fail-closed refusal", err)
 	}
 }
 

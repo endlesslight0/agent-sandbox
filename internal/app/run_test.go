@@ -853,6 +853,24 @@ func TestSymlinkedHomeKeepsRawGuestDestination(t *testing.T) {
 	}
 }
 
+func TestWorktreeRunDirRefusesLegacyLocationWithoutOptIn(t *testing.T) {
+	base := t.TempDir()
+	current := filepath.Join(base, "new", "p-1")
+	legacy := filepath.Join(base, "old", "p-1")
+	writeTestFile(t, filepath.Join(legacy, "wt", "keep"), "x")
+	dirs := []string{current, legacy}
+	_, err := worktreeRunDir(dirs, "wt")
+	if err == nil || !strings.Contains(err.Error(), "worktree rm wt") || !strings.Contains(err.Error(), current) {
+		t.Fatalf("legacy worktree dir = %v, want refusal with removal instructions", err)
+	}
+	// A worktree in the current directory is accepted.
+	writeTestFile(t, filepath.Join(current, "wt", "keep"), "x")
+	got, err := worktreeRunDir(dirs, "wt")
+	if err != nil || got != current {
+		t.Errorf("current worktree dir = %q, %v", got, err)
+	}
+}
+
 func TestLiveBinaryHashes(t *testing.T) {
 	h1 := strings.Repeat("1", 64)
 	h2 := strings.Repeat("2", 64)

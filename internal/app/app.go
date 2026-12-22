@@ -16,10 +16,12 @@ import (
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/trust"
+	"k8c.io/agent-sandbox/internal/worktree"
 )
 
 // env is the resolved host context shared by the commands.
@@ -34,6 +36,11 @@ type env struct {
 	// networkCleanupTimeout overrides defaultNetworkCleanupTimeout for a failed
 	// start's network cleanup; zero means the default.
 	networkCleanupTimeout time.Duration
+}
+
+// hostVolumes describes the host volumes for worktree placement (spec 5.3).
+func hostVolumes() worktree.Volumes {
+	return worktree.Volumes{CaseSensitive: hostfs.CaseSensitive, MountPoint: hostfs.MountPoint}
 }
 
 // canonicalHostPath resolves symlinks and the on-disk case/firmlink spelling
@@ -89,6 +96,14 @@ func resolve() (*env, error) {
 	resolvedHome := canonicalHostPath(p.Home)
 	protected := []string{p.ConfigDir, p.DataDir, p.XDGRuntime, filepath.Join(resolvedHome, ".ssh"), filepath.Join(resolvedHome, ".gnupg")}
 	protected = append(protected, hostProtectedPaths()...)
+	// Worktrees on the project's volume (spec 5.3).
+	vb, err := worktree.VolumeBase(p.DataDir, proj.Root, hostVolumes())
+	if err != nil {
+		return nil, err
+	}
+	if vb != "" {
+		protected = append(protected, vb)
+	}
 	if err := project.CheckRoot(proj.Root, resolvedHome, protected); err != nil {
 		return nil, err
 	}
@@ -180,6 +195,7 @@ func (e *env) configEnv() config.Env {
 		DataDir:     p.DataDir,
 		ProjectRoot: e.proj.Root,
 		PathDirs:    filepath.SplitList(os.Getenv("PATH")),
+		MountPoint:  hostfs.MountPoint,
 	}
 }
 

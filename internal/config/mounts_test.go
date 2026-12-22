@@ -410,3 +410,35 @@ func TestCheckSrcRefusesVolAlias(t *testing.T) {
 		t.Errorf("checkSrc(symlink to /.vol) = %v, want the alias refusal", err)
 	}
 }
+
+// Worktrees on a project's volume (spec 5.3) are as protected as the data
+// dir: no mount source may overlap the volume's worktree folder, whether or
+// not it exists yet, and no mount may shadow a worktree in the guest.
+func TestMountsKeepOffVolumeWorktrees(t *testing.T) {
+	env := mountEnv(t)
+	vol := filepath.Join(filepath.Dir(env.Home), "vol")
+	for _, d := range []string{"other", ".agent-sandbox-worktrees/p-1/feat"} {
+		if err := os.MkdirAll(filepath.Join(vol, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env.MountPoint = func(p string) (string, error) {
+		if p == vol || strings.HasPrefix(p, vol+"/") {
+			return vol, nil
+		}
+		return "/", nil
+	}
+	if _, err := resolveMount(Mount{Src: filepath.Join(vol, "other"), Dst: "/o"}, env); err != nil {
+		t.Fatalf("a folder next to the worktrees: %v", err)
+	}
+	for _, m := range []Mount{
+		{Src: vol, Dst: "/v", RO: true},
+		{Src: filepath.Join(vol, ".agent-sandbox-worktrees", "p-1", "feat"), Dst: "/w"},
+		{Src: filepath.Join(vol, "other"), Dst: "/Volumes/x/.agent-sandbox-worktrees/p-1/feat", RO: true},
+	} {
+		_, err := resolveMount(m, env)
+		if err == nil || !strings.Contains(err.Error(), "worktree") {
+			t.Errorf("resolveMount(%+v) = %v, want a worktree refusal", m, err)
+		}
+	}
+}

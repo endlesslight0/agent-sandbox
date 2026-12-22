@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/worktree"
 )
 
 // Security-critical: these rules decide which host paths a project config can
@@ -175,6 +176,11 @@ func checkSrc(real string, rw bool, env Env) error {
 			return fmt.Errorf("it overlaps %s; the project is mounted already, and mounting its parents or parts separately would bypass the read-only overlays", d)
 		}
 	}
+	if env.MountPoint != nil {
+		if vd := worktree.VolumeDir(real, env.MountPoint); vd != "" && fspath.Overlap(real, fspath.Canonical(vd)) {
+			return fmt.Errorf("it overlaps %s, which holds the sandboxes' worktrees", vd)
+		}
+	}
 	if rw {
 		// Every component below $HOME counts, not only the first: a
 		// dot-directory such as ~/notes/.hidden or ~/src/x/.aws is as
@@ -245,6 +251,9 @@ func checkDst(dst string, env Env) error {
 	}
 	if env.DataDir != "" && fspath.Within(dst, fspath.Canonical(fspath.Real(env.DataDir))) {
 		return errors.New("must not shadow the agent-sandbox data dir (worktrees are mounted from there)")
+	}
+	if worktree.InVolumeDir(dst) {
+		return fmt.Errorf("must not shadow a worktree in %s", worktree.VolumeDirName)
 	}
 	return checkDstReserved(hostOS(), raw, dst)
 }
