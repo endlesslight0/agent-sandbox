@@ -3,23 +3,30 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/hostfs"
+	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/paths"
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 	"k8c.io/agent-sandbox/internal/project"
+	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/trust"
 )
@@ -459,6 +466,33 @@ func TestPostScanLockFailureStillWarnsAboutCurrentFindings(t *testing.T) {
 	}
 }
 
+// Guest-side overlays that the engine's mount list does not show (Apple _init
+// file binds) count as overlaid in the post-session scan.
+func TestPostScanTreatsGuestOverlaidAsProtected(t *testing.T) {
+	e, data := newPostScanEnv(t)
+	tree := t.TempDir()
+	envrc := filepath.Join(tree, ".envrc")
+	writeTestFile(t, envrc, "x\n")
+	statePath := scan.StatePath(data, "p-1")
+	e.postScan(context.Background(), "c", caseScan{
+		in:            scan.Input{Root: tree, Deny: []string{".envrc"}},
+		guestOverlaid: []string{envrc},
+		statePath:     statePath,
+	})
+	fs, err := scan.Load(statePath)
+	if err != nil || len(fs) != 0 {
+		t.Errorf("overlaid deny path reported: %+v, %v", fs, err)
+	}
+	e.postScan(context.Background(), "c", caseScan{
+		in:        scan.Input{Root: tree, Deny: []string{".envrc"}},
+		statePath: statePath,
+	})
+	fs, err = scan.Load(statePath)
+	if err != nil || len(fs) != 1 || fs[0].Path != envrc {
+		t.Errorf("unoverlaid deny path not reported: %+v, %v", fs, err)
+	}
+}
+
 // Explicit `agent-sandbox trust` and the implicit trust prompt in run show
 // the same global allow_case_insensitive_fs context.
 func TestTrustPromptContextIncludesGlobalCaseOptIn(t *testing.T) {
@@ -502,7 +536,8 @@ func TestProjectCaseDirsIncludesMainGitDir(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gitDir, dirs, err := projectGitDirs(root)
+	e := &env{}
+	gitDir, dirs, err := e.projectGitDirs(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +567,7 @@ func TestProjectCaseDirsIncludesMainGitDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+other+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gitDir, dirs, err = projectGitDirs(root)
+	gitDir, dirs, err = e.projectGitDirs(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +581,7 @@ func TestProjectCaseDirsIncludesMainGitDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: "+missing+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	gitDir, dirs, err = projectGitDirs(root)
+	gitDir, dirs, err = e.projectGitDirs(root)
 	if err != nil {
 		t.Fatalf("dangling .git file: %v", err)
 	}
@@ -567,17 +602,15 @@ func TestProjectGitDirsLooksUpOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	old := hostGitDirs
-	t.Cleanup(func() { hostGitDirs = old })
 	calls := 0
-	hostGitDirs = func(r string) (string, string, bool, error) {
+	e := &env{gitDirs: func(string) (string, string, bool, error) {
 		calls++
 		if calls == 1 {
 			return first, first, true, nil
 		}
 		return second, second, true, nil
-	}
-	gitDir, dirs, err := projectGitDirs(root)
+	}}
+	gitDir, dirs, err := e.projectGitDirs(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -626,4 +659,747 @@ func TestCaseFoldOptInOnCaseSensitiveVolume(t *testing.T) {
 	if err != nil || !fold {
 		t.Errorf("checkCaseGate opt-in: fold=%v err=%v; want true,nil", fold, err)
 	}
+}
+
+func TestCanonicalHostPathAndPaths(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDir := filepath.Join(base, "Real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "Link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := canonicalHostPath(filepath.Join(link, "new")); got != filepath.Join(realDir, "new") {
+		t.Errorf("canonicalHostPath = %q, want %q", got, filepath.Join(realDir, "new"))
+	}
+	p := canonicalPaths(paths.Paths{
+		Home: link, ConfigHome: filepath.Join(link, ".config"), DataHome: filepath.Join(link, ".local", "share"),
+		XDGRuntime: filepath.Join(link, "run"), ConfigDir: filepath.Join(link, "cfg"),
+		DataDir: filepath.Join(link, "data"), RuntimeDir: filepath.Join(link, "rt"),
+	})
+	want := paths.Paths{
+		// Home stays the raw $HOME spelling: it is the guest home path.
+		Home: link, ConfigHome: filepath.Join(realDir, ".config"), DataHome: filepath.Join(realDir, ".local", "share"),
+		XDGRuntime: filepath.Join(realDir, "run"), ConfigDir: filepath.Join(realDir, "cfg"),
+		DataDir: filepath.Join(realDir, "data"), RuntimeDir: filepath.Join(realDir, "rt"),
+	}
+	if diff := cmp.Diff(want, p); diff != "" {
+		t.Errorf("canonicalPaths (-want +got):\n%s", diff)
+	}
+}
+
+// A symlinked $HOME keeps the raw spelling as the guest home volume
+// destination and session HOME, while host safety checks use its resolved
+// path and the policy hash is unaffected by host-side canonicalization.
+func TestSymlinkedHomeKeepsRawGuestDestination(t *testing.T) {
+	// On macOS $TMPDIR is a protected path; create the fixture under the
+	// host's real $HOME when possible, falling back to t.TempDir elsewhere.
+	var base string
+	if home := os.Getenv("HOME"); filepath.IsAbs(home) {
+		if dir, err := os.MkdirTemp(home, ".asb-symhome-"); err == nil {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			if base, err = filepath.EvalSymlinks(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if base == "" {
+		var err error
+		if base, err = filepath.EvalSymlinks(t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realHome := filepath.Join(base, "real-home")
+	linkHome := filepath.Join(base, "home-link")
+	projectRoot := filepath.Join(realHome, "src", "proj")
+	xdg := filepath.Join(base, "run")
+	for _, d := range []string{
+		realHome, filepath.Join(realHome, ".ssh"), filepath.Join(realHome, "data"),
+		projectRoot, filepath.Join(projectRoot, ".git"), xdg,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realHome, linkHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, "data", "kind.yaml"), []byte("kind\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realHome, ".ssh", "id"), []byte("key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", linkHome)
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	t.Setenv("AGENT_SANDBOX_CONFIG_DIR", filepath.Join(base, "cfg"))
+	t.Setenv("AGENT_SANDBOX_DATA_DIR", filepath.Join(base, "data"))
+	// The project lives under the resolved real home: resolve succeeds and
+	// keeps the project at its real host path while the guest home volume is
+	// mounted at the raw $HOME spelling.
+	t.Chdir(projectRoot)
+	e, err := resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.paths.Home != linkHome {
+		t.Errorf("resolved Home = %q, want raw %q", e.paths.Home, linkHome)
+	}
+	if e.proj.Root != projectRoot {
+		t.Errorf("resolved project root = %q, want real path %q", e.proj.Root, projectRoot)
+	}
+	if e.configEnv().Home != linkHome {
+		t.Errorf("configEnv Home = %q, want raw %q", e.configEnv().Home, linkHome)
+	}
+
+	planFor := func(home string) mounts.Plan {
+		plan, err := mounts.Build(mounts.Input{
+			Root: projectRoot, ID: e.proj.ID, Home: home,
+			Binary: filepath.Join(base, "bin", "agent-sandbox"),
+			Config: config.Defaults(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plan
+	}
+	// canonicalPaths must not resolve Home: the policy hash built from the
+	// canonicalized Paths is identical to one built from raw host paths, so
+	// host-side path canonicalization never changes the config hash.
+	rawPaths := paths.Paths{
+		Home: linkHome, ConfigHome: filepath.Join(linkHome, ".config"),
+		DataHome:   filepath.Join(linkHome, ".local", "share"),
+		XDGRuntime: xdg, ConfigDir: filepath.Join(linkHome, "cfg"),
+		DataDir: filepath.Join(linkHome, "data"), RuntimeDir: filepath.Join(xdg, "agent-sandbox"),
+	}
+	canonicalized := canonicalPaths(rawPaths)
+	if canonicalized.Home != linkHome {
+		t.Errorf("canonicalPaths changed Home to %q, want raw %q", canonicalized.Home, linkHome)
+	}
+	rawPlan, canonPlan := planFor(rawPaths.Home), planFor(canonicalized.Home)
+	var homeDst []string
+	var projectMount *mounts.Mount
+	for i := range rawPlan.Mounts {
+		m := &rawPlan.Mounts[i]
+		if m.Volume && m.Dst != "/cache" && !strings.HasPrefix(m.Dst, "/cache/") {
+			homeDst = append(homeDst, m.Dst)
+		}
+		if !m.Volume && !m.HostVolume && m.Src == projectRoot && m.Dst == projectRoot {
+			projectMount = m
+		}
+	}
+	if !slices.Contains(homeDst, linkHome) || slices.Contains(homeDst, realHome) {
+		t.Errorf("home volume mount destinations = %q, want raw %q and not %q", homeDst, linkHome, realHome)
+	}
+	// Documented geometry: the home volume mounts at the raw $HOME link
+	// spelling, while the project stays mounted at its real host path (it is
+	// not lexically nested under the raw guest $HOME).
+	if projectMount == nil {
+		t.Fatalf("plan lacks project mount at real path %s: %+v", projectRoot, rawPlan.Mounts)
+	}
+	if strings.HasPrefix(projectRoot+"/", filepath.Clean(linkHome)+"/") {
+		t.Errorf("project root %s is unexpectedly under raw guest home %s", projectRoot, linkHome)
+	}
+	hash := func(p mounts.Plan) string {
+		return sandbox.ConfigHash(sandbox.RunInput{Container: "asb-x-default", Mounts: p.Mounts, Image: "img"})
+	}
+	if got, want := hash(canonPlan), hash(rawPlan); got != want {
+		t.Errorf("config hash changed by host-side canonicalization: %q != %q", got, want)
+	}
+	if got, want := hash(planFor(e.paths.Home)), hash(rawPlan); got != want {
+		t.Errorf("resolved env config hash differs from raw HOME plan: %q != %q", got, want)
+	}
+
+	// Config validation expands ~ against the raw guest HOME but resolves
+	// host sources and protected-path checks through the symlink.
+	env := e.configEnv()
+	env.ConfigHome = filepath.Join(realHome, ".config")
+	env.DataHome = filepath.Join(realHome, ".local", "share")
+	env.DataDir = filepath.Join(realHome, ".local", "share", "agent-sandbox")
+	env.ProjectRoot = projectRoot
+	global := filepath.Join(base, "global.toml")
+	if err := os.WriteFile(global, []byte(`mounts = [{ src = "~/data/kind.yaml", dst = "~/.kube/config", ro = true }]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(global, "", env)
+	if err != nil {
+		t.Fatalf("config with symlinked HOME: %v", err)
+	}
+	if len(cfg.Mounts) != 1 || cfg.Mounts[0].Src != filepath.Join(realHome, "data", "kind.yaml") ||
+		cfg.Mounts[0].Dst != filepath.Join(linkHome, ".kube", "config") {
+		t.Errorf("resolved mount = %+v, want host source under %s and guest destination under %s", cfg.Mounts, realHome, linkHome)
+	}
+	if err := os.WriteFile(global, []byte(`mounts = [{ src = "~/.ssh", dst = "/x", ro = true }]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.Load(global, "", env); err == nil || !strings.Contains(err.Error(), "protected") {
+		t.Errorf("symlinked HOME .ssh mount = %v, want protected refusal", err)
+	}
+
+	// A project at the resolved home is refused even though $HOME is a
+	// symlink spelling.
+	if err := os.Mkdir(filepath.Join(realHome, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(realHome)
+	if _, err := resolve(); err == nil || !strings.Contains(err.Error(), "$HOME") {
+		t.Errorf("resolve at resolved home = %v, want $HOME refusal", err)
+	}
+}
+
+func TestLiveBinaryHashes(t *testing.T) {
+	h1 := strings.Repeat("1", 64)
+	h2 := strings.Repeat("2", 64)
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		if args[0] == "ps" {
+			return podmantest.Result{Out: `[
+				{"Id":"a","Labels":{"` + labels.Binary + `":"` + h1 + `"}},
+				{"Id":"b","Labels":{}},
+				{"Id":"c","Labels":{"` + labels.Binary + `":"` + h2 + `"}}
+			]`}
+		}
+		return podmantest.Result{}
+	}}
+	e := &env{pm: podman.Client{R: f}}
+	got, ok := liveBinaryHashes(context.Background(), e.pm)
+	if !ok || !slices.Equal(got, []string{h1, h2}) {
+		t.Errorf("liveBinaryHashes = %q, %v", got, ok)
+	}
+	f.Handler = func(args []string) podmantest.Result { return podmantest.Result{Err: context.Canceled} }
+	if got, ok := liveBinaryHashes(context.Background(), e.pm); ok || got != nil {
+		t.Errorf("failed list = %q, %v; want nil, false", got, ok)
+	}
+}
+
+func TestStatPathRefusesSymlinkAndSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	dirlink := filepath.Join(dir, "dirlink")
+	if err := os.Symlink(dir, dirlink); err != nil {
+		t.Fatal(err)
+	}
+	if isDir, err := statPath(dir); err != nil || !isDir {
+		t.Errorf("statPath(dir) = %v, %v", isDir, err)
+	}
+	if isDir, err := statPath(file); err != nil || isDir {
+		t.Errorf("statPath(file) = %v, %v", isDir, err)
+	}
+	for _, p := range []string{link, dirlink} {
+		if _, err := statPath(p); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Errorf("statPath(%s) = %v, want symlink refusal", p, err)
+		}
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statPath(fifo); err == nil || !strings.Contains(err.Error(), "neither") {
+		t.Errorf("statPath(fifo) = %v, want special-file refusal", err)
+	}
+}
+
+func TestVerifyAppleMountSourcesRefusesSymlinkSwap(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(base, "src")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(src, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sources := []applecontainer.SourceCheck{{Mount: 0, Path: src, Type: applecontainer.SourceDirectory}}
+	if err := verifyAppleMountSources(sources); err != nil {
+		t.Fatalf("valid source: %v", err)
+	}
+	if err := os.RemoveAll(src); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(base, src); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(sources); err == nil || !strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "resolves") {
+		t.Errorf("swapped source = %v, want symlink/resolve refusal", err)
+	}
+}
+
+// Stage revalidates the source type Lower recorded, refusing a directory
+// swapped to a file (or back) instead of silently skipping nested-target
+// validation for the new type.
+func TestVerifyAppleMountSourcesRefusesTypeSwaps(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(base, "dir")
+	filePath := filepath.Join(base, "file")
+	if err := os.Mkdir(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asDir := []applecontainer.SourceCheck{{Mount: 0, Path: dirPath, Type: applecontainer.SourceDirectory}}
+	asFile := []applecontainer.SourceCheck{{Mount: 0, Path: filePath, Type: applecontainer.SourceFile}}
+	if err := verifyAppleMountSources(asDir); err != nil {
+		t.Fatalf("directory source: %v", err)
+	}
+	if err := verifyAppleMountSources(asFile); err != nil {
+		t.Fatalf("file source: %v", err)
+	}
+	// Directory -> regular file at the same path.
+	if err := os.RemoveAll(dirPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dirPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(asDir); err == nil || !strings.Contains(err.Error(), "changed type") ||
+		!strings.Contains(err.Error(), "directory -> file") {
+		t.Errorf("directory->file swap = %v, want type refusal", err)
+	}
+	// File -> directory at the same path.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(asFile); err == nil || !strings.Contains(err.Error(), "changed type") ||
+		!strings.Contains(err.Error(), "file -> directory") {
+		t.Errorf("file->directory swap = %v, want type refusal", err)
+	}
+}
+
+// Host volume directories may be created after Lower runs; Lower validates
+// their canonical volume-store path lexically, and Stage revalidates the
+// created directory with Resolve(src)==src and the recorded directory type,
+// following neither symlinks nor non-directory swaps.
+func TestAppleStageRevalidatesHostVolumeSource(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(base, "data")
+	projectRoot := filepath.Join(base, "proj")
+	homeDir := filepath.Join(dataDir, "volumes", "proj-1", "home")
+	for _, d := range []string{dataDir, projectRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Defaults()
+	plan := mounts.Plan{Mounts: []mounts.Mount{
+		{Src: projectRoot, Dst: projectRoot},
+		{Src: homeDir, Dst: "/Users/u", HostVolume: true},
+	}}
+	in := applecontainer.Input{
+		Container: "asb-proj-1-default",
+		Resources: cfg.Resources,
+		Plan:      plan,
+		DataDir:   dataDir,
+		Stat: func(p string) (bool, error) {
+			if p == projectRoot {
+				return true, nil
+			}
+			t.Fatalf("unexpected Stat(%q)", p)
+			return false, nil
+		},
+		Resolve: filepath.EvalSymlinks,
+		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(projectRoot), "192.168.65.1", b)
+		},
+	}
+	lowered, _, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatalf("Lower before host volume exists: %v", err)
+	}
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(lowered.Sources); err != nil {
+		t.Fatalf("Stage valid host volume source: %v", err)
+	}
+	// Swap the host volume directory for a symlink after Lower/Stage's
+	// volume creation: Stage must refuse instead of following it.
+	outside := filepath.Join(base, "outside")
+	if err := os.Mkdir(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(homeDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, homeDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(lowered.Sources); err == nil ||
+		!strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "resolves") {
+		t.Errorf("host volume swapped to symlink = %v, want symlink/resolve refusal", err)
+	}
+	// Replace the symlink with a regular file (non-directory): the recorded
+	// SourceDirectory type must fail the type check.
+	if err := os.Remove(homeDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(homeDir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(lowered.Sources); err == nil || !strings.Contains(err.Error(), "changed type") {
+		t.Errorf("host volume swapped to file = %v, want changed-type refusal", err)
+	}
+}
+
+// verifyAppleMountTargets validates directory mount destinations nested under
+// a host directory mount: missing components are allowed, existing components
+// must be non-symlink directories, and file mounts are skipped.
+func TestVerifyAppleHomeMountTargets(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeHost := filepath.Join(base, "volume-home")
+	if err := os.MkdirAll(homeHost, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := filepath.Join(base, "host-src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcFile := filepath.Join(base, "host-file")
+	if err := os.WriteFile(srcFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	homeDst := "/Users/u"
+	plan := mounts.Plan{Mounts: []mounts.Mount{
+		{Src: homeHost, Dst: homeDst, HostVolume: true},
+		{Src: srcDir, Dst: homeDst + "/tools/bin"},
+		{Src: srcDir, Dst: homeDst + "/src/proj"},
+		{Src: srcFile, Dst: homeDst + "/.kube/config", RO: true},
+	}}
+	// Missing components are allowed, and existing real directories pass;
+	// file mounts are skipped (handled no-follow by _init) even under a
+	// symlink parent.
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err != nil {
+		t.Fatalf("missing components: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(homeHost, "tools", "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(homeHost, "src", "proj"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err != nil {
+		t.Fatalf("real directories: %v", err)
+	}
+	// A symlinked component (for example ~/tools -> /opt/agent-sandbox) is
+	// refused.
+	if err := os.RemoveAll(filepath.Join(homeHost, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/opt/agent-sandbox", filepath.Join(homeHost, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("symlinked component = %v, want symlink refusal", err)
+	}
+	// A regular file in place of a directory is refused too.
+	if err := os.Remove(filepath.Join(homeHost, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeHost, "tools"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("non-directory component = %v, want refusal", err)
+	}
+}
+
+// Nested-target validation uses the source types Lower recorded and Stage
+// validated: swapping a directory mount source to a file must not skip
+// validation of a nested destination target.
+func TestVerifyAppleMountTargetsUsesValidatedType(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(base, "data")
+	innerSrc := filepath.Join(base, "inner-src")
+	for _, d := range []string{data, innerSrc} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := mounts.Plan{Mounts: []mounts.Mount{
+		{Src: data, Dst: "/mnt/data"},
+		{Src: innerSrc, Dst: "/mnt/data/tools/bin"},
+	}}
+	sources := []applecontainer.SourceCheck{
+		{Mount: 0, Path: data, Type: applecontainer.SourceDirectory},
+		{Mount: 1, Path: innerSrc, Type: applecontainer.SourceDirectory},
+	}
+	if err := os.Remove(innerSrc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(innerSrc, []byte("swapped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/opt/agent-sandbox", filepath.Join(data, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, sources); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("nested target validation after source swap = %v, want symlink refusal", err)
+	}
+}
+
+// A config mount destination nested under another writable config directory
+// mount is validated against that outer host directory too: a session-planted
+// tools -> /opt/agent-sandbox symlink inside the outer mount is refused.
+func TestVerifyAppleMountTargetsRefusesNestedConfigSymlink(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(base, "data")
+	payload := filepath.Join(base, "payload")
+	for _, d := range []string{data, payload} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := mounts.Plan{Mounts: []mounts.Mount{
+		{Src: data, Dst: "/mnt/data"},
+		{Src: payload, Dst: "/mnt/data/tools/bin"},
+	}}
+	// Missing components are allowed.
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err != nil {
+		t.Fatalf("missing nested target: %v", err)
+	}
+	// A real non-symlink nested destination is accepted.
+	if err := os.MkdirAll(filepath.Join(data, "tools", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err != nil {
+		t.Fatalf("real nested target: %v", err)
+	}
+	// A symlinked component in the outer writable host directory is refused.
+	if err := os.RemoveAll(filepath.Join(data, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/opt/agent-sandbox", filepath.Join(data, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("symlinked nested component = %v, want symlink refusal", err)
+	}
+	// A regular file in place of a directory component is refused.
+	if err := os.Remove(filepath.Join(data, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "tools"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "not a directory") {
+		t.Errorf("non-directory nested component = %v, want refusal", err)
+	}
+	// A nested destination under a named volume cannot be inspected and is
+	// refused conservatively.
+	plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: "asb-p-home", Dst: "/home/u", Volume: true},
+		{Src: payload, Dst: "/home/u/tools/bin"},
+	}}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "named volume") {
+		t.Errorf("nested under named volume = %v, want refusal", err)
+	}
+}
+
+// A signal that arrived during startup still ends the run without a session.
+func TestRunSessionStartupCancelSkipsSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ran := false
+	code, err := runSession(ctx, func(context.Context) (int, error) {
+		ran = true
+		return 0, nil
+	}, func(context.Context) { ran = true })
+	if ran || code != 1 || err != context.Canceled {
+		t.Errorf("ran=%v code=%d err=%v; want the startup cancellation without a session", ran, code, err)
+	}
+}
+
+// Once the session starts, a cancellation of the run context does not reach
+// the post-session scan, which always runs after it on an uncancelled
+// context; the session itself may see the cancellation (its exec does not).
+func TestRunSessionAlwaysScansAfterSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	code, err := runSession(ctx, func(context.Context) (int, error) {
+		cancel() // a late cancellation must not leak into the scan
+		return 7, nil
+	}, func(sctx context.Context) {
+		if sctx.Err() != nil {
+			t.Error("post-scan context was cancelled")
+		}
+	})
+	if code != 7 || err != nil {
+		t.Errorf("code %d, err %v; want the session's 7", code, err)
+	}
+}
+
+// The scan runs even when the session returns an engine error: it is the
+// detection step, and its result does not change the session's outcome.
+func TestRunSessionScansAfterSessionError(t *testing.T) {
+	scanned := false
+	wantErr := errors.New("engine failed")
+	code, err := runSession(context.Background(), func(context.Context) (int, error) {
+		return 3, wantErr
+	}, func(context.Context) { scanned = true })
+	if !scanned || code != 3 || !errors.Is(err, wantErr) {
+		t.Errorf("scanned=%v code=%d err=%v; want the scan and the session's error", scanned, code, err)
+	}
+}
+
+// newSandbox wires the CLI signal hooks into the sandbox: OnSession marks the
+// session, OnRetry re-arms startup handling for the idle-race retry.
+func TestNewSandboxWiresSessionHooks(t *testing.T) {
+	var got []string
+	rs := &runState{o: RunOptions{
+		OnSession: func() { got = append(got, "session") },
+		OnRetry:   func() { got = append(got, "retry") },
+	}}
+	sb := (&env{}).newSandbox(rs)
+	if sb.OnSession == nil || sb.OnRetry == nil {
+		t.Fatal("session hooks not wired into the sandbox")
+	}
+	sb.OnSession()
+	sb.OnRetry()
+	if want := []string{"session", "retry"}; !slices.Equal(got, want) {
+		t.Errorf("hooks = %q, want %q", got, want)
+	}
+}
+
+// The post-session inspect is bounded: a wedged engine CLI returns on the
+// timeout instead of hanging the scan.
+func TestMountDestinationsBounded(t *testing.T) {
+	// The outer deadline makes the test fail (not hang) if the bound is
+	// removed: the call would then return only when this context expires.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := mountDestinationsBounded(ctx, blockingMountLister{}, "c", 50*time.Millisecond); err == nil {
+		t.Fatal("blocking inspect returned no error")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("inspect returned after %v, want the 50ms bound", d)
+	}
+}
+
+type blockingMountLister struct{}
+
+func (blockingMountLister) MountDestinations(ctx context.Context, _ string) ([]string, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A destination covered by two mounts of the same depth is ambiguous, so it is
+// refused instead of mounted under an arbitrary one.
+func TestVerifyAppleMountTargetsRefusesAmbiguousCover(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, inner := filepath.Join(base, "a"), filepath.Join(base, "b"), filepath.Join(base, "inner")
+	for _, d := range []string{a, b, inner} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := mounts.Plan{Mounts: []mounts.Mount{
+		{Src: a, Dst: "/mnt/data"},
+		{Src: b, Dst: "/mnt/data"},
+		{Src: inner, Dst: "/mnt/data/x"},
+	}}
+	if err := verifyAppleMountTargets(plan, testSourceChecks(t, plan)); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("ambiguous cover = %v, want refusal", err)
+	}
+}
+
+// A session that never ran leaves nothing to scan for; the error is kept.
+func TestRunSessionSkipsScanWhenSessionDidNotStart(t *testing.T) {
+	scanned := false
+	code, err := runSession(context.Background(), func(context.Context) (int, error) {
+		return 1, fmt.Errorf("%w: %w", sandbox.ErrSessionNotStarted, context.Canceled)
+	}, func(context.Context) { scanned = true })
+	if scanned || code != 1 || !errors.Is(err, sandbox.ErrSessionNotStarted) {
+		t.Errorf("scanned=%v code=%d err=%v; want no scan and the session error", scanned, code, err)
+	}
+}
+
+// A handled signal (context cancellation) ends the wait for the sandbox lock
+// instead of blocking until the concurrent start finishes.
+func TestWithSandboxLockHonoursContext(t *testing.T) {
+	rt := t.TempDir()
+	e := &env{paths: paths.Paths{RuntimeDir: rt}}
+	rs := &runState{container: "asb-x-default"}
+	unlock, err := flock.Lock(filepath.Join(rt, rs.container+".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	started := false
+	done := make(chan error, 1)
+	go func() {
+		done <- e.withSandboxLock(ctx, rs, func() error { started = true; return nil })
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("err = %v, want the cancellation", err)
+		}
+		if started {
+			t.Error("start ran after cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("withSandboxLock did not return after cancellation")
+	}
+}
+
+// testSourceChecks records each non-volume mount's current host type, as
+// Lower would have recorded it for the plan.
+func testSourceChecks(t *testing.T, plan mounts.Plan) []applecontainer.SourceCheck {
+	t.Helper()
+	var out []applecontainer.SourceCheck
+	for i, m := range plan.Mounts {
+		if m.Volume {
+			continue
+		}
+		fi, err := os.Lstat(m.Src)
+		if err != nil {
+			t.Fatalf("lstat %s: %v", m.Src, err)
+		}
+		typ := applecontainer.SourceFile
+		if fi.IsDir() {
+			typ = applecontainer.SourceDirectory
+		}
+		out = append(out, applecontainer.SourceCheck{Mount: i, Path: m.Src, Type: typ})
+	}
+	return out
 }

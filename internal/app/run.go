@@ -5,13 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"golang.org/x/term"
 
+	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
@@ -26,16 +29,119 @@ import (
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/scan"
 	"k8c.io/agent-sandbox/internal/selfbin"
+	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
 )
 
-// hostGitDirs is hostgit.GitDirs, injectable in tests to assert the project's
-// git directories are resolved once for the case gate.
-var hostGitDirs = hostgit.GitDirs
+// runState is the shared input and output of the host-specific run
+// construction in buildRun (host_darwin.go / host_other.go).
+type runState struct {
+	ctx       context.Context
+	o         RunOptions
+	cfg       config.Config
+	plan      mounts.Plan
+	proj      project.Project
+	im        images
+	container string
+	envFile   string
+	dataDir   string
+	uid, gid  int
+	hostAddrs []netip.Prefix
+	binHash   string
+	command   []string
+	tty       bool
+	// networkCreated is set by buildRun (Apple) when this start created the
+	// sandbox network, or may have (an ambiguous create error); a failed
+	// start then removes it under the sandbox lock (withSandboxLock).
+	networkCreated bool
 
-// postScanLockTimeout bounds the wait for the project state lock: the wrapper
-// ignores signals while the scan runs, so it must not block forever.
-const postScanLockTimeout = 15 * time.Second
+	runArgv       []string
+	cfgHash       string
+	guestOverlaid []string
+	stage         func() error
+}
+
+// defaultNetworkCleanupTimeout bounds a failed start's network cleanup
+// (container listing and network removal), which runs on a non-cancelled
+// context so a cancelled start still cleans up. env.networkCleanupTimeout
+// overrides it in tests.
+const defaultNetworkCleanupTimeout = 15 * time.Second
+
+// postScanInspectTimeout bounds the post-session engine inspect and
+// postScanLockTimeout the wait for the project state lock: the wrapper ignores
+// signals while the scan runs, so neither may block forever. On timeout the
+// scan falls back to this run's mount plan, or reports findings without
+// updating the baseline.
+const (
+	postScanInspectTimeout = 15 * time.Second
+	postScanLockTimeout    = 15 * time.Second
+)
+
+// mountDestinationsLister is the part of the engine the post-session scan
+// needs, so the bound is testable without a full engine.
+type mountDestinationsLister interface {
+	MountDestinations(ctx context.Context, container string) ([]string, error)
+}
+
+// mountDestinationsBounded inspects the container's mount destinations,
+// bounded so a wedged engine CLI cannot hang the post-session scan (which
+// runs after the wrapper stopped letting signals kill it): on timeout the
+// caller falls back to the plan's mounts.
+func mountDestinationsBounded(ctx context.Context, pm mountDestinationsLister, container string, timeout time.Duration) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return pm.MountDestinations(ctx, container)
+}
+
+// sandboxLockPath is the per-sandbox lock Sandbox.ensure takes.
+func (e *env) sandboxLockPath(container string) string {
+	return filepath.Join(e.paths.RuntimeDir, container+".lock")
+}
+
+// withSandboxLock runs start (buildRun, which ensures the Apple sandbox
+// network, and the container start) holding the sandbox lock, the one
+// Sandbox.ensure takes; start must use Sandbox.EnsureHeld. If start fails,
+// a network this start created (rs.networkCreated) is removed under the same
+// hold, only when no container of the sandbox remains.
+func (e *env) withSandboxLock(ctx context.Context, rs *runState, start func() error) error {
+	unlock, err := flock.LockContext(ctx, e.sandboxLockPath(rs.container))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := start(); err != nil {
+		e.removeSandboxNetworkLocked(ctx, rs.proj, rs.o.Name, rs.container, rs.networkCreated)
+		return err
+	}
+	return nil
+}
+
+// removeSandboxNetworkLocked removes a sandbox's Apple network after a failed
+// start only when this invocation created it (or may have: an ambiguous
+// create error) and no container of that project/sandbox remains. The caller
+// holds the sandbox lock (withSandboxLock).
+func (e *env) removeSandboxNetworkLocked(ctx context.Context, proj project.Project, sandboxName, container string, created bool) {
+	if !created {
+		return
+	}
+	timeout := e.networkCleanupTimeout
+	if timeout <= 0 {
+		timeout = defaultNetworkCleanupTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	cs, err := e.pm.ListContainers(ctx, labels.Lookup(proj.ID, sandboxName))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: removing the sandbox network: listing containers: %v\n", err)
+		return
+	}
+	if len(cs) > 0 {
+		return
+	}
+	if rmErr := e.pm.NetworkRemove(ctx, container, labels.Network(proj, sandboxName)); rmErr != nil {
+		fmt.Fprintf(os.Stderr, "agent-sandbox: removing the sandbox network: %v\n", rmErr)
+	}
+}
 
 // RunOptions are the main command's arguments.
 type RunOptions struct {
@@ -45,14 +151,18 @@ type RunOptions struct {
 	GC      bool     // worktree mode: git gc on the host before starting
 	Replace bool     // replace a running sandbox that does not match
 	Git     string   // overrides the config's git mode for this run; "" means the config's
+	// OnSession, if set, is called just before the session's exec, and
+	// OnRetry when the idle-race retry resumes startup. The CLI uses them to
+	// stop treating SIGINT/SIGTERM as fatal while the session runs and to
+	// re-arm that for the retry, so the wrapper survives the session to run
+	// the post-session scan (spec 4.2, 7).
+	OnSession func()
+	OnRetry   func()
 }
 
 // Run is the main entry: trust, ensure images, ensure running, exec. It
 // returns the session's exit code.
 func Run(ctx context.Context, o RunOptions) (int, error) {
-	if err := checkRunSupported(); err != nil {
-		return 1, err
-	}
 	if err := project.ValidateName(o.Name); err != nil {
 		return 1, err
 	}
@@ -91,7 +201,10 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		}
 		cfg.Git = o.Git
 	}
-	gitDir, caseDirs, err := projectGitDirs(proj.Root)
+	if err := checkGitModeSupported(cfg.Git); err != nil {
+		return 1, err
+	}
+	gitDir, caseDirs, err := e.projectGitDirs(proj.Root)
 	if err != nil {
 		return 1, err
 	}
@@ -116,11 +229,11 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 
 	// The mounted tree and its checked deny-list, and the run input built
 	// from them. They are computed here, to compare with a running sandbox,
-	// and again by sb.Replan right before podman run, once no container of
-	// this sandbox runs: the agent of a replaced sandbox could otherwise race
-	// these Lstat checks (spec 2.4). Except when it creates a fresh
-	// worktree, this first pass must not create host files: its checks can
-	// run while an old (or reused) sandbox's agent is still active.
+	// and again by sb.Replan right before the container starts, once no
+	// container of this sandbox runs: the agent of a replaced sandbox could
+	// otherwise race these Lstat checks (spec 2.4). Except when it creates a
+	// fresh worktree, this first pass must not create host files: its checks
+	// can run while an old (or reused) sandbox's agent is still active.
 	gcDone := !o.GC || cfg.Git != "worktree"
 	if o.GC && cfg.Git == "worktree" {
 		if err := e.refuseGCWhileRunning(ctx); err != nil {
@@ -166,9 +279,28 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	binPath, binHash, err := selfbin.StageForHost(exe, p.DataDir)
+	// On macOS, serialize selfbin staging/pruning with container creation so
+	// another invocation cannot prune a staged directory this start is about
+	// to reference in `container run`. Released before Exec.
+	releaseBinStage, err := e.lockBinStage(ctx)
+	if err != nil {
+		return 1, err
+	}
+	binStageHeld := true
+	defer func() {
+		if binStageHeld {
+			releaseBinStage()
+		}
+	}()
+	binPath, binHash, err := selfbin.StageForHost(exe, p.DataDir, e.stageBinaryOptions(ctx)...)
 	if err != nil {
 		return 1, fmt.Errorf("staging the agent-sandbox binary: %w", err)
+	}
+	var hostVolumeDir func(projectID, suffix string) (string, error)
+	if volumesRoot := e.volumesDir(p.DataDir); volumesRoot != "" {
+		hostVolumeDir = func(projectID, suffix string) (string, error) {
+			return volstore.VolumeDir(volumesRoot, projectID, suffix)
+		}
 	}
 
 	// The host's own addresses, blocked inside the sandbox (spec 4.4): pasta
@@ -183,27 +315,27 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		envFile = p.SecretsFile()
 	}
 	var plan mounts.Plan
-	var runIn sandbox.RunInput
-	assemble := func() error {
+	assemblePlan := func() error {
 		var err error
-		plan, err = mounts.Build(mounts.Input{Root: t.tree, Deny: t.denyPresent, Worktree: t.gitMount, ID: proj.ID, Home: p.Home, Binary: binPath, Config: cfg})
-		if err != nil {
-			return err
-		}
-		runIn = sandbox.RunInput{
-			Container: container,
-			Labels:    labels.Container(proj, o.Name, cfg.Git, im.imageID, binHash),
-			Hostname:  project.Hostname(proj.Root),
-			Resources: cfg.Resources,
-			Mounts:    plan.Mounts,
-			EnvFile:   envFile,
-			Image:     im.tag,
-			Command:   sandbox.InitCommand(cfg, os.Getuid(), hostAddrs),
-		}
-		return nil
+		plan, err = mounts.Build(mounts.Input{Root: t.tree, Deny: t.denyPresent, Worktree: t.gitMount, ID: proj.ID, Home: p.Home, Binary: binPath, Config: cfg, HostVolumeDir: hostVolumeDir})
+		return err
 	}
-	if err := assemble(); err != nil {
+	if err := assemblePlan(); err != nil {
 		return 1, err
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	command := o.Cmd
+	if len(command) == 0 {
+		command = cfg.Command
+	}
+	if len(command) == 0 {
+		command = []string{"bash", "-l"}
+	}
+	rs := &runState{
+		ctx: ctx, o: o, cfg: cfg, plan: plan, proj: proj, im: im,
+		container: container, envFile: envFile, dataDir: p.DataDir,
+		uid: uid, gid: gid, hostAddrs: hostAddrs, binHash: binHash,
+		command: command, tty: term.IsTerminal(int(os.Stdin.Fd())),
 	}
 	replan := func(ctx context.Context) ([]string, string, error) {
 		pass := o
@@ -222,80 +354,95 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			gcDone = true
 		}
 		t = checked
-		if err := assemble(); err != nil {
+		if err := assemblePlan(); err != nil {
 			return nil, "", err
 		}
-		return sandbox.RunArgs(runIn), sandbox.ConfigHash(runIn), nil
+		rs.plan = plan
+		if err := e.buildRun(rs); err != nil {
+			return nil, "", err
+		}
+		return rs.runArgv, rs.cfgHash, nil
 	}
-
-	sb := &sandbox.Sandbox{
-		Engine:       e.pm,
-		Stdio:        engine.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr},
-		Log:          os.Stderr,
-		Container:    container,
-		Lookup:       labels.Lookup(proj.ID, o.Name),
-		RunArgv:      sandbox.RunArgs(runIn),
-		LockDir:      p.RuntimeDir,
-		PruneLock:    p.PruneLock(),
-		ProjectLock:  filepath.Join(p.RuntimeDir, "project-"+proj.ID+".lock"),
-		Volumes:      plan.Volumes,
-		VolumeLabels: labels.Volume(proj),
-		VolumeImage:  im.base,
-		UID:          os.Getuid(),
-		GID:          os.Getgid(),
-		SeedDir:      p.HomeSeedDir(),
-		TmpDir:       p.RuntimeDir,
-		ImageID:      im.imageID,
-		BinaryHash:   binHash,
-		GitMode:      cfg.Git,
-		GitOverride:  o.Git != "",
-		ConfigHash:   sandbox.ConfigHash(runIn),
-		Replace:      o.Replace,
-		Replan:       replan,
-	}
-	if err := sb.Ensure(ctx); err != nil {
+	sb, err := e.ensureSandbox(ctx, rs, replan)
+	if err != nil {
 		return 1, err
 	}
+	releaseBinStage()
+	binStageHeld = false
 	releasePrune()
 	if o.GC && !gcDone {
 		return 1, fmt.Errorf("refusing --gc: sandbox %s is already running; stop it first", container)
 	}
+	execArgv := e.buildExecArgv(rs, plan, t.tree, t.gitEnv)
+	return runSession(ctx, func(ctx context.Context) (int, error) {
+		return sb.Exec(ctx, execArgv)
+	}, func(ctx context.Context) {
+		e.postScan(ctx, container, caseScan{
+			in: scan.Input{
+				Root:            t.tree,
+				RootHadGit:      proj.HasGit,
+				GitDir:          t.gitDir,
+				Deny:            t.deny,
+				CaseInsensitive: caseFold,
+			},
+			guestOverlaid: rs.guestOverlaid,
+			plan:          plan,
+			statePath:     statePath,
+			baselinePath:  baselinePath,
+			baseline:      baseline,
+		})
+	})
+}
 
-	// After Ensure: Replan may have rebuilt the plan.
-	command := o.Cmd
-	if len(command) == 0 {
-		command = cfg.Command
+// runSession runs the session and then the post-session scan (spec 7). A
+// signal that arrived during startup still ends it with ctx.Err() before the
+// session starts. The scan runs on a context without cancellation whatever
+// the session returned, so detection is never skipped; the session's own exec
+// is uncancellable too (Sandbox.Exec), so a signal during it cannot stop the
+// wrapper.
+func runSession(ctx context.Context, session func(context.Context) (int, error), postScan func(context.Context)) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 1, err
 	}
-	if len(command) == 0 {
-		command = []string{"bash", "-l"}
+	code, err := session(ctx)
+	// The scan runs after any session attempt that ran the command (even a
+	// failed one), but not when nothing ran: there is nothing to detect.
+	if !errors.Is(err, sandbox.ErrSessionNotStarted) {
+		postScan(context.WithoutCancel(ctx))
 	}
-	execArgv := sandbox.ExecArgs(sandbox.ExecInput{
-		Container: container,
-		UID:       os.Getuid(),
-		GID:       os.Getgid(),
-		Workdir:   workdir(e.cwd, proj.Root, t.tree),
-		TTY:       term.IsTerminal(int(os.Stdin.Fd())),
-		Env:       sandbox.SessionEnv(cfg.Env, sessionEnv(cfg, plan, t.gitEnv)),
-		Cmd:       command,
-	})
-	code, err := sb.Exec(ctx, execArgv)
-	if err != nil {
-		return code, err
+	return code, err
+}
+
+// newSandbox is the sandbox Run starts and execs in, from the built run.
+func (e *env) newSandbox(rs *runState) *sandbox.Sandbox {
+	p := e.paths
+	return &sandbox.Sandbox{
+		Engine:       e.pm,
+		Stdio:        engine.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr},
+		Log:          os.Stderr,
+		Container:    rs.container,
+		DataDir:      p.DataDir,
+		Lookup:       labels.Lookup(rs.proj.ID, rs.o.Name),
+		RunArgv:      rs.runArgv,
+		LockDir:      p.RuntimeDir,
+		PruneLock:    p.PruneLock(),
+		Volumes:      rs.plan.Volumes,
+		VolumeLabels: labels.Volume(rs.proj),
+		VolumeImage:  rs.im.base,
+		UID:          rs.uid,
+		GID:          rs.gid,
+		SeedDir:      p.HomeSeedDir(),
+		TmpDir:       p.RuntimeDir,
+		ImageID:      rs.im.imageID,
+		BinaryHash:   rs.binHash,
+		GitMode:      rs.cfg.Git,
+		GitOverride:  rs.o.Git != "",
+		ConfigHash:   rs.cfgHash,
+		Replace:      rs.o.Replace,
+		Stage:        rs.stage,
+		OnSession:    rs.o.OnSession,
+		OnRetry:      rs.o.OnRetry,
 	}
-	e.postScan(ctx, container, caseScan{
-		in: scan.Input{
-			Root:            t.tree,
-			RootHadGit:      proj.HasGit,
-			GitDir:          t.gitDir,
-			Deny:            t.deny,
-			CaseInsensitive: caseFold,
-		},
-		plan:         plan,
-		statePath:    statePath,
-		baselinePath: baselinePath,
-		baseline:     baseline,
-	})
-	return code, nil
 }
 
 // checkedTree is the mounted tree, the project root or the sandbox's
@@ -434,11 +581,12 @@ func gitIncludes(rels []string, tree string, deny []string, prepare bool) ([]str
 // caseScan bundles the per-tree scan state and baseline update that postScan
 // needs after a session.
 type caseScan struct {
-	in           scan.Input
-	plan         mounts.Plan
-	statePath    string
-	baselinePath string
-	baseline     *scan.Baseline
+	in            scan.Input
+	guestOverlaid []string
+	plan          mounts.Plan
+	statePath     string
+	baselinePath  string
+	baseline      *scan.Baseline
 }
 
 // initBaseline loads the tree's protected-file baseline under the per-project
@@ -492,13 +640,16 @@ func (e *env) initBaseline(ctx context.Context, statePath, baselinePath, tree st
 // under the per-project state lock, serialized with every other session.
 func (e *env) postScan(ctx context.Context, container string, cs caseScan) {
 	overlaid := map[string]bool{}
-	dsts, err := e.pm.MountDestinations(ctx, container)
-	if err != nil { // the sandbox is gone; fall back to this run's plan
+	dsts, err := mountDestinationsBounded(ctx, e.pm, container, postScanInspectTimeout)
+	if err != nil { // the sandbox is gone or the inspect timed out; fall back to this run's plan
 		for _, m := range cs.plan.Mounts {
 			dsts = append(dsts, m.Dst)
 		}
 	}
 	for _, d := range dsts {
+		overlaid[d] = true
+	}
+	for _, d := range cs.guestOverlaid {
 		overlaid[d] = true
 	}
 	in := cs.in
@@ -604,8 +755,12 @@ func (e *env) postScan(ctx context.Context, container string, cs caseScan) {
 // git dir alongside the case-gate directories derived from the same lookup,
 // so a concurrent .git change cannot make the case gate and mount/scan use
 // different git dirs.
-func projectGitDirs(root string) (string, []string, error) {
-	gitDir, _, ok, err := hostGitDirs(root)
+func (e *env) projectGitDirs(root string) (string, []string, error) {
+	lookup := e.gitDirs
+	if lookup == nil {
+		lookup = hostgit.GitDirs
+	}
+	gitDir, _, ok, err := lookup(root)
 	if err != nil {
 		return "", nil, err
 	}
@@ -725,4 +880,126 @@ func sessionEnv(cfg config.Config, plan mounts.Plan, gitEnv []string) []string {
 		env = append(env, sandbox.ProxyEnv(initd.ProxyAddr)...)
 	}
 	return env
+}
+
+// verifyAppleMountSources revalidates every host mount source immediately
+// before an Apple container start, after volumes have been prepared, so a
+// path swapped to a symlink, removed, or changed between directory and file
+// since lowering is refused using the type Lower recorded.
+func verifyAppleMountSources(sources []applecontainer.SourceCheck) error {
+	for _, s := range sources {
+		if err := applecontainer.CheckSourceResolved(s.Path, filepath.EvalSymlinks); err != nil {
+			return err
+		}
+		isDir, err := statPath(s.Path)
+		if err != nil {
+			return err
+		}
+		wantDir := s.Type == applecontainer.SourceDirectory
+		if isDir != wantDir {
+			want, got := "file", "file"
+			if wantDir {
+				want = "directory"
+			}
+			if isDir {
+				got = "directory"
+			}
+			return fmt.Errorf("mount source %s changed type since lowering (%s -> %s); refusing to mount it", s.Path, want, got)
+		}
+	}
+	return nil
+}
+
+// liveBinaryHashes returns the binary labels of all existing containers.
+// listOK is false when the container list could not be read; callers then
+// skip pruning staged binaries rather than risking a live directory.
+func liveBinaryHashes(ctx context.Context, pm engine.Engine) (hashes []string, listOK bool) {
+	cs, err := pm.ListContainers(ctx, nil)
+	if err != nil {
+		return nil, false
+	}
+	for _, c := range cs {
+		if h := c.Labels[labels.Binary]; h != "" {
+			hashes = append(hashes, h)
+		}
+	}
+	return hashes, true
+}
+
+// verifyAppleMountTargets validates every host directory bind whose guest
+// destination lies inside another host-directory bind (the persistent home
+// volume, cache volumes, or any configured host directory mount), walking the
+// relative destination components in the covering mount's host directory
+// with no-follow descriptors. A session controls any writable covering
+// directory and could otherwise plant a symlink (for example
+// ~/tools -> /opt/agent-sandbox or /host/data/tools -> /opt/agent-sandbox)
+// that makes Apple's runtime resolve a nested bind target over a reserved
+// guest path before _init runs. Missing components are allowed (the runtime
+// creates them); existing components must be non-symlink directories. File
+// mounts are skipped: they are staged or created no-follow by _init.
+func verifyAppleMountTargets(plan mounts.Plan, sources []applecontainer.SourceCheck) error {
+	byMount := make(map[int]applecontainer.SourceCheck, len(sources))
+	for _, s := range sources {
+		byMount[s.Mount] = s
+	}
+	for i, m := range plan.Mounts {
+		if m.Volume || m.Dst == mounts.BinaryPath {
+			continue
+		}
+		sc, ok := byMount[i]
+		if !ok || sc.Path != m.Src {
+			return fmt.Errorf("mount source %s has no validated source type; refusing to mount it", m.Src)
+		}
+		if sc.Type != applecontainer.SourceDirectory {
+			continue // file mounts are staged or created no-follow by _init
+		}
+		best, tie := mounts.DeepestCover(plan.Mounts, m.Dst, i, false)
+		if tie >= 0 {
+			return fmt.Errorf("mount destination %s is covered by ambiguous mounts %s and %s; refusing to mount there", m.Dst, plan.Mounts[best].Dst, plan.Mounts[tie].Dst)
+		}
+		if best < 0 {
+			continue
+		}
+		o := plan.Mounts[best]
+		if o.Volume {
+			return fmt.Errorf("mount destination %s is nested under named volume %s, whose contents cannot be validated; refusing to mount there", m.Dst, o.Dst)
+		}
+		osc, ok := byMount[best]
+		if !ok || osc.Path != o.Src {
+			return fmt.Errorf("covering mount source %s has no validated source type; refusing to mount it", o.Src)
+		}
+		if osc.Type != applecontainer.SourceDirectory {
+			return fmt.Errorf("mount destination %s is nested under non-directory mount %s; refusing to mount there", m.Dst, o.Dst)
+		}
+		rel, err := filepath.Rel(o.Dst, m.Dst)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		if err := hostfs.CheckMountTarget(o.Src, rel); err != nil {
+			return fmt.Errorf("mount destination %s: %w", m.Dst, err)
+		}
+	}
+	return nil
+}
+
+// statPath reports whether path is a directory, for the Apple lowering.
+// It uses Lstat and refuses symlinks and special files: config validation
+// stored each mount source as a resolved real path, so a symlink here means
+// the path changed after validation.
+func statPath(path string) (bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%s is a symlink; refusing to mount it", path)
+	}
+	switch {
+	case fi.IsDir():
+		return true, nil
+	case fi.Mode().IsRegular():
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s is neither a directory nor a regular file", path)
+	}
 }

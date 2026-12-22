@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,11 +21,21 @@ import (
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
+	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/paths"
+	"k8c.io/agent-sandbox/internal/podman"
+	"k8c.io/agent-sandbox/internal/podman/podmantest"
 	"k8c.io/agent-sandbox/internal/project"
 )
+
+func networkCleanupEnv(t *testing.T, f *applecontainertest.Fake) *env {
+	return &env{
+		paths: paths.Paths{RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+}
 
 func TestFormatUptime(t *testing.T) {
 	for d, want := range map[time.Duration]string{
@@ -511,6 +524,282 @@ func TestStopContainerFailureCleansStagedAndKeepsNetwork(t *testing.T) {
 	}
 }
 
+func TestFailedStartNetworkCleanupSkipsWhenSandboxContainerExists(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[0] {
+		case "list":
+			return applecontainertest.Result{Out: `[{"id":"c1","configuration":{"labels":{"` + labels.ProjectID + `":"p-1","` + labels.Name + `":"default"}},"status":{"state":"running"}}]`}
+		case "network":
+			return applecontainertest.Result{Code: 1, Out: "Error: network is in use"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := networkCleanupEnv(t, f)
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	e.removeSandboxNetworkLocked(context.Background(), proj, "default", "asb-p-1-default", true)
+	if calls := f.CallsWith("network"); len(calls) != 0 {
+		t.Errorf("attempted network removal while a container remains: %q", calls)
+	}
+	if len(f.CallsWith("list")) != 1 {
+		t.Errorf("container lookup calls = %q, want one", f.CallsWith("list"))
+	}
+}
+
+func TestFailedStartNetworkCleanupDoesNotRemovePreexistingNetwork(t *testing.T) {
+	netLabels, err := json.Marshal(map[string]string{
+		labels.Managed: labels.ManagedValue, labels.Project: "/src/p", labels.ProjectID: "p-1", labels.Name: "default",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	networkList := fmt.Sprintf(`[{"id":"n1","configuration":{"name":"asb-p-1-default","labels":%s},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`, netLabels)
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch args[0] {
+		case "list":
+			return applecontainertest.Result{Out: `[]`}
+		case "network":
+			return applecontainertest.Result{Out: networkList}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := networkCleanupEnv(t, f)
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	e.removeSandboxNetworkLocked(context.Background(), proj, "default", "asb-p-1-default", false)
+	if calls := f.Calls(); len(calls) != 0 {
+		t.Errorf("pre-existing network cleanup touched the engine: %q", calls)
+	}
+}
+
+func TestFailedStartNetworkCleanupRemovesCreatedNetworkWhenNoContainerRemains(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: `[]`}
+		case args[0] == "network" && args[1] == "inspect":
+			l, _ := json.Marshal(labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default"))
+			return applecontainertest.Result{Out: `[{"id":"n1","configuration":{"name":"asb-p-1-default","labels":` + string(l) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := networkCleanupEnv(t, f)
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	e.removeSandboxNetworkLocked(context.Background(), proj, "default", "asb-p-1-default", true)
+	if len(f.CallsWith("network", "delete", "asb-p-1-default")) != 1 {
+		t.Errorf("created network not removed when no container remains: %q", f.Calls())
+	}
+	if len(f.CallsWith("list")) != 1 {
+		t.Errorf("container lookup calls = %q, want one", f.CallsWith("list"))
+	}
+}
+
+func TestFailedStartNetworkCleanupKeepsNetworkOnListError(t *testing.T) {
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		if args[0] == "list" {
+			return applecontainertest.Result{Code: 1, Out: "Error: list failed"}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := networkCleanupEnv(t, f)
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	// Redirect stderr so the test output stays clean while checking logging happens.
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	e.removeSandboxNetworkLocked(context.Background(), proj, "default", "asb-p-1-default", true)
+	_ = w.Close()
+	os.Stderr = old
+	b, _ := io.ReadAll(r)
+	if len(f.CallsWith("network")) != 0 {
+		t.Errorf("network touched after list error: %q", f.Calls())
+	}
+	if !strings.Contains(string(b), "listing containers") {
+		t.Errorf("list error not logged: %q", b)
+	}
+}
+
+// withSandboxLock holds the sandbox lock (the one Sandbox.ensure takes)
+// around the whole start, and a failed start's network cleanup runs under
+// that same hold: the container check and the removal see the lock held.
+func TestWithSandboxLockCleansUpCreatedNetworkUnderTheLock(t *testing.T) {
+	var e *env
+	lockHeld := func() bool {
+		unlock, ok, err := flock.TryLock(e.sandboxLockPath("asb-p-1-default"))
+		if err != nil {
+			t.Error(err)
+		}
+		if ok {
+			unlock()
+		}
+		return !ok
+	}
+	var unlockedCalls []string
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		if !lockHeld() {
+			unlockedCalls = append(unlockedCalls, strings.Join(args, " "))
+		}
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: `[]`}
+		case args[0] == "network" && args[1] == "inspect":
+			l, _ := json.Marshal(labels.Network(project.Project{Root: "/src/p", ID: "p-1"}, "default"))
+			return applecontainertest.Result{Out: `[{"id":"n1","configuration":{"name":"asb-p-1-default","labels":` + string(l) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		}
+		return applecontainertest.Result{}
+	}}
+	e = networkCleanupEnv(t, f)
+	rs := &runState{o: RunOptions{Name: "default"}, proj: project.Project{Root: "/src/p", ID: "p-1"}, container: "asb-p-1-default"}
+	err := e.withSandboxLock(context.Background(), rs, func() error {
+		if !lockHeld() {
+			t.Error("start ran without the sandbox lock")
+		}
+		rs.networkCreated = true // as buildRun records it, also after an ambiguous create error
+		return errors.New("lowering failed")
+	})
+	if err == nil || !strings.Contains(err.Error(), "lowering failed") {
+		t.Fatalf("withSandboxLock = %v, want the start error", err)
+	}
+	if len(f.CallsWith("network", "delete", "asb-p-1-default")) != 1 {
+		t.Errorf("created network not removed: %q", f.Calls())
+	}
+	if len(unlockedCalls) != 0 {
+		t.Errorf("engine calls outside the sandbox lock: %q", unlockedCalls)
+	}
+	if lockHeld() {
+		t.Error("sandbox lock still held after withSandboxLock returned")
+	}
+}
+
+// A start (B) that adopted the sandbox network holds the sandbox lock until
+// its container exists, so a concurrent failed start (A) that created the
+// network cannot remove it in between: A waits for the lock, then finds B's
+// container and keeps the network.
+func TestWithSandboxLockSerializesFailedStartCleanup(t *testing.T) {
+	var mu sync.Mutex
+	containerExists := false
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		mu.Lock()
+		defer mu.Unlock()
+		if args[0] == "list" && containerExists {
+			return applecontainertest.Result{Out: `[{"id":"asb-p-1-default","configuration":{"labels":{"` + labels.ProjectID + `":"p-1","` + labels.Name + `":"default"}},"status":{"state":"running"}}]`}
+		}
+		if args[0] == "list" {
+			return applecontainertest.Result{Out: `[]`}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := networkCleanupEnv(t, f)
+	newRS := func() *runState {
+		return &runState{o: RunOptions{Name: "default"}, proj: project.Project{Root: "/src/p", ID: "p-1"}, container: "asb-p-1-default"}
+	}
+	bStarted, release := make(chan struct{}), make(chan struct{})
+	bDone := make(chan error, 1)
+	go func() {
+		bDone <- e.withSandboxLock(context.Background(), newRS(), func() error {
+			close(bStarted) // B adopted the network (created=false) and lowered
+			<-release
+			mu.Lock()
+			containerExists = true // B's container run
+			mu.Unlock()
+			return nil
+		})
+	}()
+	<-bStarted
+	aEntered := make(chan struct{})
+	aDone := make(chan error, 1)
+	go func() {
+		rs := newRS()
+		aDone <- e.withSandboxLock(context.Background(), rs, func() error {
+			close(aEntered)
+			rs.networkCreated = true
+			return errors.New("A failed")
+		})
+	}()
+	select {
+	case <-aEntered:
+		t.Fatal("a concurrent start ran while another held the sandbox lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if calls := f.Calls(); len(calls) != 0 {
+		t.Errorf("engine touched while the other start held the lock: %q", calls)
+	}
+	close(release)
+	if err := <-bDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-aDone; err == nil {
+		t.Fatal("A's start error was lost")
+	}
+	if calls := f.CallsWith("network"); len(calls) != 0 {
+		t.Errorf("failed start removed the network another start uses: %q", calls)
+	}
+}
+
+// The failed-start network cleanup is bounded: a wedged container listing
+// cannot keep the wrapper from returning the start error. It also runs when
+// the start's own context was cancelled.
+func TestFailedStartNetworkCleanupIsBounded(t *testing.T) {
+	f := &applecontainertest.Fake{}
+	e := &env{
+		paths:                 paths.Paths{RuntimeDir: t.TempDir()},
+		pm:                    applecontainer.Client{R: blockingRunner{f}, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+		networkCleanupTimeout: 50 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	old2 := os.Stderr
+	devnull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = devnull.Close() }()
+	os.Stderr = devnull
+	start := time.Now()
+	e.removeSandboxNetworkLocked(ctx, project.Project{Root: "/src/p", ID: "p-1"}, "default", "asb-p-1-default", true)
+	os.Stderr = old2
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("cleanup took %v; it must be bounded", d)
+	}
+	if len(f.CallsWith("list")) != 1 {
+		t.Errorf("cleanup did not list containers on a cancelled start: %q", f.Calls())
+	}
+	if len(f.CallsWith("network")) != 0 {
+		t.Errorf("network removed after the listing timed out: %q", f.Calls())
+	}
+}
+
+// blockingRunner blocks every Output until its context ends, like a wedged
+// container CLI.
+type blockingRunner struct{ *applecontainertest.Fake }
+
+func (b blockingRunner) Output(ctx context.Context, args ...string) ([]byte, error) {
+	_, _ = b.Fake.Output(ctx, args...)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A sandbox whose image no longer has any tag (its tag moved to a newer
+// build) is stale; a tagged image is not.
+func TestIsStaleUsesRemainingImageTags(t *testing.T) {
+	f := &podmantest.Fake{Handler: func(args []string) podmantest.Result {
+		return podmantest.Result{Out: " \n"}
+	}}
+	e := &env{pm: podman.Client{R: f}}
+	c := engine.Container{Labels: map[string]string{labels.ImageID: "abc", labels.Binary: "h"}}
+	ctx := context.Background()
+	if !e.isStale(ctx, c, "h") {
+		t.Error("untagged image sandbox not reported stale")
+	}
+	f.Handler = func(args []string) podmantest.Result {
+		return podmantest.Result{Out: "localhost/asb-p-1:abc \n"}
+	}
+	if e.isStale(ctx, c, "h") {
+		t.Error("tagged image sandbox reported stale")
+	}
+}
+
 // One-shot volume helper containers carry project labels but must never
 // appear as sandboxes in status or be stopped by stop --all.
 func TestSandboxContainersExcludeVolumeHelpers(t *testing.T) {
@@ -584,6 +873,81 @@ func TestStopContainersContinuesAfterNetworkDeleteFailure(t *testing.T) {
 		if len(f.CallsWith("delete", "--force", id)) != 1 {
 			t.Errorf("delete calls for %s = %q", name, f.CallsWith("delete"))
 		}
+	}
+}
+
+// stop waits for a concurrent start holding the sandbox lock instead of
+// tearing its container down.
+func TestStopContainerWaitsForSandboxLock(t *testing.T) {
+	runtimeDir := t.TempDir()
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	const name = "asb-p-default"
+	netLabels, _ := json.Marshal(labels.Network(proj, "default"))
+	f := &applecontainertest.Fake{Handler: func(args []string) applecontainertest.Result {
+		switch {
+		case args[0] == "list":
+			return applecontainertest.Result{Out: "[]"}
+		case args[0] == "network" && args[1] == "inspect":
+			return applecontainertest.Result{Out: `[{"id":"` + name + `","configuration":{"name":"` + name + `","labels":` + string(netLabels) + `},"status":{"ipv4Gateway":"192.168.65.1","ipv4Subnet":"192.168.65.0/24"}}]`}
+		}
+		return applecontainertest.Result{}
+	}}
+	e := &env{
+		paths: paths.Paths{DataDir: t.TempDir(), RuntimeDir: runtimeDir},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	unlock, err := flock.Lock(filepath.Join(runtimeDir, name+".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- e.stopContainer(context.Background(), engine.Container{
+			ID: name, Names: []string{name}, Labels: labels.Container(proj, "default", "ro", "img", ""),
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("stop did not wait for the sandbox lock: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("stop after the lock was released: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop did not finish after the lock was released")
+	}
+}
+
+// A start may have replaced the container while stop waited for the sandbox
+// lock: stop acts on the container that exists now, not on the stale listing.
+func TestStopContainerActsOnFreshListing(t *testing.T) {
+	data := t.TempDir()
+	const name = "asb-p-default"
+	proj := project.Project{Root: "/src/p", ID: "p-1"}
+	fresh := engine.Container{
+		ID: name, Names: []string{name}, State: "running",
+		Labels: labels.Container(proj, "default", "ro", "img", ""),
+	}
+	f := &applecontainertest.Fake{Handler: listedAs([]engine.Container{fresh}, func(args []string) applecontainertest.Result {
+		if args[0] == "network" && args[1] == "inspect" {
+			return applecontainertest.Result{Code: 1, Out: "Error: network not found: " + args[2]}
+		}
+		return applecontainertest.Result{}
+	})}
+	e := &env{
+		paths: paths.Paths{DataDir: data, RuntimeDir: t.TempDir()},
+		pm:    applecontainer.Client{R: f, HostOS: "darwin", HostArch: "arm64", HostVersion: "26.7.3"},
+	}
+	stale := engine.Container{ID: name, Names: []string{name}, State: "stopped", Labels: fresh.Labels}
+	if err := e.stopContainer(context.Background(), stale); err != nil {
+		t.Fatalf("stopContainer: %v", err)
+	}
+	if len(f.CallsWith("stop")) != 1 {
+		t.Errorf("stop calls = %q; want the fresh running container stopped", f.CallsWith("stop"))
 	}
 }
 
