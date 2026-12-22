@@ -53,6 +53,10 @@ type Input struct {
 	// config validation accepted (Resolve(src) == src), never to replace it
 	// after validation.
 	Resolve func(path string) (string, error)
+	// CheckShare re-validates a read-write file mount's shared parent
+	// directory (config.CheckShare). Required when the plan has a read-write
+	// file mount.
+	CheckShare func(dir string) error
 }
 
 // SourceType is the host filesystem type Lower evaluated or guarantees for a
@@ -70,6 +74,11 @@ type SourceCheck struct {
 	Mount int    // index into Input.Plan.Mounts
 	Path  string // evaluated host source path (binary parent for BinaryPath)
 	Type  SourceType
+	// Share marks the shared parent directory of a read-write file mount
+	// (lowerRWFile), recorded in addition to the file's own check: it is a
+	// directory bind source the VM sees whole, so Stage revalidates it and
+	// re-runs CheckShare on it.
+	Share bool
 }
 
 // Staged is one host file copied into a directory that is then mounted
@@ -91,12 +100,16 @@ type RunArgs struct {
 // GuestBinds are the guest-side binds the Apple container's PID 1 applies
 // after nftables and before the privilege drop: Ro entries are remounted
 // read-only, RoFrom entries are bound from a staged read-only directory over
-// their destination, Lock entries are made recursive self-bind mountpoints so
+// their destination, RwFrom entries are bound read-write from a shared parent
+// directory, Detach are those parent directories' mounts removed once the
+// files are bound, Lock entries are made recursive self-bind mountpoints so
 // a protected overlay's parent cannot be renamed away, and RoRuntime entries
 // are runtime read-only directory targets to verify before writing ready.
 type GuestBinds struct {
 	Ro     []string
 	RoFrom []initd.Bind
+	RwFrom []initd.Bind
+	Detach []string
 	// Lock are ancestor directories of read-only overlays that _init makes
 	// recursive self-bind mountpoints, so renaming a parent cannot move an
 	// overlay away and expose a writable path.
@@ -118,8 +131,8 @@ type GuestBinds struct {
 // Apple's CLI cannot mount single files (only directories), so file-level
 // overlays happen inside the guest. A read-only file that no host bind
 // already shows is staged (copied) into a directory mounted at
-// /run/asb-files/<n>. A read-write single-file mount is still refused until
-// its lowering lands.
+// /run/asb-files/<n>; a read-write file is shared from its real parent
+// directory at /run/asb-shares/<n> (lowerRWFile).
 func Lower(in Input) (RunArgs, GuestBinds, error) {
 	lm, err := lowerMounts(in)
 	if err != nil {
@@ -180,6 +193,7 @@ func lowerMounts(in Input) (loweredMounts, error) {
 		lm.policyMounts = append(lm.policyMounts, args...)
 	}
 	staged := 0
+	shares := map[string]string{} // shared parent directory -> guest target
 	for i, m := range in.Plan.Mounts {
 		// Apple's lowering has no read-only form for runtime volumes
 		// (named or host-backed): refuse fail-closed instead of silently
@@ -239,13 +253,22 @@ func lowerMounts(in Input) (loweredMounts, error) {
 			}
 			lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: m.Src, Type: kind})
 			if !isDir {
-				if !m.RO {
-					return lm, fmt.Errorf("single-file read-write mounts are not supported by Apple container; mount the directory containing %s", m.Src)
-				}
-				if mounts.ProvidedInPlace(m, in.Plan.Mounts, i) {
+				if m.RO && mounts.ProvidedInPlace(m, in.Plan.Mounts, i) {
 					// A host bind already shows this very file; _init binds
 					// it to itself and remounts it read-only.
 					lm.binds.Ro = append(lm.binds.Ro, m.Dst)
+					continue
+				}
+				if !m.RO {
+					bind, shareArgs, err := lowerRWFile(in, m, shares, &lm.binds)
+					if err != nil {
+						return lm, err
+					}
+					if len(shareArgs) > 0 {
+						lm.sources = append(lm.sources, SourceCheck{Mount: i, Path: filepath.Dir(m.Src), Type: SourceDirectory, Share: true})
+					}
+					push(shareArgs...)
+					lm.binds.RwFrom = append(lm.binds.RwFrom, bind)
 					continue
 				}
 				dir := filepath.Join(engine.StagedDir(in.DataDir, in.Container), strconv.Itoa(staged))
@@ -436,6 +459,12 @@ func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname,
 	for _, b := range binds.RoFrom {
 		cmd = append(cmd, "--ro-bind-from="+b.String())
 	}
+	for _, b := range binds.RwFrom {
+		cmd = append(cmd, "--bind-from="+b.String())
+	}
+	for _, p := range binds.Detach {
+		cmd = append(cmd, "--detach="+p)
+	}
 	for _, p := range binds.RoRuntime {
 		cmd = append(cmd, "--ro-runtime="+p)
 	}
@@ -537,4 +566,46 @@ func PrepareStaged(dataDir, container string, staged []Staged) error {
 		}
 	}
 	return nil
+}
+
+// lowerRWFile lowers a read-write single-file mount. Apple shares only
+// directories, and a copy or hard link would not stay the host file (Apple
+// finds a hard-linked file by whichever name the host used last), so the
+// validated file's parent directory is shared read-write at
+// /run/asb-shares/<n>; Lower already verified the source still resolves to
+// the validated path, and re-runs CheckShare on the directory here.
+// _init binds the file over its destination and then detaches the share,
+// before any session starts: sessions see the file, not its siblings. The VM
+// keeps the share, so config validation only accepts a folder that would pass
+// as a read-write directory mount and contains nothing protected.
+func lowerRWFile(in Input, m mounts.Mount, shares map[string]string, binds *GuestBinds) (initd.Bind, []string, error) {
+	if in.CheckShare == nil {
+		return initd.Bind{}, nil, fmt.Errorf("lowering needs a CheckShare callback for read-write file mount %s", m.Src)
+	}
+	// m.Src was already validated and resolved during config loading, and
+	// Lower verified Resolve(m.Src) == m.Src above; never resolve again here
+	// (that would let a path swapped after validation choose another shared
+	// directory without config.CheckShare seeing it).
+	dir, base := filepath.Dir(m.Src), filepath.Base(m.Src)
+	// The basename and destination end up in the guest bind (--bind-from
+	// SRC:DST); refuse what neither it nor --mount can express, as the
+	// staged-file branch does.
+	if err := checkMountPath(base, m.Dst); err != nil {
+		return initd.Bind{}, nil, err
+	}
+	if err := in.CheckShare(dir); err != nil {
+		return initd.Bind{}, nil, fmt.Errorf("sharing %s: %w", dir, err)
+	}
+	target, ok := shares[dir]
+	var shareArgs []string
+	if !ok {
+		target = "/run/asb-shares/" + strconv.Itoa(len(shares))
+		if err := checkMountPath(dir, target); err != nil {
+			return initd.Bind{}, nil, err
+		}
+		shares[dir] = target
+		shareArgs = []string{"--mount", "type=bind,source=" + dir + ",target=" + target}
+		binds.Detach = append(binds.Detach, target)
+	}
+	return initd.Bind{Src: target + "/" + base, Dst: m.Dst}, shareArgs, nil
 }

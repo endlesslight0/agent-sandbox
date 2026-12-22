@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -943,7 +944,7 @@ func TestVerifyAppleMountSourcesRefusesSymlinkSwap(t *testing.T) {
 		t.Fatal(err)
 	}
 	sources := []applecontainer.SourceCheck{{Mount: 0, Path: src, Type: applecontainer.SourceDirectory}}
-	if err := verifyAppleMountSources(sources); err != nil {
+	if err := verifyAppleMountSources(sources, nil); err != nil {
 		t.Fatalf("valid source: %v", err)
 	}
 	if err := os.RemoveAll(src); err != nil {
@@ -952,7 +953,7 @@ func TestVerifyAppleMountSourcesRefusesSymlinkSwap(t *testing.T) {
 	if err := os.Symlink(base, src); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAppleMountSources(sources); err == nil || !strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "resolves") {
+	if err := verifyAppleMountSources(sources, nil); err == nil || !strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "resolves") {
 		t.Errorf("swapped source = %v, want symlink/resolve refusal", err)
 	}
 }
@@ -975,10 +976,10 @@ func TestVerifyAppleMountSourcesRefusesTypeSwaps(t *testing.T) {
 	}
 	asDir := []applecontainer.SourceCheck{{Mount: 0, Path: dirPath, Type: applecontainer.SourceDirectory}}
 	asFile := []applecontainer.SourceCheck{{Mount: 0, Path: filePath, Type: applecontainer.SourceFile}}
-	if err := verifyAppleMountSources(asDir); err != nil {
+	if err := verifyAppleMountSources(asDir, nil); err != nil {
 		t.Fatalf("directory source: %v", err)
 	}
-	if err := verifyAppleMountSources(asFile); err != nil {
+	if err := verifyAppleMountSources(asFile, nil); err != nil {
 		t.Fatalf("file source: %v", err)
 	}
 	// Directory -> regular file at the same path.
@@ -988,7 +989,7 @@ func TestVerifyAppleMountSourcesRefusesTypeSwaps(t *testing.T) {
 	if err := os.WriteFile(dirPath, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAppleMountSources(asDir); err == nil || !strings.Contains(err.Error(), "changed type") ||
+	if err := verifyAppleMountSources(asDir, nil); err == nil || !strings.Contains(err.Error(), "changed type") ||
 		!strings.Contains(err.Error(), "directory -> file") {
 		t.Errorf("directory->file swap = %v, want type refusal", err)
 	}
@@ -999,7 +1000,7 @@ func TestVerifyAppleMountSourcesRefusesTypeSwaps(t *testing.T) {
 	if err := os.Mkdir(filePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAppleMountSources(asFile); err == nil || !strings.Contains(err.Error(), "changed type") ||
+	if err := verifyAppleMountSources(asFile, nil); err == nil || !strings.Contains(err.Error(), "changed type") ||
 		!strings.Contains(err.Error(), "file -> directory") {
 		t.Errorf("file->directory swap = %v, want type refusal", err)
 	}
@@ -1051,7 +1052,7 @@ func TestAppleStageRevalidatesHostVolumeSource(t *testing.T) {
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAppleMountSources(lowered.Sources); err != nil {
+	if err := verifyAppleMountSources(lowered.Sources, nil); err != nil {
 		t.Fatalf("Stage valid host volume source: %v", err)
 	}
 	// Swap the host volume directory for a symlink after Lower/Stage's
@@ -1066,7 +1067,7 @@ func TestAppleStageRevalidatesHostVolumeSource(t *testing.T) {
 	if err := os.Symlink(outside, homeDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAppleMountSources(lowered.Sources); err == nil ||
+	if err := verifyAppleMountSources(lowered.Sources, nil); err == nil ||
 		!strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "resolves") {
 		t.Errorf("host volume swapped to symlink = %v, want symlink/resolve refusal", err)
 	}
@@ -1078,8 +1079,122 @@ func TestAppleStageRevalidatesHostVolumeSource(t *testing.T) {
 	if err := os.WriteFile(homeDir, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyAppleMountSources(lowered.Sources); err == nil || !strings.Contains(err.Error(), "changed type") {
+	if err := verifyAppleMountSources(lowered.Sources, nil); err == nil || !strings.Contains(err.Error(), "changed type") {
 		t.Errorf("host volume swapped to file = %v, want changed-type refusal", err)
+	}
+}
+
+// A read-write file's shared parent directory is revalidated like any other
+// host bind source (resolution and type) and re-runs CheckShare on it
+// immediately before container run: a folder swapped for another that now
+// contains a protected path (or overlaps the worktree volume dir) is refused,
+// as is a missing CheckShare.
+func TestAppleStageRevalidatesSharedParentDirectory(t *testing.T) {
+	// Outside $TMPDIR, which config validation protects on macOS.
+	tmp := t.TempDir()
+	if runtime.GOOS == "darwin" {
+		var err error
+		if tmp, err = os.MkdirTemp("/private/tmp", "asb-app-test-"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	}
+	base, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(base, "home")
+	projectRoot := filepath.Join(home, "src", "proj")
+	notes := filepath.Join(home, "notes")
+	file := filepath.Join(notes, "todo.txt")
+	for _, d := range []string{projectRoot, notes} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, file, "x")
+	volumeRoot := "/" // what MountPoint reports for every path
+	env := config.Env{
+		Home:        home,
+		DataDir:     filepath.Join(base, "data"),
+		ProjectRoot: projectRoot,
+		MountPoint:  func(string) (string, error) { return volumeRoot, nil },
+	}
+	checkShare := func(dir string) error { return config.CheckShare(dir, env) }
+	cfg := config.Defaults()
+	in := applecontainer.Input{
+		Container: "asb-proj-1-default",
+		Resources: cfg.Resources,
+		Plan: mounts.Plan{Mounts: []mounts.Mount{
+			{Src: projectRoot, Dst: projectRoot},
+			{Src: file, Dst: "/Users/u/todo.txt"},
+		}},
+		DataDir:    env.DataDir,
+		Stat:       statPath,
+		Resolve:    filepath.EvalSymlinks,
+		CheckShare: checkShare,
+		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
+			return applecontainer.InitCommand(cfg, 502, nil, project.Hostname(projectRoot), "192.168.65.1", b)
+		},
+	}
+	lowered, _, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := applecontainer.SourceCheck{Mount: 1, Path: notes, Type: applecontainer.SourceDirectory, Share: true}
+	if !slices.Contains(lowered.Sources, want) {
+		t.Fatalf("Sources lack the shared parent directory %+v: %+v", want, lowered.Sources)
+	}
+	if err := verifyAppleMountSources(lowered.Sources, checkShare); err != nil {
+		t.Fatalf("valid shared parent: %v", err)
+	}
+	if err := verifyAppleMountTargets(in.Plan, lowered.Sources); err != nil {
+		t.Fatalf("shared parent source check must not hide the file's own source: %v", err)
+	}
+	if err := verifyAppleMountSources(lowered.Sources, nil); err == nil || !strings.Contains(err.Error(), "CheckShare") {
+		t.Errorf("shared parent without CheckShare = %v, want refusal", err)
+	}
+
+	// Replace the parent with another directory at the same path, holding a
+	// file of the same name, that is now a volume root: the file's own
+	// source check still passes, but the folder may no longer be shared.
+	if err := os.RemoveAll(notes); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(notes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, file, "other")
+	volumeRoot = notes
+	var fileOnly []applecontainer.SourceCheck
+	for _, sc := range lowered.Sources {
+		if !sc.Share {
+			fileOnly = append(fileOnly, sc)
+		}
+	}
+	if err := verifyAppleMountSources(fileOnly, checkShare); err != nil {
+		t.Fatalf("file-only checks = %v; the replacement must pass them for this test to prove anything", err)
+	}
+	if err := verifyAppleMountSources(lowered.Sources, checkShare); err == nil || !strings.Contains(err.Error(), "worktrees") {
+		t.Errorf("replaced shared parent = %v, want a CheckShare refusal", err)
+	}
+
+	// A parent swapped to a symlink is refused without being followed.
+	volumeRoot = "/"
+	if err := os.RemoveAll(notes); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(home, "other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(other, "todo.txt"), "x")
+	if err := os.Symlink(other, notes); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAppleMountSources(lowered.Sources, checkShare); err == nil ||
+		!strings.Contains(err.Error(), "symlink") && !strings.Contains(err.Error(), "resolves") {
+		t.Errorf("shared parent swapped to symlink = %v, want symlink/resolve refusal", err)
 	}
 }
 

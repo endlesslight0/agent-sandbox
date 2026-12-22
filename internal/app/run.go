@@ -901,8 +901,17 @@ func sessionEnv(cfg config.Config, plan mounts.Plan, gitEnv []string) []string {
 // verifyAppleMountSources revalidates every host mount source immediately
 // before an Apple container start, after volumes have been prepared, so a
 // path swapped to a symlink, removed, or changed between directory and file
-// since lowering is refused using the type Lower recorded.
-func verifyAppleMountSources(sources []applecontainer.SourceCheck) error {
+// since lowering is refused using the type Lower recorded. The shared parent
+// directory of a read-write file mount (SourceCheck.Share) is a directory
+// bind source the VM sees whole: it is revalidated the same way and
+// checkShare (config.CheckShare) runs on it again; a nil checkShare refuses
+// it. Named runtime volumes have no host path and Lock entries are applied
+// inside the guest by _init. The runtime opens directory bind sources again
+// after this check; a concurrent writer able to replace a directory source
+// in that narrow window (or with another plain directory at the same path,
+// which path-based checks cannot tell apart) is a documented residual TOCTOU
+// risk; staged files are copied from one no-follow descriptor.
+func verifyAppleMountSources(sources []applecontainer.SourceCheck, checkShare func(dir string) error) error {
 	for _, s := range sources {
 		if err := applecontainer.CheckSourceResolved(s.Path, filepath.EvalSymlinks); err != nil {
 			return err
@@ -921,6 +930,14 @@ func verifyAppleMountSources(sources []applecontainer.SourceCheck) error {
 				got = "directory"
 			}
 			return fmt.Errorf("mount source %s changed type since lowering (%s -> %s); refusing to mount it", s.Path, want, got)
+		}
+		if s.Share {
+			if checkShare == nil {
+				return fmt.Errorf("shared folder %s of a read-write file mount cannot be revalidated without CheckShare; refusing to share it", s.Path)
+			}
+			if err := checkShare(s.Path); err != nil {
+				return fmt.Errorf("sharing %s: %w", s.Path, err)
+			}
 		}
 	}
 	return nil
@@ -956,6 +973,9 @@ func liveBinaryHashes(ctx context.Context, pm engine.Engine) (hashes []string, l
 func verifyAppleMountTargets(plan mounts.Plan, sources []applecontainer.SourceCheck) error {
 	byMount := make(map[int]applecontainer.SourceCheck, len(sources))
 	for _, s := range sources {
+		if s.Share {
+			continue // a read-write file's shared folder, not the mount's own source
+		}
 		byMount[s.Mount] = s
 	}
 	for i, m := range plan.Mounts {

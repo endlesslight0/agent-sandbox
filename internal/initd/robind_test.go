@@ -37,6 +37,22 @@ func TestCheckReadOnlyMounts(t *testing.T) {
 	}
 }
 
+// A read-write file's shared parent directory must be gone before any
+// session starts; still mounted, its siblings would be reachable.
+func TestCheckDetached(t *testing.T) {
+	if err := CheckDetached([]byte(mountinfoFixture), []string{"/run/asb-shares/0"}); err != nil {
+		t.Errorf("CheckDetached = %v", err)
+	}
+	if err := CheckDetached([]byte(mountinfoFixture), []string{"/Users/u/src/proj"}); err == nil {
+		t.Error("a mounted target passed")
+	}
+	// A malformed line that still names the target counts as mounted.
+	const malformed = "2 0 8:1 / /short\n"
+	if err := CheckDetached([]byte(malformed), []string{"/short"}); err == nil {
+		t.Error("a malformed mountinfo line naming the target passed as detached")
+	}
+}
+
 func TestCheckMountPoints(t *testing.T) {
 	if err := CheckMountPoints([]byte(mountinfoFixture), []string{"/Users/u/src/proj", "/Users/u/src/proj/remount-ro-mount"}); err != nil {
 		t.Errorf("CheckMountPoints = %v", err)
@@ -46,12 +62,14 @@ func TestCheckMountPoints(t *testing.T) {
 	}
 }
 
-// Both predicates share the mountinfo parser: octal-escaped mount points are
-// decoded, while a malformed line without mount options is not a valid mount
-// point for either check (fail closed).
+// All three predicates share the mountinfo parser: octal-escaped mount
+// points are decoded, while a malformed line without mount options is not a
+// valid mount point for the read-only/mount-point checks and counts as
+// mounted for CheckDetached (all fail closed).
 func TestMountinfoSharedParserEscapesAndMalformedLines(t *testing.T) {
 	const escaped = "1 0 8:1 / /tmp/a\\040b ro,relatime - ext4 /dev/x rw\n" +
-		"2 0 8:1 / /short\n"
+		"2 0 8:1 / /short\n" +
+		"3 0 8:1 / /rwmode rw,relatime - ext4 /dev/x rw\n"
 	space := "/tmp/a b"
 	if err := CheckReadOnlyMounts([]byte(escaped), []string{space}); err != nil {
 		t.Errorf("escaped read-only mount = %v", err)
@@ -64,6 +82,18 @@ func TestMountinfoSharedParserEscapesAndMalformedLines(t *testing.T) {
 	}
 	if err := CheckReadOnlyMounts([]byte(escaped), []string{"/short"}); err == nil {
 		t.Error("malformed line treated as read-only")
+	}
+	if err := CheckDetached([]byte(escaped), []string{space}); err == nil || !strings.Contains(err.Error(), space) {
+		t.Errorf("detached escaped target = %v, want mounted error", err)
+	}
+	if err := CheckDetached([]byte(escaped), []string{"/short"}); err == nil || !strings.Contains(err.Error(), "/short") {
+		t.Errorf("detached malformed target = %v, want mounted error", err)
+	}
+	if err := CheckDetached([]byte(escaped), []string{"/rwmode"}); err == nil || !strings.Contains(err.Error(), "/rwmode") {
+		t.Errorf("detached rw target = %v, want mounted error", err)
+	}
+	if err := CheckDetached([]byte(escaped), []string{"/missing"}); err != nil {
+		t.Errorf("missing detached target = %v, want nil", err)
 	}
 }
 
@@ -90,11 +120,14 @@ func TestBindValidateAndParse(t *testing.T) {
 	if b, err := ParseBindFrom("ro-bind-from", good.String()); err != nil || b != good {
 		t.Errorf("ParseBindFrom round trip = %+v, %v; want %+v", b, err, good)
 	}
+	if b, err := ParseBindFrom("bind-from", good.String()); err != nil || b != good {
+		t.Errorf("ParseBindFrom(bind-from) = %+v, %v; want %+v", b, err, good)
+	}
 	if _, err := ParseBindFrom("ro-bind-from", "/a:/x:/b"); err == nil || !strings.Contains(err.Error(), ":") {
 		t.Errorf("extra colon = %v, want refusal", err)
 	}
 	for _, bad := range []string{"/a", ":/x", "/a:", "a:/x"} {
-		if _, err := ParseBindFrom("ro-bind-from", bad); err == nil {
+		if _, err := ParseBindFrom("bind-from", bad); err == nil {
 			t.Errorf("ParseBindFrom(%q) accepted", bad)
 		}
 	}

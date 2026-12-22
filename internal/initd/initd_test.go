@@ -141,6 +141,7 @@ func TestValidate(t *testing.T) {
 		{Network: "restricted", Idle: time.Minute, UID: 1000, RoRuntime: []string{"/home/u/src/proj/.claude/hooks"}},
 		{Network: "restricted", Profile: "vmnet", Idle: time.Minute, UID: 1000, VmnetGateway: "192.168.65.1"},
 		{Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"/p/.git"}, RoBindFrom: []Bind{{Src: "/run/asb-files/0", Dst: "/p/.envrc"}}},
+		{Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "/run/asb-shares/0/cfg", Dst: "/home/u/.cfg"}}, Detach: []string{"/run/asb-shares/0"}},
 	} {
 		if err := ok.Validate(); err != nil {
 			t.Errorf("valid options %+v: %v", ok, err)
@@ -166,6 +167,11 @@ func TestValidate(t *testing.T) {
 		"ro-bind relative":      {Network: "open", Idle: time.Minute, UID: 1000, RoBinds: []string{"p/.git"}},
 		"ro-bind-from relative": {Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "src", Dst: "/p/.envrc"}}},
 		"ro-bind-from no dst":   {Network: "open", Idle: time.Minute, UID: 1000, RoBindFrom: []Bind{{Src: "/run/asb-files/0"}}},
+		"bind-from relative":    {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "cfg", Dst: "/home/u/.cfg"}}},
+		"bind-from no dst":      {Network: "open", Idle: time.Minute, UID: 1000, BindFrom: []Bind{{Src: "/run/asb-files/0/cfg"}}},
+		"detach elsewhere":      {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/home/u"}},
+		"detach escapes":        {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/run/asb-shares/../../home"}},
+		"detach the root":       {Network: "open", Idle: time.Minute, UID: 1000, Detach: []string{"/run/asb-shares"}},
 		"lock ancestor root":    {Network: "open", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/"}},
 		"lock ancestor rel":     {Network: "open", Idle: time.Minute, UID: 1000, LockAncestors: []string{"rel/path"}},
 		"lock ancestor clean":   {Network: "open", Idle: time.Minute, UID: 1000, LockAncestors: []string{"/home/u/../u/.claude"}},

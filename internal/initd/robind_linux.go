@@ -16,14 +16,21 @@ import (
 
 // applyBinds creates the missing file-bind targets, makes the ancestor
 // directories of read-only overlays mountpoints (lockAncestors) so renaming
-// a parent cannot move an overlay away, then makes each read-only path
-// read-only inside the guest and verifies the result in /proc/self/mountinfo
-// before returning. Any failure is fatal: setup must not write /run/asb/ready
-// with a writable deny-list path.
-func applyBinds(ro []string, roFrom []Bind, lockAncestors, roRuntime []string) error {
+// a parent cannot move an overlay away, binds the read-write file mounts
+// (rwFrom), detaches their shared parent directories (detach), then makes
+// each read-only path read-only inside the guest and verifies the result in
+// /proc/self/mountinfo before returning. Any failure is fatal: setup must not
+// write /run/asb/ready with a writable deny-list path. The read-only
+// overlays come last, so they win over a read-write file where they overlap.
+func applyBinds(ro []string, roFrom, rwFrom []Bind, detach, lockAncestors, roRuntime []string) error {
 	// Create every missing file-bind target before locking ancestors, so a
 	// missing parent directory (for example ~/.kube for ~/.kube/config) exists
 	// and is itself locked read-only-overlay style.
+	for _, b := range rwFrom {
+		if err := ensureEmptyFile(b.Dst); err != nil {
+			return err
+		}
+	}
 	for _, b := range roFrom {
 		if err := ensureEmptyFile(b.Dst); err != nil {
 			return err
@@ -34,6 +41,27 @@ func applyBinds(ro []string, roFrom []Bind, lockAncestors, roRuntime []string) e
 			return err
 		}
 		if err := bindMountpoint(d); err != nil {
+			return err
+		}
+	}
+	for _, b := range rwFrom {
+		if err := bind(b.Src, b.Dst); err != nil {
+			return err
+		}
+	}
+	if len(detach) > 0 {
+		// The binds keep the files; the shared directories go, so their
+		// other files are out of the sessions' reach (they cannot mount).
+		for _, d := range detach {
+			if err := unix.Unmount(d, unix.MNT_DETACH); err != nil {
+				return fmt.Errorf("detaching %s: %w", d, err)
+			}
+		}
+		mi, err := os.ReadFile("/proc/self/mountinfo")
+		if err != nil {
+			return err
+		}
+		if err := CheckDetached(mi, detach); err != nil {
 			return err
 		}
 	}
@@ -193,7 +221,15 @@ func bindMountpoint(path string) error {
 	return nil
 }
 
-func bindRO(src, dst string) error {
+func bind(src, dst string) error { return bindFile(src, dst, false) }
+
+func bindRO(src, dst string) error { return bindFile(src, dst, true) }
+
+// bindFile bind-mounts src over dst through pinned, no-follow descriptors
+// and verifies through the pinned parent that the mounted target is still the
+// source, so a path swapped for a symlink between ensureEmptyFile and mount
+// cannot redirect the bind. readOnly remounts the verified mount read-only.
+func bindFile(src, dst string, readOnly bool) error {
 	srcfd, err := openNoFollow(src)
 	if err != nil {
 		return fmt.Errorf("bind source %s: %w", src, err)
@@ -215,8 +251,8 @@ func bindRO(src, dst string) error {
 	}
 	// Reopen the target through the pinned parent after the bind mount. The
 	// reopened descriptor must still be the source's file (or directory);
-	// otherwise the path was swapped under us and we fail instead of
-	// remounting an unrelated file or mount read-only.
+	// otherwise the path was swapped under us and we fail instead of trusting
+	// an unrelated file or mount.
 	mountedfd, err := unix.Openat(parentfd, filepath.Base(cleanDst), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("reopening bind target %s: %w", dst, err)
@@ -234,7 +270,13 @@ func bindRO(src, dst string) error {
 		return err
 	}
 	if !same {
-		return fmt.Errorf("bind target %s changed while mounting; refusing to remount it read-only", dst)
+		if readOnly {
+			return fmt.Errorf("bind target %s changed while mounting; refusing to remount it read-only", dst)
+		}
+		return fmt.Errorf("bind target %s changed while mounting; refusing to bind it", dst)
+	}
+	if !readOnly {
+		return nil
 	}
 	attr := &unix.MountAttr{Attr_set: unix.MOUNT_ATTR_RDONLY}
 	if err := unix.MountSetattr(mountedfd, "", unix.AT_EMPTY_PATH, attr); err != nil {

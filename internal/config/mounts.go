@@ -21,10 +21,10 @@ var deniedSystemDirs = []string{"/etc", "/usr", "/boot", "/proc", "/sys", "/dev"
 var reservedDsts = []string{"/usr/local/bin/agent-sandbox", "/cache", "/run/asb", "/proc", "/sys", "/dev"}
 
 // appleReservedDsts are the guest paths only Apple container sandboxes use:
-// the binary's directory and the staged read-only files. Package
-// applecontainer cannot be imported from here; its tests check, through
-// AppleReservedDsts, that its paths are covered.
-var appleReservedDsts = []string{"/opt/agent-sandbox/bin", "/run/asb-files"}
+// the binary's directory, the staged read-only files and the shared parents
+// of read-write files. Package applecontainer cannot be imported from here;
+// its tests check, through AppleReservedDsts, that its paths are covered.
+var appleReservedDsts = []string{"/opt/agent-sandbox/bin", "/run/asb-files", "/run/asb-shares"}
 
 // AppleReservedDsts returns a copy of the Apple-only reserved guest paths.
 func AppleReservedDsts() []string { return slices.Clone(appleReservedDsts) }
@@ -103,6 +103,14 @@ func resolveMount(m Mount, env Env) (Mount, error) {
 	}
 	if err := checkSrc(real, !m.RO, env); err != nil {
 		return Mount{}, fmt.Errorf("src %q (resolves to %s): %w", m.Src, real, err)
+	}
+	if !m.RO && hostOS() == "darwin" {
+		if fi, err := os.Stat(real); err == nil && !fi.IsDir() {
+			dir := filepath.Dir(real)
+			if err := checkShare(dir, env); err != nil {
+				return Mount{}, fmt.Errorf("src %q: Apple container shares whole directories, so a read-write file mount shares its folder %s with the sandbox's VM, and that folder cannot be shared: %w; move the file into a folder of its own and mount it from there", m.Src, dir, err)
+			}
+		}
 	}
 	dst, err := expandHome(m.Dst, env.Home)
 	if err != nil {
@@ -201,6 +209,24 @@ func checkSrc(real string, rw bool, env Env) error {
 				return fmt.Errorf("read-write mount overlaps $PATH directory %s", d)
 			}
 		}
+	}
+	return nil
+}
+
+// CheckShare exposes the share-directory validation for the Apple lowering
+// path, which re-checks the directory it is about to share.
+func CheckShare(dir string, env Env) error { return checkShare(dir, env) }
+
+// checkShare decides whether dir may be shared read-write with an Apple
+// container VM for a read-write file mount (security-critical): it must pass
+// as a read-write directory mount, and it must not contain $HOME or any
+// protected path either, since the VM sees the whole folder.
+func checkShare(dir string, env Env) error {
+	dir = fspath.Canonical(dir)
+	// checkSrc already refuses a directory containing $HOME or any protected
+	// path (canonicalized, including symlink and firmlink aliases).
+	if err := checkSrc(dir, true, env); err != nil {
+		return err
 	}
 	return nil
 }

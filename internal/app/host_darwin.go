@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
+	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/labels"
@@ -65,16 +66,20 @@ func (e *env) buildRun(rs *runState) error {
 		return err
 	}
 	hostname := project.Hostname(rs.proj.Root)
+	checkShare := func(dir string) error {
+		return config.CheckShare(dir, e.configEnv())
+	}
 	in := applecontainer.Input{
-		Container: rs.container,
-		Labels:    labels.Container(rs.proj, rs.o.Name, rs.cfg.Git, rs.im.imageID, rs.binHash),
-		Resources: rs.cfg.Resources,
-		Plan:      rs.plan,
-		EnvFile:   rs.envFile,
-		Image:     rs.im.tag,
-		DataDir:   rs.dataDir,
-		Stat:      statPath,
-		Resolve:   filepath.EvalSymlinks,
+		Container:  rs.container,
+		Labels:     labels.Container(rs.proj, rs.o.Name, rs.cfg.Git, rs.im.imageID, rs.binHash),
+		Resources:  rs.cfg.Resources,
+		Plan:       rs.plan,
+		EnvFile:    rs.envFile,
+		Image:      rs.im.tag,
+		DataDir:    rs.dataDir,
+		Stat:       statPath,
+		Resolve:    filepath.EvalSymlinks,
+		CheckShare: checkShare,
 		CommandWithBinds: func(binds applecontainer.GuestBinds) []string {
 			return applecontainer.InitCommand(rs.cfg, rs.uid, rs.hostAddrs, hostname, gateway, binds)
 		},
@@ -84,7 +89,7 @@ func (e *env) buildRun(rs *runState) error {
 		return err
 	}
 	rs.stage = func() error {
-		if err := verifyAppleMountSources(lowered.Sources); err != nil {
+		if err := verifyAppleMountSources(lowered.Sources, checkShare); err != nil {
 			return err
 		}
 		if err := verifyAppleMountTargets(rs.plan, lowered.Sources); err != nil {
@@ -97,7 +102,8 @@ func (e *env) buildRun(rs *runState) error {
 	}
 	rs.runArgv, rs.cfgHash = lowered.Args, lowered.Hash
 	rs.guestOverlaid = slices.Clone(binds.Ro)
-	for _, b := range binds.RoFrom {
+	// Every mount destination counts, as podman lists them all on Linux.
+	for _, b := range slices.Concat(binds.RoFrom, binds.RwFrom) {
 		rs.guestOverlaid = append(rs.guestOverlaid, b.Dst)
 	}
 	return nil

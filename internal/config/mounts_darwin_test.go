@@ -193,3 +193,51 @@ func TestDarwinResolveMountRefusesEquals(t *testing.T) {
 		t.Errorf("destination with '=' = %v, want clear macOS refusal", err)
 	}
 }
+
+func TestDarwinReadWriteFileAliasesRefused(t *testing.T) {
+	env := darwinAliasEnv(t)
+	if cs, err := hostfs.CaseSensitive(env.Home); err != nil {
+		t.Fatal(err)
+	} else if cs {
+		t.Skip("home is on a case-sensitive volume")
+	}
+	// A read-write file inside a protected folder under another spelling.
+	libFile := filepath.Join(env.Home, "Library", "Keychains", "key")
+	if _, err := resolveMount(Mount{Src: caseAlias(env.Home, libFile), Dst: "/w/key"}, env); err == nil {
+		t.Error("read-write file mount under protected Library case alias accepted")
+	}
+	// The folder of a read-write file contains $HOME under another spelling.
+	parent := filepath.Dir(env.Home)
+	shareFile := filepath.Join(parent, "todo.txt")
+	aliasDir := basenameAlias(parent)
+	aliasFile := filepath.Join(aliasDir, "todo.txt")
+	if _, err := os.Stat(aliasFile); err != nil {
+		t.Skipf("case alias %s not available: %v", aliasFile, err)
+	}
+	// Move the project/runtime out of the share folder so only the contained
+	// $HOME check can refuse this folder.
+	shareEnv := env
+	shareEnv.ProjectRoot = filepath.Join(filepath.Dir(parent), "Elsewhere", "Proj")
+	shareEnv.XDGRuntime = filepath.Join(filepath.Dir(parent), "Elsewhere", "Run")
+	shareEnv.DataDir = filepath.Join(filepath.Dir(parent), "Elsewhere", "Data")
+	if err := checkShare(aliasDir, shareEnv); err == nil || !strings.Contains(err.Error(), "contains") {
+		t.Errorf("checkShare(%s) = %v, want a contains refusal", aliasDir, err)
+	}
+	if _, err := resolveMount(Mount{Src: aliasFile, Dst: "/w/todo.txt"}, shareEnv); err == nil || !strings.Contains(err.Error(), "folder") {
+		t.Errorf("read-write file in a folder containing $HOME alias: %v", err)
+	}
+	if _, err := resolveMount(Mount{Src: shareFile, Dst: "/w/todo.txt"}, env); err == nil {
+		t.Error("control: read-write file in parent of $HOME accepted")
+	}
+	// Firmlink spelling of the same protected folder.
+	if alias, ok := dataVolumeAlias(parent); ok {
+		if err := checkShare(alias, shareEnv); err == nil {
+			t.Errorf("checkShare(%s) accepted the firmlink alias of the parent of $HOME", alias)
+		}
+	}
+	// A read-write file in a folder of its own still works under a case alias.
+	notes := filepath.Join(env.Home, "Notes", "todo.txt")
+	if _, err := resolveMount(Mount{Src: caseAlias(env.Home, notes), Dst: "/w/todo.txt"}, env); err != nil {
+		t.Errorf("legitimate read-write file mount: %v", err)
+	}
+}
