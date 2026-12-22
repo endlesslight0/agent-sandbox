@@ -101,24 +101,26 @@ func MapWorkdir(cwd, root, mountedRoot string) string {
 	return filepath.Join(mountedRoot, rel)
 }
 
-// hostOS is the platform the mount-syntax check applies to; a variable for
-// tests.
-var hostOS = runtime.GOOS
-
 // CheckRoot refuses project roots that would expose too much: home itself or
 // anything above it, or anything overlapping a protected directory. home and
 // root must be real paths.
 func CheckRoot(root, home string, protected []string) error {
+	return checkRoot(root, home, protected, runtime.GOOS)
+}
+
+// checkRoot is CheckRoot for the host platform goos, which selects the
+// mount-syntax rules and the macOS /.vol alias check.
+func checkRoot(root, home string, protected []string, goos string) error {
 	root = fspath.Canonical(root)
 	home = fspath.Canonical(home)
-	bad := fspath.MountPathBadChars(root, hostOS)
+	bad := fspath.MountPathBadChars(root, goos)
 	if strings.ContainsAny(bad, ":,") {
 		return fmt.Errorf("project root %s contains ':' or ',', which podman mount syntax cannot express", root)
 	}
 	if strings.Contains(bad, "=") {
 		return fmt.Errorf("project root %s contains '=', which Apple container's --mount syntax cannot express", root)
 	}
-	if hostOS == "darwin" && fspath.IsVolAlias(root) {
+	if goos == "darwin" && fspath.IsVolAlias(root) {
 		return fmt.Errorf("project root %s is a /.vol alias, which cannot be checked against the protected paths", root)
 	}
 	if fspath.Within(home, root) {
