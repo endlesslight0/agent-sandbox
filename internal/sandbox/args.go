@@ -182,6 +182,24 @@ func GitSessionEnv(name, userName, userEmail string) []string {
 	return env
 }
 
+// GitConfigAdd appends one more GIT_CONFIG_KEY_n/VALUE_n pair to env from
+// GitSessionEnv, incrementing GIT_CONFIG_COUNT. The Apple container engine
+// uses it for safe.directory: virtiofs files appear 0:0 in the guest, so git
+// would otherwise refuse the worktree.
+func GitConfigAdd(env []string, key, value string) []string {
+	n := 0
+	for i, kv := range env {
+		if rest, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			if v, err := strconv.Atoi(rest); err == nil {
+				n = v
+			}
+			env[i] = "GIT_CONFIG_COUNT=" + strconv.Itoa(n+1)
+			return append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n, key), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n, value))
+		}
+	}
+	return append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0="+key, "GIT_CONFIG_VALUE_0="+value)
+}
+
 // SessionEnvArgs returns the flat --env flags every engine's session argv
 // shares: the host's terminal variables, the wrapper's anti-telemetry
 // defaults, then the caller's env.

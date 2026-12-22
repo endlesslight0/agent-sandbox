@@ -6,13 +6,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
@@ -81,7 +84,7 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 		EnvFile:   "/Users/u/.config/agent-sandbox/secrets.env",
 		Image:     "localhost/agent-sandbox-base:0123456789abcdef",
 		CommandWithBinds: func(b applecontainer.GuestBinds) []string {
-			return applecontainer.InitCommand(cfg, 502, nil, b)
+			return applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", b)
 		},
 		DataDir: dataDir,
 		Stat: func(path string) (bool, error) {
@@ -330,7 +333,7 @@ func TestLowerFileOverlays(t *testing.T) {
 	if !containsSeq(args.Args, wantArgs) {
 		t.Errorf("run argv lacks %q:\n%q", wantArgs, args.Args)
 	}
-	if diff := cmp.Diff([]string{"/run/asb-files/0/kind.yaml:/Users/u/.kube/config"}, binds.RoFrom); diff != "" {
+	if diff := cmp.Diff([]initd.Bind{{Src: "/run/asb-files/0/kind.yaml", Dst: "/Users/u/.kube/config"}}, binds.RoFrom); diff != "" {
 		t.Errorf("RoFrom (-want +got):\n%s", diff)
 	}
 	// The staged directory is a read-only runtime directory mount: _init
@@ -338,7 +341,7 @@ func TestLowerFileOverlays(t *testing.T) {
 	if !slices.Contains(binds.RoRuntime, "/run/asb-files/0") {
 		t.Errorf("RoRuntime lacks the staged directory /run/asb-files/0: %q", binds.RoRuntime)
 	}
-	cmd := applecontainer.InitCommand(cfg, 502, nil, binds)
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds)
 	if !slices.Contains(cmd, "--ro-runtime=/run/asb-files/0") {
 		t.Errorf("init command lacks --ro-runtime=/run/asb-files/0: %q", cmd)
 	}
@@ -659,7 +662,7 @@ func TestLowerLocksOverlayAncestorsInGuest(t *testing.T) {
 		return isDir, nil
 	}
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
-		return applecontainer.InitCommand(cfg, 502, nil, b)
+		return applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", b)
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -711,7 +714,7 @@ func TestLowerLocksConfigOverlayAncestor(t *testing.T) {
 		return false, nil
 	}
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
-		return applecontainer.InitCommand(cfg, 502, nil, b)
+		return applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", b)
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -738,7 +741,7 @@ func TestLowerLocksHomeVolumeOverlayAncestor(t *testing.T) {
 	}
 	_, in := lowerFixture(t, nil, cfg)
 	in.CommandWithBinds = func(b applecontainer.GuestBinds) []string {
-		return applecontainer.InitCommand(cfg, 502, nil, b)
+		return applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", b)
 	}
 	args, binds, err := applecontainer.Lower(in)
 	if err != nil {
@@ -759,10 +762,10 @@ func TestInitCommandGoldenBinds(t *testing.T) {
 	binds := applecontainer.GuestBinds{
 		Lock:      []string{"/Users/u/src/proj/.claude"},
 		Ro:        []string{"/Users/u/src/proj/.envrc"},
-		RoFrom:    []string{"/run/asb-files/0/kind.yaml:/Users/u/.kube/config"},
+		RoFrom:    []initd.Bind{{Src: "/run/asb-files/0/kind.yaml", Dst: "/Users/u/.kube/config"}},
 		RoRuntime: []string{"/Users/u/src/proj/.claude/hooks", "/run/asb-files/0"},
 	}
-	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, binds))
+	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds))
 }
 
 // A read-only file is remounted in place only if the mount that provides its
@@ -1008,8 +1011,8 @@ func TestExecArgsNoTTY(t *testing.T) {
 	if slices.Contains(args, "-t") || !slices.Contains(args, "-i") {
 		t.Errorf("without a TTY want -i and no -t: %q", args)
 	}
-	if len(args) < 2 || args[len(args)-2] != "c" || args[len(args)-1] != "true" {
-		t.Errorf("container/command not at the end: %q", args)
+	if len(args) < 2 || args[len(args)-1] != "true" || !slices.Contains(args, "_session") {
+		t.Errorf("session wrapper or command missing at the end: %q", args)
 	}
 }
 
@@ -1025,5 +1028,184 @@ func TestAppleGuestPathsReservedInConfig(t *testing.T) {
 		if !slices.ContainsFunc(reserved, func(r string) bool { return fspath.Overlap(p, r) }) {
 			t.Errorf("%s is not covered by config.AppleReservedDsts() = %q", p, reserved)
 		}
+	}
+}
+
+func stagedFor(dir, src string) []applecontainer.Staged {
+	return []applecontainer.Staged{{Src: src, Path: filepath.Join(dir, "staged", "asb-c", "0", "f")}}
+}
+
+// The source may lie in a directory another sandbox can write: a symlink
+// or FIFO in its place must be refused, not followed or waited on.
+
+func TestPrepareStaged(t *testing.T) {
+	// macOS's temporary directory is below the /var symlink.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "kind.yaml")
+	if err := os.WriteFile(src, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staging := filepath.Join(dir, "staged", "asb-c", "0")
+	st := []applecontainer.Staged{{Src: src, Path: filepath.Join(staging, "kind.yaml")}}
+	if err := applecontainer.PrepareStaged(dir, "asb-c", st); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(st[0].Path)
+	if err != nil || string(b) != "apiVersion: v1\n" {
+		t.Errorf("staged copy = %q, %v", b, err)
+	}
+	if fi, _ := os.Stat(st[0].Path); fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v", fi.Mode())
+	}
+	// A stale file from an earlier container with the same name is removed.
+	stale := filepath.Join(filepath.Dir(st[0].Path), "stale")
+	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := applecontainer.PrepareStaged(dir, "asb-c", st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Error("stale staging file survived")
+	}
+}
+
+// Apple container has no --hostname; _init sets the same hostname podman's
+// --hostname gives a Linux sandbox (asb-<project directory>).
+// The actual PID 1 argv with every guest bind kind is covered by a golden
+// too, not only by the separate bind assertions.
+
+func TestPrepareStagedRefusesSymlinkAndFIFO(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(dir, "real")
+	if err := os.WriteFile(real, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := applecontainer.PrepareStaged(dir, "asb-c", stagedFor(dir, link)); err == nil {
+		t.Error("symlink source accepted")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- applecontainer.PrepareStaged(dir, "asb-c", stagedFor(dir, fifo)) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("FIFO source accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("PrepareStaged hangs on a FIFO source")
+	}
+}
+
+// Apple plans use HostVolume for home/cache state; a raw runtime named
+// volume mount is rejected fail-closed.
+
+func TestPrepareStagedRefusesInvalidContainer(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep")
+	if err := os.MkdirAll(keep, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", ".", "..", "/", "../keep", "a/b"} {
+		if err := applecontainer.PrepareStaged(dir, name, nil); err == nil {
+			t.Errorf("PrepareStaged(%q) accepted an invalid container name", name)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("an invalid name removed %s: %v", keep, err)
+	}
+}
+
+func TestInitCommandSetsLinuxHostname(t *testing.T) {
+	cfg := config.Defaults()
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-my-project", "192.168.65.1", applecontainer.GuestBinds{})
+	if !slices.Contains(cmd, "--hostname=asb-my-project") {
+		t.Errorf("init command lacks --hostname: %q", cmd)
+	}
+}
+
+// Every sandbox runs on its own network, named after its container, and
+// _init gets that network's gateway as its only DNS forwarder.
+
+func TestLowerUsesTheSandboxNetwork(t *testing.T) {
+	_, in := lowerFixture(t, []string{".git", ".agent-sandbox"}, config.Defaults())
+	args, _, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(args.Args, "--network")
+	if i < 0 || args.Args[i+1] != in.Container {
+		t.Errorf("--network = %q, want the container name %q", args.Args, in.Container)
+	}
+	if !slices.Contains(args.Args, "--vmnet-gateway=192.168.65.1") {
+		t.Errorf("PID 1 argv lacks --vmnet-gateway: %q", args.Args)
+	}
+}
+
+// A read-only file is remounted in place only if the mount that provides its
+// guest path is a host bind that maps the path to the file's own source.
+
+func TestCopyVolumeArgs(t *testing.T) {
+	args, err := applecontainer.CopyVolumeArgs("asb-p-1-home", "/Users/u/data/staging", "img", labels.VolumeInit("asb-p-1-home", map[string]string{
+		labels.Managed: labels.ManagedValue,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsSeq(args, []string{"run", "--rm",
+		"--label", labels.Managed + "=" + labels.ManagedValue,
+		"--label", labels.VolumeName + "=asb-p-1-home",
+	}) {
+		t.Errorf("migration argv lacks labels: %q", args)
+	}
+	if !slices.Contains(args, "DAC_OVERRIDE") {
+		t.Errorf("migration argv lacks DAC_OVERRIDE: %q", args)
+	}
+	if !containsSeq(args, []string{"-v", "asb-p-1-home:/from"}) {
+		t.Errorf("migration argv lacks old volume mount: %q", args)
+	}
+	if !containsSeq(args, []string{"--mount", "type=bind,source=/Users/u/data/staging,target=/to"}) {
+		t.Errorf("migration argv lacks staging bind: %q", args)
+	}
+	cmd := args[len(args)-1]
+	if !strings.Contains(cmd, "if [ ! -f /from/.agent-sandbox-volume ] || [ -L /from/.agent-sandbox-volume ]; then exit 0; fi") {
+		t.Errorf("migration script does not check the old regular marker: %q", cmd)
+	}
+	if !strings.Contains(cmd, "rm -rf /to/.agent-sandbox-volume") {
+		t.Errorf("migration script does not replace a non-regular marker: %q", cmd)
+	}
+	// Copy each top-level entry, not /from/. to /to/: virtiofs does not
+	// allow preserving the source root's times/mode on the bind mount root.
+	for _, want := range []string{
+		`for f in /from/* /from/.[!.]* /from/..?*; do`,
+		`[ -e "$f" ] || [ -L "$f" ] || continue`,
+		`cp -R --preserve=mode,timestamps "$f" /to/`,
+		"done",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("migration script lacks %q: %q", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "/from/. /to/") {
+		t.Errorf("migration script copies the source root onto the virtiofs bind root: %q", cmd)
+	}
+	if strings.Index(cmd, "cp -R") > strings.Index(cmd, "touch /to/.agent-sandbox-volume") {
+		t.Errorf("migration marker written before copy: %q", cmd)
+	}
+	if _, err := applecontainer.CopyVolumeArgs("asb-p-1-home", "/bad,path", "img", nil); err == nil {
+		t.Error("migration argv with path delimiter accepted")
 	}
 }

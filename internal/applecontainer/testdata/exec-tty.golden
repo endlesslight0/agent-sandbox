@@ -28,5 +28,12 @@ GOMODCACHE=/cache/go-mod
 --env
 GOCACHE=/cache/go-build
 asb-proj-1a2b3c4d-default
+/opt/agent-sandbox/bin/agent-sandbox
+_session
+--uid
+502
+--gid
+20
+--
 claude
 --help

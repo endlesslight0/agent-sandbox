@@ -3,6 +3,9 @@ _init
 --network=restricted
 --idle=10m0s
 --uid=502
+--net-profile=vmnet
+--hostname=asb-proj
+--vmnet-gateway=192.168.65.1
 --lock-ancestor=/Users/u/src/proj/.claude
 --ro-bind=/Users/u/src/proj/.envrc
 --ro-bind-from=/run/asb-files/0/kind.yaml:/Users/u/.kube/config

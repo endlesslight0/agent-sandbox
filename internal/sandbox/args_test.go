@@ -259,3 +259,27 @@ func TestSeccompCapsMatchPodmanCaps(t *testing.T) {
 		t.Errorf("podman run lacks %s: %q", want, args)
 	}
 }
+
+func TestGitConfigAdd(t *testing.T) {
+	env := GitSessionEnv("wt", "", "")
+	got := GitConfigAdd(env, "safe.directory", "*")
+	if got[0] != "GIT_CONFIG_COUNT=5" {
+		t.Errorf("count = %q", got[0])
+	}
+	if got[len(got)-2] != "GIT_CONFIG_KEY_4=safe.directory" || got[len(got)-1] != "GIT_CONFIG_VALUE_4=*" {
+		t.Errorf("appended = %q", got[len(got)-2:])
+	}
+	if len(GitConfigAdd(nil, "a", "b")) != 3 {
+		t.Error("empty env not handled")
+	}
+}
+
+// Without other GIT_CONFIG entries (git = "ro" on Apple) the numbering starts
+// at 0, and unrelated variables are left alone.
+func TestGitConfigAddWithoutExistingEntries(t *testing.T) {
+	got := GitConfigAdd([]string{"HOME=/Users/u", "A=b"}, "safe.directory", "*")
+	want := []string{"HOME=/Users/u", "A=b", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}

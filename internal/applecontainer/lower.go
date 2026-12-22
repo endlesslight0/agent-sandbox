@@ -3,16 +3,21 @@ package applecontainer
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/fspath"
+	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/sandbox"
@@ -91,7 +96,7 @@ type RunArgs struct {
 // are runtime read-only directory targets to verify before writing ready.
 type GuestBinds struct {
 	Ro     []string
-	RoFrom []string // "src:dst"
+	RoFrom []initd.Bind
 	// Lock are ancestor directories of read-only overlays that _init makes
 	// recursive self-bind mountpoints, so renaming a parent cannot move an
 	// overlay away and expose a writable path.
@@ -125,7 +130,7 @@ func Lower(in Input) (RunArgs, GuestBinds, error) {
 		command = in.CommandWithBinds(lm.binds)
 	}
 	if len(command) == 0 {
-		return RunArgs{}, GuestBinds{}, fmt.Errorf("no PID 1 command")
+		return RunArgs{}, GuestBinds{}, errors.New("no PID 1 command")
 	}
 	// The policy hash covers the rendered argv without labels, image and
 	// host addresses; binary sources are normalized in lm.policyMounts. Both
@@ -152,13 +157,13 @@ type loweredMounts struct {
 func lowerMounts(in Input) (loweredMounts, error) {
 	var lm loweredMounts
 	if in.Stat == nil {
-		return lm, fmt.Errorf("lowering needs a Stat callback")
+		return lm, errors.New("lowering needs a Stat callback")
 	}
 	if in.Resolve == nil {
-		return lm, fmt.Errorf("lowering needs a Resolve callback")
+		return lm, errors.New("lowering needs a Resolve callback")
 	}
 	if in.Plan.Worktree {
-		return lm, fmt.Errorf("worktree mode is not supported by Apple container yet")
+		return lm, errors.New("worktree mode is not supported by Apple container yet")
 	}
 	if !filepath.IsAbs(in.DataDir) || filepath.Clean(in.DataDir) != in.DataDir {
 		return lm, fmt.Errorf("lowering needs a clean absolute data dir, got %q", in.DataDir)
@@ -167,7 +172,7 @@ func lowerMounts(in Input) (loweredMounts, error) {
 		return lm, err
 	}
 	if len(in.Plan.Mounts) == 0 {
-		return lm, fmt.Errorf("the mount plan is empty")
+		return lm, errors.New("the mount plan is empty")
 	}
 	tree := in.Plan.Mounts[0]
 	if tree.Volume || tree.HostVolume || tree.RO {
@@ -263,7 +268,7 @@ func lowerMounts(in Input) (loweredMounts, error) {
 				lm.binds.RoRuntime = append(lm.binds.RoRuntime, target)
 				path := filepath.Join(dir, base)
 				lm.staged = append(lm.staged, Staged{Src: m.Src, Path: path})
-				lm.binds.RoFrom = append(lm.binds.RoFrom, target+"/"+base+":"+m.Dst)
+				lm.binds.RoFrom = append(lm.binds.RoFrom, initd.Bind{Src: target + "/" + base, Dst: m.Dst})
 				staged++
 				continue
 			}
@@ -290,12 +295,16 @@ func runArgs(in Input, l map[string]string, image string, mountArgs, command []s
 	args = append(args,
 		"--cap-drop", "ALL",
 		// SYS_ADMIN lets PID 1 apply the guest-side read-only binds and
-		// ancestor locks.
-		"--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "SYS_ADMIN",
+		// ancestor locks; DAC_OVERRIDE lets it create missing file-mount
+		// targets until the privilege drop.
+		"--cap-add", "NET_ADMIN", "--cap-add", "SETUID", "--cap-add", "SETGID", "--cap-add", "SYS_ADMIN", "--cap-add", "DAC_OVERRIDE",
 		"--memory", in.Resources.Memory,
 		"--cpus", strconv.FormatFloat(in.Resources.CPUs, 'f', -1, 64),
 		"--ulimit", "nproc="+strconv.Itoa(in.Resources.PIDs),
-		"--network", "default",
+		// Its own network, named after the container (EnsureNetwork), as
+		// pasta gives each Linux sandbox its own namespace: sandboxes cannot
+		// reach each other or Apple's builder VM on the default network.
+		"--network", in.Container,
 	)
 	args = append(args, mountArgs...)
 	if in.EnvFile != "" {
@@ -375,7 +384,7 @@ func checkHostVolumeSource(in Input, src string) error {
 // encoding. It applies to every Apple --mount path, internal ones included,
 // as fail-closed defense-in-depth for callers that bypass validation.
 func checkMountPath(src, dst string) error {
-	if strings.ContainsAny(src, ",=:") || strings.ContainsAny(dst, ",=:") {
+	if fspath.MountPathBadChars(src, "darwin") != "" || fspath.MountPathBadChars(dst, "darwin") != "" {
 		return fmt.Errorf("mount %s -> %s contains ',', '=' or ':', which Apple container's --mount or _init's SRC:DST syntax cannot express", src, dst)
 	}
 	return nil
@@ -397,6 +406,8 @@ func ConfigHash(in Input) (string, error) {
 }
 
 // ExecArgs returns the `container exec` argv for a session (spec 4.3).
+// Every command goes through the _session shim, which sets no_new_privs and
+// verifies the uid/capability state before execing the real command.
 func ExecArgs(in sandbox.ExecInput) []string {
 	args := []string{"exec", "-i"}
 	if in.TTY {
@@ -408,25 +419,125 @@ func ExecArgs(in sandbox.ExecInput) []string {
 		"--workdir", in.Workdir,
 	)
 	args = append(args, sandbox.SessionEnvArgs(in.Env)...)
-	args = append(args, in.Container)
+	args = append(args, in.Container, BinaryPath, "_session", "--uid", strconv.Itoa(in.UID), "--gid", strconv.Itoa(in.GID), "--")
 	return append(args, in.Cmd...)
 }
 
 // InitCommand is the Apple container's PID 1: the staged binary's _init plus
-// the guest-side binds.
-func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, binds GuestBinds) []string {
+// the guest-side read-only binds, the hostname, which Apple's CLI cannot set
+// (podman's --hostname does it on Linux), and the gateway of the sandbox's
+// own network, its DNS forwarder.
+func InitCommand(cfg config.Config, uid int, hostAddrs []netip.Prefix, hostname, gateway string, binds GuestBinds) []string {
 	cmd := sandbox.InitCommandAt(BinaryPath, cfg, uid, hostAddrs)
+	cmd = append(cmd, "--net-profile=vmnet", "--hostname="+hostname, "--vmnet-gateway="+gateway)
 	for _, p := range binds.Lock {
 		cmd = append(cmd, "--lock-ancestor="+p)
 	}
 	for _, p := range binds.Ro {
 		cmd = append(cmd, "--ro-bind="+p)
 	}
-	for _, p := range binds.RoFrom {
-		cmd = append(cmd, "--ro-bind-from="+p)
+	for _, b := range binds.RoFrom {
+		cmd = append(cmd, "--ro-bind-from="+b.String())
 	}
 	for _, p := range binds.RoRuntime {
 		cmd = append(cmd, "--ro-runtime="+p)
 	}
 	return cmd
+}
+
+// CopyVolumeArgs returns the one-shot `container run` that copies an old
+// named volume's contents (/from) into a staging host directory bind (/to)
+// during migration (spec 3.5). The script checks the old volume's marker
+// first and exits 0 without copying an uninitialized volume; the caller
+// checks whether the staging marker appeared. Optional label maps become
+// --label flags so an interrupted helper can be found and cleaned.
+func CopyVolumeArgs(volume, dir, image string, l ...map[string]string) ([]string, error) {
+	if strings.Contains(volume, ":") {
+		return nil, fmt.Errorf("volume %s contains ':', which Apple container's -v syntax cannot express", volume)
+	}
+	if err := checkMountPath(dir, "/to"); err != nil {
+		return nil, err
+	}
+	args := []string{"run", "--rm"}
+	for _, m := range l {
+		args = append(args, labels.Args(m)...)
+	}
+	args = append(args,
+		"--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
+		"--network", "none",
+		"-v", volume+":/from",
+		"--mount", "type=bind,source="+dir+",target=/to",
+	)
+	// Copy each top-level entry: /to is the root of a virtiofs host-directory
+	// bind, where cp cannot apply the source root's timestamps/mode to `.`.
+	cmd := "set -e\n" +
+		"if [ ! -f /from/" + engine.VolumeMarker + " ] || [ -L /from/" + engine.VolumeMarker + " ]; then exit 0; fi\n" +
+		"for f in /from/* /from/.[!.]* /from/..?*; do\n" +
+		"  [ -e \"$f\" ] || [ -L \"$f\" ] || continue\n" +
+		"  cp -R --preserve=mode,timestamps \"$f\" /to/\n" +
+		"done\n" +
+		"rm -rf /to/" + engine.VolumeMarker + "\n" +
+		"touch /to/" + engine.VolumeMarker + "\n"
+	return append(args, image, "sh", "-c", cmd), nil
+}
+
+// PrepareStaged materializes Lower's staged copies. It clears the
+// container's staging directory first, so stale files from an earlier
+// container with the same name can never be mounted into this one.
+func PrepareStaged(dataDir, container string, staged []Staged) error {
+	if err := engine.CheckStagedName(container); err != nil {
+		return err
+	}
+	root := engine.StagedDir(dataDir, container)
+	if err := os.RemoveAll(root); err != nil {
+		return err
+	}
+	if len(staged) == 0 {
+		return nil
+	}
+	for _, st := range staged {
+		if !fspath.Within(st.Path, root) {
+			return fmt.Errorf("staging path %s escapes %s", st.Path, root)
+		}
+		// Open once and look at the descriptor: the source may lie in a
+		// directory another sandbox can write, so nothing may be checked by
+		// path and then opened again. No-follow refuses a symlink (anywhere
+		// in the path on macOS) and non-blocking keeps a FIFO from hanging
+		// the open.
+		in, err := os.OpenFile(st.Src, os.O_RDONLY|openNoFollow|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return fmt.Errorf("staged mount source %s: %w", st.Src, err)
+		}
+		fi, err := in.Stat()
+		if err != nil {
+			_ = in.Close()
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			_ = in.Close()
+			return fmt.Errorf("staged mount source %s is not a regular file", st.Src)
+		}
+		if err := os.MkdirAll(filepath.Dir(st.Path), 0o700); err != nil {
+			_ = in.Close()
+			return err
+		}
+		out, err := os.OpenFile(st.Path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fi.Mode().Perm())
+		if err != nil {
+			_ = in.Close()
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			_ = in.Close()
+			return err
+		}
+		if err := out.Close(); err != nil {
+			_ = in.Close()
+			return err
+		}
+		if err := in.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
