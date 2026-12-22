@@ -5,12 +5,12 @@ package selfbin
 // StageForHost stages the embedded linux/arm64 binary on macOS: the running
 // Mach-O executable cannot run in the guest. The binary label is the hash
 // of the Linux binary, which is what actually runs in the sandbox.
-func StageForHost(_, dataDir string) (path, hash string, err error) {
+func StageForHost(_, dataDir string, opts ...StageOptions) (path, hash string, err error) {
 	b, err := LinuxBinary()
 	if err != nil {
 		return "", "", err
 	}
-	return StageBytes(b, dataDir)
+	return StageBytes(b, dataDir, opts...)
 }
 
 // HashForHost returns the hash StageForHost records.

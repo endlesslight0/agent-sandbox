@@ -22,9 +22,17 @@ import (
 // pruneAge is how old other versions' copies must be before Stage removes them.
 const pruneAge = 24 * time.Hour
 
+// StageOptions controls pruning of older staged binaries. On macOS a running
+// sandbox binds the whole content-addressed directory over virtiofs, so a
+// directory referenced by any existing container must not be deleted.
+type StageOptions struct {
+	Keep      []string // full binary hashes referenced by existing containers
+	SkipPrune bool     // e.g. the container list could not be read
+}
+
 // Stage copies exe to dataDir/bin/<hash[:16]>/agent-sandbox unless that copy
 // exists, and returns the copy's path and the binary's full sha256.
-func Stage(exe, dataDir string) (path, hash string, err error) {
+func Stage(exe, dataDir string, opts ...StageOptions) (path, hash string, err error) {
 	f, err := os.Open(exe)
 	if err != nil {
 		return "", "", err
@@ -35,14 +43,14 @@ func Stage(exe, dataDir string) (path, hash string, err error) {
 		return "", "", err
 	}
 	hash = hex.EncodeToString(h.Sum(nil))
-	return stage(hash, dataDir, func(dst string) error { return copyAtomic(exe, dst) })
+	return stage(hash, dataDir, func(dst string) error { return copyAtomic(exe, dst) }, opts...)
 }
 
 // StageBytes stages data instead of a file. It is the darwin path: the
 // bytes come from go:embed (LinuxBinary), not from os.Executable.
-func StageBytes(data []byte, dataDir string) (path, hash string, err error) {
+func StageBytes(data []byte, dataDir string, opts ...StageOptions) (path, hash string, err error) {
 	hash = HashBytes(data)
-	return stage(hash, dataDir, func(dst string) error { return writeAtomic(data, dst) })
+	return stage(hash, dataDir, func(dst string) error { return writeAtomic(data, dst) }, opts...)
 }
 
 // Hash returns the sha256 of the binary at exe, as Stage records it.
@@ -65,7 +73,7 @@ func HashBytes(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func stage(hash, dataDir string, write func(dst string) error) (string, string, error) {
+func stage(hash, dataDir string, write func(dst string) error, opts ...StageOptions) (string, string, error) {
 	binDir := filepath.Join(dataDir, "bin")
 	dir := filepath.Join(binDir, hash[:16])
 	path := filepath.Join(dir, "agent-sandbox")
@@ -78,7 +86,7 @@ func stage(hash, dataDir string, write func(dst string) error) (string, string, 
 	if err := write(path); err != nil {
 		return "", "", err
 	}
-	prune(binDir, hash[:16])
+	prune(binDir, hash[:16], opts...)
 	return path, hash, nil
 }
 
@@ -119,15 +127,32 @@ func writeAtomicFrom(dst string, r io.Reader) error {
 	return os.Rename(tmp.Name(), dst)
 }
 
-// prune removes other versions' copies older than pruneAge. A running
-// sandbox is unaffected: its bind mount holds the old inode.
-func prune(binDir, keep string) {
+// prune removes other versions' copies older than pruneAge. On Linux a
+// running sandbox's single-file bind mount holds the old inode. On macOS the
+// whole directory is a live virtiofs share, so hashes in Keep (or all
+// pruning when SkipPrune is set) are preserved.
+func prune(binDir, keep string, opts ...StageOptions) {
+	var o StageOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	if o.SkipPrune {
+		return
+	}
+	keepDirs := map[string]bool{keep: true}
+	for _, h := range o.Keep {
+		if len(h) < 16 {
+			// An unrecognised hash cannot be matched safely: keep everything.
+			return
+		}
+		keepDirs[h[:16]] = true
+	}
 	entries, err := os.ReadDir(binDir)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if e.Name() == keep {
+		if keepDirs[e.Name()] {
 			continue
 		}
 		fi, err := e.Info()

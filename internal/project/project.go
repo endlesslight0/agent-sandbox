@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"k8c.io/agent-sandbox/internal/fspath"
@@ -104,10 +105,23 @@ func MapWorkdir(cwd, root, mountedRoot string) string {
 // anything above it, or anything overlapping a protected directory. home and
 // root must be real paths.
 func CheckRoot(root, home string, protected []string) error {
+	return checkRoot(root, home, protected, runtime.GOOS)
+}
+
+// checkRoot is CheckRoot for the host platform goos, which selects the
+// mount-syntax rules and the macOS /.vol alias check.
+func checkRoot(root, home string, protected []string, goos string) error {
 	root = fspath.Canonical(root)
 	home = fspath.Canonical(home)
-	if strings.ContainsAny(root, ":,") {
+	bad := fspath.MountPathBadChars(root, goos)
+	if strings.ContainsAny(bad, ":,") {
 		return fmt.Errorf("project root %s contains ':' or ',', which podman mount syntax cannot express", root)
+	}
+	if strings.Contains(bad, "=") {
+		return fmt.Errorf("project root %s contains '=', which Apple container's --mount syntax cannot express", root)
+	}
+	if goos == "darwin" && fspath.IsVolAlias(root) {
+		return fmt.Errorf("project root %s is a /.vol alias, which cannot be checked against the protected paths", root)
 	}
 	if fspath.Within(home, root) {
 		return fmt.Errorf("project root %s is $HOME or above it; run agent-sandbox inside a project (a .git in $HOME, such as a dotfiles repo, also causes this)", root)

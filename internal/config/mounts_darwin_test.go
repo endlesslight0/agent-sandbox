@@ -16,14 +16,11 @@ import (
 // tested against the real filesystem.
 func darwinAliasEnv(t *testing.T) Env {
 	t.Helper()
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	base := testTempRoot(t)
 	parent := filepath.Join(base, "Parent")
 	home := filepath.Join(parent, "Home")
 	for _, d := range []string{
-		".ssh", ".config", ".local/share/Agent-Sandbox",
+		"Library/Keychains", ".ssh", ".config", ".local/share/Agent-Sandbox",
 		"Src/Proj/.git", "Notes",
 	} {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
@@ -34,7 +31,7 @@ func darwinAliasEnv(t *testing.T) Env {
 		t.Fatal(err)
 	}
 	for _, f := range []string{
-		".ssh/id", ".config/config.toml",
+		"Library/Keychains/key", ".ssh/id", ".config/config.toml",
 		".local/share/Agent-Sandbox/state", "Src/Proj/file.txt", "Notes/todo.txt",
 	} {
 		if err := os.WriteFile(filepath.Join(home, f), []byte("x"), 0o600); err != nil {
@@ -96,7 +93,7 @@ func TestDarwinMountAliasesRefused(t *testing.T) {
 		path    string
 		wantErr string
 	}{
-		{"protected ssh case", filepath.Join(env.Home, ".ssh", "id"), "protected"},
+		{"protected library case", filepath.Join(env.Home, "Library", "Keychains", "key"), "protected"},
 		{"home case", env.Home, "not allowed"},
 		{"config dir case", filepath.Join(env.ConfigHome, "config.toml"), "protected"},
 		{"data dir case", filepath.Join(env.DataDir, "state"), "protected"},
@@ -175,5 +172,24 @@ func TestDarwinMountAliasesRefused(t *testing.T) {
 		t.Errorf("mount with case-variant guest dst: %v", err)
 	} else if got.Dst != dst {
 		t.Errorf("resolved dst = %q, want clean expanded %q", got.Dst, dst)
+	}
+}
+
+// On macOS both source and destination '=' are refused during config
+// validation because Apple container's --mount syntax cannot express them.
+func TestDarwinResolveMountRefusesEquals(t *testing.T) {
+	env := mountEnv(t)
+	srcWithEq := filepath.Join(env.Home, "data", "a=b")
+	if err := os.MkdirAll(srcWithEq, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveMount(Mount{Src: srcWithEq, Dst: "/x", RO: true}, env); err == nil ||
+		!strings.Contains(err.Error(), "'='") || !strings.Contains(err.Error(), "not allowed in mount paths") {
+		t.Errorf("source with '=' = %v, want clear macOS refusal", err)
+	}
+	src := filepath.Join(env.Home, "data")
+	if _, err := resolveMount(Mount{Src: src, Dst: "/x=a", RO: true}, env); err == nil ||
+		!strings.Contains(err.Error(), "'='") || !strings.Contains(err.Error(), "not allowed in mount paths") {
+		t.Errorf("destination with '=' = %v, want clear macOS refusal", err)
 	}
 }
