@@ -9,5 +9,7 @@ _init
 --lock-ancestor=/Users/u/src/proj/.claude
 --ro-bind=/Users/u/src/proj/.envrc
 --ro-bind-from=/run/asb-files/0/kind.yaml:/Users/u/.kube/config
+--bind-from=/run/asb-shares/0/settings.json:/Users/u/.config/x/settings.json
+--detach=/run/asb-shares/0
 --ro-runtime=/Users/u/src/proj/.claude/hooks
 --ro-runtime=/run/asb-files/0

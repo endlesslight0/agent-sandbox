@@ -18,7 +18,7 @@ type mountinfoEntry struct {
 // with at least the mount-point field is retained even when the mount-options
 // field is missing (valid=false), so no predicate mistakes a malformed line for
 // an absent one: the read-only and mount-point checks treat it as not a valid
-// mount point (fail closed).
+// mount point, and CheckDetached treats it as mounted (all fail closed).
 func parseMountinfo(data []byte) map[string]mountinfoEntry {
 	mounted := map[string]mountinfoEntry{}
 	for line := range strings.SplitSeq(string(data), "\n") {
@@ -71,6 +71,20 @@ func CheckMountPoints(mountinfo []byte, targets []string) error {
 	return nil
 }
 
+// CheckDetached verifies that no target is still a mount point. A read-write
+// file's shared parent directory must be gone before the ready file exists:
+// mounted, it would expose the file's siblings to sessions. A malformed line
+// that names the target counts as mounted (fail closed).
+func CheckDetached(mountinfo []byte, targets []string) error {
+	mounted := parseMountinfo(mountinfo)
+	for _, t := range targets {
+		if _, ok := mounted[t]; ok {
+			return fmt.Errorf("%s is still mounted; refusing to run with it reachable", t)
+		}
+	}
+	return nil
+}
+
 // unescapeMountinfo decodes the octal escapes the kernel uses for space,
 // tab, newline and backslash in mount points.
 func unescapeMountinfo(s string) string {
@@ -88,7 +102,7 @@ func unescapeMountinfo(s string) string {
 
 func isOctal(b byte) bool { return b >= '0' && b <= '7' }
 
-// Bind is one parsed --ro-bind-from source/destination pair.
+// Bind is one parsed --ro-bind-from or --bind-from source/destination pair.
 type Bind struct {
 	Src string
 	Dst string
@@ -114,8 +128,8 @@ func (b Bind) Validate(flag string) error {
 	return nil
 }
 
-// ParseBindFrom parses a --ro-bind-from CLI flag value and validates it; this
-// is the only place the SRC:DST encoding is decoded.
+// ParseBindFrom parses a --ro-bind-from or --bind-from CLI flag value and
+// validates it; this is the only place the SRC:DST encoding is decoded.
 func ParseBindFrom(flag, s string) (Bind, error) {
 	src, dst, ok := strings.Cut(s, ":")
 	if !ok {

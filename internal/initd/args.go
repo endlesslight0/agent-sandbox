@@ -79,6 +79,8 @@ func newFlagSet(o *Options) *pflag.FlagSet {
 	fs.StringArrayVar(&o.HostAddrs, "host-addr", nil, "host interface address (addr/bits) to block in restricted rules")
 	fs.StringArrayVar(&o.RoBinds, "ro-bind", nil, "guest path remounted read-only before the privilege drop")
 	fs.Var(&bindList{flag: "ro-bind-from", binds: &o.RoBindFrom}, "ro-bind-from", "SRC:DST, bind a staged read-only file over DST before the privilege drop")
+	fs.Var(&bindList{flag: "bind-from", binds: &o.BindFrom}, "bind-from", "SRC:DST, bind a read-write file from a shared directory over DST before the privilege drop")
+	fs.StringArrayVar(&o.Detach, "detach", nil, "shared directory to unmount once the --bind-from files are bound")
 	fs.StringArrayVar(&o.LockAncestors, "lock-ancestor", nil, "guest directory to make a mountpoint so a protected overlay's parent cannot be renamed")
 	fs.StringArrayVar(&o.RoRuntime, "ro-runtime", nil, "runtime read-only directory mount target to verify before the privilege drop")
 	fs.StringVar(&o.Hostname, "hostname", "", "guest hostname, set before the privilege drop (Apple container)")

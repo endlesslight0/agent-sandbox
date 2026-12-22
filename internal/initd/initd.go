@@ -34,6 +34,9 @@ const (
 	ProxyID = 65533
 	// ProxyAddr is where the allowlist proxy listens.
 	ProxyAddr = "127.0.0.1:3128"
+	// SharesDir holds the shared parent directories of read-write file mounts
+	// (Apple container); --detach unmounts only directories directly in it.
+	SharesDir = "/run/asb-shares"
 )
 
 // Options are the _init flags plus test hooks.
@@ -52,6 +55,13 @@ type Options struct {
 	// them after nftables and before the privilege drop (spec 4.2).
 	RoBinds    []string // paths remounted read-only in place
 	RoBindFrom []Bind   // staged files bound over Dst
+	// BindFrom are read-write file mounts (Apple container): files in a
+	// shared parent directory bound over Dst, applied before the read-only
+	// overlays so those win where they overlap. Detach are those shared
+	// directories (under SharesDir), unmounted right after the binds so
+	// sessions see the files and not their siblings.
+	BindFrom []Bind
+	Detach   []string
 	// LockAncestors are guest directories that must be mountpoints so a
 	// read-only overlay's parent directory cannot be renamed to move the
 	// overlay away and expose a writable path.
@@ -111,6 +121,16 @@ func (o Options) Validate() error {
 	for _, b := range o.RoBindFrom {
 		if err := b.Validate("ro-bind-from"); err != nil {
 			return err
+		}
+	}
+	for _, b := range o.BindFrom {
+		if err := b.Validate("bind-from"); err != nil {
+			return err
+		}
+	}
+	for _, d := range o.Detach {
+		if filepath.Clean(d) != d || filepath.Dir(d) != SharesDir {
+			return fmt.Errorf("--detach %q: want a directory directly under %s", d, SharesDir)
 		}
 	}
 	for _, p := range o.LockAncestors {

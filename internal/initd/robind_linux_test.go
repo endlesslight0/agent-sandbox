@@ -173,59 +173,64 @@ func TestEnsureEmptyFileConcurrent(t *testing.T) {
 }
 
 // A target or parent swapped for a symlink between ensureEmptyFile and bind
-// must be refused before mount(2) can follow it.
-func TestBindRORefusesSwappedSymlinkTarget(t *testing.T) {
-	base := t.TempDir()
-	src := filepath.Join(base, "src")
-	if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	home := filepath.Join(base, "home")
-	dst := filepath.Join(home, ".kube", "config")
-	if err := ensureEmptyFile(dst); err != nil {
-		t.Fatal(err)
-	}
-	// A symlinked source is refused too.
-	linkSrc := filepath.Join(base, "link-src")
-	if err := os.Symlink(src, linkSrc); err != nil {
-		t.Fatal(err)
-	}
-	if err := bindRO(linkSrc, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("bind from symlink source: %v, want symlink refusal", err)
-	}
-	outside := filepath.Join(base, "outside")
-	if err := os.WriteFile(outside, []byte("safe"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Swap the final target for a symlink.
-	if err := os.Remove(dst); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, dst); err != nil {
-		t.Fatal(err)
-	}
-	if err := bindRO(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("bind through final symlink: %v, want symlink refusal", err)
-	}
-	// Swap the parent directory for a symlink too.
-	if err := os.RemoveAll(filepath.Join(home, ".kube")); err != nil {
-		t.Fatal(err)
-	}
-	outsideDir := filepath.Join(base, "outside-dir")
-	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outsideDir, filepath.Join(home, ".kube")); err != nil {
-		t.Fatal(err)
-	}
-	if err := bindRO(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
-		t.Errorf("bind through parent symlink: %v, want symlink refusal", err)
-	}
-	if b, _ := os.ReadFile(outside); string(b) != "safe" {
-		t.Errorf("outside file changed: %q", b)
-	}
-	if ents, _ := os.ReadDir(outsideDir); len(ents) != 0 {
-		t.Errorf("bind created entries outside: %v", ents)
+// must be refused before mount(2) can follow it, for writable and read-only
+// binds alike.
+func TestBindRefusesSwappedSymlinkTarget(t *testing.T) {
+	for name, bindFn := range map[string]func(string, string) error{"bind": bind, "bindRO": bindRO} {
+		t.Run(name, func(t *testing.T) {
+			base := t.TempDir()
+			src := filepath.Join(base, "src")
+			if err := os.WriteFile(src, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			home := filepath.Join(base, "home")
+			dst := filepath.Join(home, ".kube", "config")
+			if err := ensureEmptyFile(dst); err != nil {
+				t.Fatal(err)
+			}
+			// A symlinked source is refused too.
+			linkSrc := filepath.Join(base, "link-src")
+			if err := os.Symlink(src, linkSrc); err != nil {
+				t.Fatal(err)
+			}
+			if err := bindFn(linkSrc, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("bind from symlink source: %v, want symlink refusal", err)
+			}
+			outside := filepath.Join(base, "outside")
+			if err := os.WriteFile(outside, []byte("safe"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Swap the final target for a symlink.
+			if err := os.Remove(dst); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, dst); err != nil {
+				t.Fatal(err)
+			}
+			if err := bindFn(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("bind through final symlink: %v, want symlink refusal", err)
+			}
+			// Swap the parent directory for a symlink too.
+			if err := os.RemoveAll(filepath.Join(home, ".kube")); err != nil {
+				t.Fatal(err)
+			}
+			outsideDir := filepath.Join(base, "outside-dir")
+			if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideDir, filepath.Join(home, ".kube")); err != nil {
+				t.Fatal(err)
+			}
+			if err := bindFn(src, dst); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Errorf("bind through parent symlink: %v, want symlink refusal", err)
+			}
+			if b, _ := os.ReadFile(outside); string(b) != "safe" {
+				t.Errorf("outside file changed: %q", b)
+			}
+			if ents, _ := os.ReadDir(outsideDir); len(ents) != 0 {
+				t.Errorf("bind created entries outside: %v", ents)
+			}
+		})
 	}
 }
 
@@ -338,6 +343,32 @@ func TestEnsureBindDirOwnership(t *testing.T) {
 	}
 }
 
+// runMountNamespaceTest runs the calling test as a helper inside a private
+// mount namespace via unshare. Sandboxed CI environments (for example a Prow
+// pod) may allow unshare but not changing mount propagation. Probe the exact
+// namespace setup and skip instead of failing a test that needs real mount
+// privileges, unless ASB_REQUIRE_MOUNTNS is set (any non-empty value):
+// privileged CI sets it so a broken namespace setup fails instead of silently
+// skipping mount tests.
+func runMountNamespaceTest(t *testing.T, helperEnv string) {
+	t.Helper()
+	skip := t.Skipf
+	if os.Getenv("ASB_REQUIRE_MOUNTNS") != "" {
+		skip = t.Fatalf
+	}
+	if _, err := exec.LookPath("unshare"); err != nil {
+		skip("unshare unavailable: %v", err)
+	}
+	if out, err := exec.Command("unshare", "-rm", "--propagation", "private", "true").CombinedOutput(); err != nil {
+		skip("mount namespaces unavailable: %v\n%s", err, out)
+	}
+	cmd := exec.Command("unshare", "-rm", "--propagation", "private", os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), helperEnv+"=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mount-namespace helper failed: %v\n%s", err, out)
+	}
+}
+
 // Renaming a parent directory of a read-only overlay would move the mount
 // with it and leave a writable path on the host (the original critical
 // bypass). With the ancestor lock applied, the parent is a mount point and
@@ -354,7 +385,7 @@ func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
 		if err := os.WriteFile(settings, []byte("{}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := applyBinds([]string{hooks, settings}, nil, []string{claude}, nil); err != nil {
+		if err := applyBinds([]string{hooks, settings}, nil, nil, nil, []string{claude}, nil); err != nil {
 			t.Fatalf("applyBinds: %v", err)
 		}
 		t.Cleanup(func() {
@@ -376,26 +407,94 @@ func TestApplyBindsLocksAncestorAgainstParentRename(t *testing.T) {
 		}
 		return
 	}
-	// Sandboxed CI environments (for example a Prow pod) may allow unshare
-	// but not changing mount propagation. Probe the exact namespace setup
-	// and skip instead of failing a test that needs real mount privileges,
-	// unless ASB_REQUIRE_MOUNTNS is set (any non-empty value): privileged CI
-	// sets it so a broken namespace setup fails instead of silently skipping
-	// the only test of the ancestor lock.
-	skip := t.Skipf
-	if os.Getenv("ASB_REQUIRE_MOUNTNS") != "" {
-		skip = t.Fatalf
+	runMountNamespaceTest(t, "ASB_MOUNT_LOCK_HELPER")
+}
+
+// A read-write file bind stays writable and reaches the shared file, then
+// the shared parent directory is detached so its siblings are unreachable;
+// read-only overlays applied afterwards still win where they overlap.
+func TestApplyBindsRWFileDetachAndReadOnlyOverlap(t *testing.T) {
+	if os.Getenv("ASB_MOUNT_RW_HELPER") == "1" {
+		base := t.TempDir()
+		srcDir := filepath.Join(base, "src")
+		shared := filepath.Join(base, "share")
+		for _, d := range []string{srcDir, shared} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "cfg"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "sibling"), []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mount(srcDir, shared, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			t.Fatalf("mounting shared dir: %v", err)
+		}
+		t.Cleanup(func() { _ = unix.Unmount(shared, unix.MNT_DETACH) })
+		dst := filepath.Join(base, "home", ".tool", "config")
+		if err := applyBinds(nil, nil, []Bind{{Src: filepath.Join(shared, "cfg"), Dst: dst}}, []string{shared}, nil, nil); err != nil {
+			t.Fatalf("applyBinds rw bind: %v", err)
+		}
+		if b, err := os.ReadFile(dst); err != nil || string(b) != "one\n" {
+			t.Fatalf("bound file = %q, %v; want one", b, err)
+		}
+		if err := os.WriteFile(dst, []byte("two\n"), 0o600); err != nil {
+			t.Fatalf("writing the rw bind: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(srcDir, "cfg")); err != nil || string(b) != "two\n" {
+			t.Errorf("shared file after write = %q, %v; want two", b, err)
+		}
+		if ents, err := os.ReadDir(shared); err != nil || len(ents) != 0 {
+			t.Errorf("detached share still exposes entries: %v, %v", ents, err)
+		}
+		if _, err := os.Stat(filepath.Join(shared, "sibling")); !os.IsNotExist(err) {
+			t.Errorf("sibling reachable after detach: %v", err)
+		}
+		mi, err := os.ReadFile("/proc/self/mountinfo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckDetached(mi, []string{shared}); err != nil {
+			t.Errorf("CheckDetached after detach = %v", err)
+		}
+		// A read-only overlay on the same destination applied afterwards
+		// must win and be read-only.
+		roSrc := filepath.Join(base, "ro")
+		if err := os.WriteFile(roSrc, []byte("ro\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyBinds(nil, []Bind{{Src: roSrc, Dst: dst}}, nil, nil, nil, nil); err != nil {
+			t.Fatalf("applyBinds ro overlay: %v", err)
+		}
+		t.Cleanup(func() {
+			// The read-only overlay is stacked on the read-write bind.
+			for range 2 {
+				_ = unix.Unmount(dst, unix.MNT_DETACH)
+			}
+		})
+		if b, err := os.ReadFile(dst); err != nil || string(b) != "ro\n" {
+			t.Errorf("read-only overlay did not win: %q, %v", b, err)
+		}
+		if err := os.WriteFile(dst, []byte("x\n"), 0o600); !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.EACCES) {
+			t.Errorf("writing the read-only overlay = %v, want EROFS/EACCES", err)
+		}
+		// Detaching a directory that is not mounted fails closed.
+		if err := applyBinds(nil, nil, nil, []string{shared}, nil, nil); err == nil || !strings.Contains(err.Error(), "detaching") {
+			t.Errorf("detaching a non-mount = %v, want error", err)
+		}
+		return
 	}
-	if _, err := exec.LookPath("unshare"); err != nil {
-		skip("unshare unavailable: %v", err)
-	}
-	if out, err := exec.Command("unshare", "-rm", "--propagation", "private", "true").CombinedOutput(); err != nil {
-		skip("mount namespaces unavailable: %v\n%s", err, out)
-	}
-	cmd := exec.Command("unshare", "-rm", "--propagation", "private", os.Args[0], "-test.run=^TestApplyBindsLocksAncestorAgainstParentRename$")
-	cmd.Env = append(os.Environ(), "ASB_MOUNT_LOCK_HELPER=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("mount-namespace helper failed: %v\n%s", err, out)
+	runMountNamespaceTest(t, "ASB_MOUNT_RW_HELPER")
+}
+
+// A missing read-write bind source fails before mounting anything.
+func TestApplyBindsRefusesMissingRWSource(t *testing.T) {
+	base := t.TempDir()
+	dst := filepath.Join(base, "dst")
+	if err := applyBinds(nil, nil, []Bind{{Src: filepath.Join(base, "missing"), Dst: dst}}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "bind source") {
+		t.Errorf("missing rw source = %v, want bind source refusal", err)
 	}
 }
 

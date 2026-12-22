@@ -1,7 +1,9 @@
 package applecontainer_test
 
 import (
+	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -94,7 +96,8 @@ func lowerFixture(t *testing.T, deny []string, cfg config.Config) (project.Proje
 			}
 			return isDir, nil
 		},
-		Resolve: func(p string) (string, error) { return p, nil },
+		Resolve:    func(p string) (string, error) { return p, nil },
+		CheckShare: func(string) error { return nil },
 	}
 }
 
@@ -354,6 +357,7 @@ func TestLowerRecordsExpectedSourceTypes(t *testing.T) {
 	root := "/Users/u/src/proj"
 	dirMount := "/Users/u/data"
 	stagedFile := "/Users/u/.kube/kind.yaml"
+	rwFile := "/Users/u/notes/settings.json"
 	binDir := dataDir + "/bin/0123456789abcdef"
 	homeDir := dataDir + "/volumes/p-home"
 	_, in := lowerFixture(t, nil, config.Defaults())
@@ -361,6 +365,7 @@ func TestLowerRecordsExpectedSourceTypes(t *testing.T) {
 		{Src: root, Dst: root},
 		{Src: dirMount, Dst: "/data"},
 		{Src: stagedFile, Dst: "/Users/u/.kube/config", RO: true},
+		{Src: rwFile, Dst: "/Users/u/.tool/settings.json"},
 		{Src: binDir + "/agent-sandbox", Dst: mounts.BinaryPath, RO: true},
 		{Src: homeDir, Dst: "/Users/u", HostVolume: true},
 	}}
@@ -368,7 +373,7 @@ func TestLowerRecordsExpectedSourceTypes(t *testing.T) {
 		switch p {
 		case root, dirMount, binDir, homeDir:
 			return true, nil
-		case stagedFile:
+		case stagedFile, rwFile:
 			return false, nil
 		}
 		t.Fatalf("unexpected Stat(%q)", p)
@@ -382,8 +387,12 @@ func TestLowerRecordsExpectedSourceTypes(t *testing.T) {
 		{Mount: 0, Path: root, Type: applecontainer.SourceDirectory},
 		{Mount: 1, Path: dirMount, Type: applecontainer.SourceDirectory},
 		{Mount: 2, Path: stagedFile, Type: applecontainer.SourceFile},
-		{Mount: 3, Path: binDir, Type: applecontainer.SourceDirectory},
-		{Mount: 4, Path: homeDir, Type: applecontainer.SourceDirectory},
+		{Mount: 3, Path: rwFile, Type: applecontainer.SourceFile},
+		// The read-write file's shared parent directory is a directory bind
+		// source too: Stage revalidates it and re-runs CheckShare.
+		{Mount: 3, Path: "/Users/u/notes", Type: applecontainer.SourceDirectory, Share: true},
+		{Mount: 4, Path: binDir, Type: applecontainer.SourceDirectory},
+		{Mount: 5, Path: homeDir, Type: applecontainer.SourceDirectory},
 	}
 	if diff := cmp.Diff(want, args.Sources); diff != "" {
 		t.Errorf("Sources (-want +got):\n%s", diff)
@@ -400,6 +409,7 @@ func TestLowerRefusesReResolvedOrSymlinkedSource(t *testing.T) {
 		resolveAs string
 	}{
 		{"directory swapped to symlink", mounts.Mount{Src: root + "/notes", Dst: root + "/notes"}, "/Users/u/.ssh"},
+		{"rw file swapped to symlink", mounts.Mount{Src: "/Users/u/notes/settings.json", Dst: "/Users/u/.tool/settings.json"}, "/Users/u/.ssh/id_rsa"},
 		{"staged file swapped to symlink", mounts.Mount{Src: "/Users/u/notes/kind.yaml", Dst: "/Users/u/.kube/config", RO: true}, "/Users/u/.ssh/id_rsa"},
 	}
 	for _, tc := range cases {
@@ -527,6 +537,51 @@ func TestLowerRefusesUnrepresentableStagedFileName(t *testing.T) {
 				t.Fatalf("Lower with staged basename %q = %v, want early refusal", tc.base, err)
 			}
 		})
+	}
+}
+
+// A read-write file mount's basename and destination go into the guest bind
+// (--bind-from) and its folder into --mount: ',', '=' and ':' cannot be
+// expressed there, so a plan that bypassed config validation fails closed.
+func TestLowerRefusesUnrepresentableRWFile(t *testing.T) {
+	root := "/Users/u/src/proj"
+	for _, tc := range []struct {
+		name, src, dst string
+	}{
+		{"comma basename", "/Users/u/notes/a,b.json", "/Users/u/.tool/settings.json"},
+		{"equals basename", "/Users/u/notes/a=b.json", "/Users/u/.tool/settings.json"},
+		{"colon basename", "/Users/u/notes/a:b.json", "/Users/u/.tool/settings.json"},
+		{"comma destination", "/Users/u/notes/settings.json", "/Users/u/.tool/a,b.json"},
+		{"equals destination", "/Users/u/notes/settings.json", "/Users/u/.tool/a=b.json"},
+		{"colon destination", "/Users/u/notes/settings.json", "/Users/u/.tool/a:b.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, in := lowerFixture(t, nil, config.Defaults())
+			in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+				{Src: root, Dst: root},
+				{Src: tc.src, Dst: tc.dst},
+			}}
+			in.Stat = func(p string) (bool, error) { return p == root, nil }
+			if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "cannot express") {
+				t.Fatalf("Lower(rw file %s -> %s) = %v, want early refusal", tc.src, tc.dst, err)
+			}
+		})
+	}
+}
+
+// The shared parent directory of a read-write file is a --mount source: a ':'
+// in it is refused before the share is planned.
+func TestLowerRefusesUnrepresentableShareParent(t *testing.T) {
+	root := "/Users/u/src/proj"
+	src := "/Users/u/notes:x/settings.json"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: src, Dst: "/Users/u/.tool/settings.json"},
+	}}
+	in.Stat = func(p string) (bool, error) { return p == root, nil }
+	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "cannot express") {
+		t.Fatalf("Lower(shared parent with colon) = %v, want early refusal", err)
 	}
 }
 
@@ -763,6 +818,8 @@ func TestInitCommandGoldenBinds(t *testing.T) {
 		Lock:      []string{"/Users/u/src/proj/.claude"},
 		Ro:        []string{"/Users/u/src/proj/.envrc"},
 		RoFrom:    []initd.Bind{{Src: "/run/asb-files/0/kind.yaml", Dst: "/Users/u/.kube/config"}},
+		RwFrom:    []initd.Bind{{Src: "/run/asb-shares/0/settings.json", Dst: "/Users/u/.config/x/settings.json"}},
+		Detach:    []string{"/run/asb-shares/0"},
 		RoRuntime: []string{"/Users/u/src/proj/.claude/hooks", "/run/asb-files/0"},
 	}
 	golden(t, "init-binds", applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds))
@@ -908,13 +965,143 @@ func TestLowerRefusesReadOnlyVolumeMount(t *testing.T) {
 	}
 }
 
-// A read-write single-file mount is refused until its lowering lands.
-func TestLowerRefusesRWFileMount(t *testing.T) {
+// A read-write file mount shares the file's real parent directory, which
+// _init detaches after binding the file: writes reach the host file itself,
+// as through a podman single-file bind mount, and siblings stay out of
+// sessions. Two files in one directory share it once.
+func TestLowerRWFileMount(t *testing.T) {
 	cfg := config.Defaults()
-	cfg.Mounts = []config.Mount{{Src: "/Users/u/.kube/kind.yaml", Dst: "/Users/u/.kube/config"}}
+	cfg.Mounts = []config.Mount{
+		{Src: "/Users/u/.kube/kind.yaml", Dst: "/Users/u/.kube/config"},
+		{Src: "/Users/u/.kube/other.yaml", Dst: "/Users/u/.kube/other"},
+	}
 	_, in := lowerFixture(t, []string{".git"}, cfg)
-	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "single-file read-write") {
-		t.Errorf("rw file mount: %v, want refusal", err)
+	in.Resolve = func(p string) (string, error) { return p, nil }
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(args.Staged) != 0 {
+		t.Errorf("read-write files staged: %+v", args.Staged)
+	}
+	wantArgs := []string{"--mount", "type=bind,source=/Users/u/.kube,target=/run/asb-shares/0"}
+	if !containsSeq(args.Args, wantArgs) {
+		t.Errorf("run argv lacks %q:\n%q", wantArgs, args.Args)
+	}
+	if n := strings.Count(strings.Join(args.Args, "\n"), "type=bind,source=/Users/u/.kube,target=/run/asb-shares/0"); n != 1 {
+		t.Errorf("parent shared %d times in run mounts", n)
+	}
+	want := applecontainer.GuestBinds{
+		RwFrom: []initd.Bind{
+			{Src: "/run/asb-shares/0/kind.yaml", Dst: "/Users/u/.kube/config"},
+			{Src: "/run/asb-shares/0/other.yaml", Dst: "/Users/u/.kube/other"},
+		},
+		Detach: []string{"/run/asb-shares/0"},
+		// The home volume at /Users/u is the outer governor of the segment
+		// holding the project mount, so /Users/u/src is locked as well.
+		Lock:      []string{"/Users/u/src"},
+		RoRuntime: []string{"/Users/u/src/proj/.git", "/opt/agent-sandbox/bin"},
+	}
+	if diff := cmp.Diff(want, binds); diff != "" {
+		t.Errorf("binds (-want +got):\n%s", diff)
+	}
+	cmd := applecontainer.InitCommand(cfg, 502, nil, "asb-proj", "192.168.65.1", binds)
+	for _, a := range []string{"--bind-from=/run/asb-shares/0/kind.yaml:/Users/u/.kube/config", "--detach=/run/asb-shares/0"} {
+		if !slices.Contains(cmd, a) {
+			t.Errorf("init command lacks %s: %q", a, cmd)
+		}
+	}
+}
+
+// lowerRWFile must use the validated source without resolving it a second
+// time, and must re-run CheckShare on the shared parent directory.
+func TestLowerRWFileUsesValidatedSourceAndRechecksCheckShare(t *testing.T) {
+	root := "/Users/u/src/proj"
+	src := "/Users/u/notes/settings.json"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: src, Dst: "/Users/u/.tool/settings.json"},
+	}}
+	in.Stat = func(p string) (bool, error) { return p == root, nil }
+	resolveCalls := 0
+	in.Resolve = func(p string) (string, error) {
+		if p == src {
+			resolveCalls++
+			if resolveCalls > 1 {
+				return "", errors.New("resolved twice")
+			}
+		}
+		return p, nil
+	}
+	var checked []string
+	in.CheckShare = func(dir string) error {
+		checked = append(checked, dir)
+		return nil
+	}
+	args, binds, err := applecontainer.Lower(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolveCalls != 1 {
+		t.Errorf("Resolve called %d times for the rw source, want 1", resolveCalls)
+	}
+	if diff := cmp.Diff([]string{"/Users/u/notes"}, checked); diff != "" {
+		t.Errorf("CheckShare dirs (-want +got):\n%s", diff)
+	}
+	if !containsSeq(args.Args, []string{"--mount", "type=bind,source=/Users/u/notes,target=/run/asb-shares/0"}) {
+		t.Errorf("run argv: %q", args.Args)
+	}
+	if diff := cmp.Diff([]initd.Bind{{Src: "/run/asb-shares/0/settings.json", Dst: "/Users/u/.tool/settings.json"}}, binds.RwFrom); diff != "" {
+		t.Errorf("RwFrom (-want +got):\n%s", diff)
+	}
+	// A CheckShare refusal fails closed, and a missing callback is refused.
+	in2 := in
+	in2.Resolve = func(p string) (string, error) { return p, nil }
+	in2.CheckShare = func(dir string) error { return fmt.Errorf("refused %s", dir) }
+	if _, _, err := applecontainer.Lower(in2); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("CheckShare refusal = %v", err)
+	}
+	in2.CheckShare = nil
+	if _, _, err := applecontainer.Lower(in2); err == nil || !strings.Contains(err.Error(), "CheckShare") {
+		t.Errorf("missing CheckShare = %v, want refusal", err)
+	}
+}
+
+// Every read-write file mount re-runs CheckShare on its shared directory,
+// even when an earlier mount in the same directory already shared it.
+func TestLowerRWFileRechecksCheckSharePerFile(t *testing.T) {
+	root := "/Users/u/src/proj"
+	a, b := "/Users/u/notes/a.json", "/Users/u/notes/b.json"
+	_, in := lowerFixture(t, nil, config.Defaults())
+	in.Plan = mounts.Plan{Mounts: []mounts.Mount{
+		{Src: root, Dst: root},
+		{Src: a, Dst: "/Users/u/.tool/a.json"},
+		{Src: b, Dst: "/Users/u/.tool/b.json"},
+	}}
+	in.Stat = func(p string) (bool, error) {
+		switch p {
+		case root:
+			return true, nil
+		case a, b:
+			return false, nil
+		}
+		t.Fatalf("unexpected Stat(%q)", p)
+		return false, nil
+	}
+	checks := 0
+	in.CheckShare = func(dir string) error {
+		checks++
+		if checks == 2 {
+			return fmt.Errorf("second check refused %s", dir)
+		}
+		return nil
+	}
+	if _, _, err := applecontainer.Lower(in); err == nil || !strings.Contains(err.Error(), "second check refused") {
+		t.Errorf("second file CheckShare = %v, want refusal", err)
+	}
+	if checks != 2 {
+		t.Errorf("CheckShare called %d times, want 2", checks)
 	}
 }
 
@@ -1097,6 +1284,7 @@ func TestAppleGuestPathsReservedInConfig(t *testing.T) {
 	for _, p := range []string{
 		filepath.Dir(applecontainer.BinaryPath),
 		"/run/asb-files/0",
+		"/run/asb-shares/0",
 	} {
 		if !slices.ContainsFunc(reserved, func(r string) bool { return fspath.Overlap(p, r) }) {
 			t.Errorf("%s is not covered by config.AppleReservedDsts() = %q", p, reserved)
