@@ -287,8 +287,8 @@ mounts        = []                  # [{ src = "~/.kube/kind.yaml", dst = "~/.ku
 caches        = ["go"]              # presets, see 3.5; volumes are per project
 resources     = { memory = "8g", cpus = 4, pids = 4096 }
 strict        = false               # see section 7
-git_user_name  = ""                 # worktree mode commit identity; default "agent-sandbox (<name>)"
-git_user_email = ""                 # default "agent-sandbox@localhost"
+# git_user_name  = "Jane Doe"       # worktree mode commit identity; default "agent-sandbox (<name>)"
+# git_user_email = "jane@example.com" # default "agent-sandbox@localhost"
 ```
 
 The built-in global defaults for `allow_domains` cover only the agent API and auth endpoints: `api.anthropic.com`,
@@ -377,8 +377,8 @@ user: `podman inspect` on Linux, `container inspect` on macOS. The agent can rea
 - Contents: git, ripgrep, fd, jq, curl, make, gcc, procps, less, ca-certificates, gh, python3, plus the agents
   `claude`, `opencode` and `pi` **baked into the image with auto-update disabled** (for example
   `DISABLE_AUTOUPDATER=1` in the image env). Agents live in the image rather than the home volume, so an agent
-  cannot replace its own binary persistently. The agents need Node.js >= 22.19, and each Containerfile fails the
-  build on an older one. Debian 12's Node.js is too old, so the Debian and Ubuntu bases copy node and npm from the
+  cannot replace its own binary persistently. The agents need Node.js >= 22.19; the Containerfiles do not
+  check the version. Debian 12's Node.js is too old, so the Debian and Ubuntu bases copy node and npm from the
   official `node:24-bookworm-slim` image. The Ubuntu base deletes the image's `ubuntu` user (uid 1000), which would
   otherwise take the place of the session user's passwd entry under `--userns=keep-id`. The Alpine base adds bash
   (the default session command) and GNU coreutils (the volume init's `cp --preserve`).
