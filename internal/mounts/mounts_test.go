@@ -4,10 +4,10 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/volstore"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func volumeDirFunc(root string) func(string, string) (string, error) {

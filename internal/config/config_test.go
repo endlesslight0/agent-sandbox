@@ -118,6 +118,7 @@ func TestLoadErrors(t *testing.T) {
 		{"bad pids", `resources = { pids = 0 }`, []string{"resources.pids"}},
 		{"empty git user", `git_user_name = " "`, []string{"git_user_name"}},
 		{"multiline git email", "git_user_email = \"a\\nb\"", []string{"git_user_email"}},
+		{"bad profile", `profile = "Claude Code"`, []string{"profile", "invalid profile name"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -207,6 +208,36 @@ func TestAllowDomainsWithDefaults(t *testing.T) {
 	for _, d := range DefaultAllowDomains {
 		if !domainRE.MatchString(d) {
 			t.Errorf("default %q is not a valid allow_domains entry", d)
+		}
+	}
+}
+
+// The profile key: the project overrides the global value, and "" there
+// disables a global profile.
+func TestLoadProfile(t *testing.T) {
+	for _, tt := range []struct{ global, project, want string }{
+		{`profile = "claude"`, "", "claude"},
+		{`profile = "claude"`, `profile = "opencode"`, "opencode"},
+		{`profile = "claude"`, `profile = ""`, ""},
+		{"", "", ""},
+	} {
+		c, err := load(t, tt.global, tt.project)
+		if err != nil || c.Profile != tt.want {
+			t.Errorf("global %q, project %q: %q, %v; want %q", tt.global, tt.project, c.Profile, err, tt.want)
+		}
+	}
+}
+
+// CheckEnvKey is the one rule for config env and profile keys.
+func TestCheckEnvKey(t *testing.T) {
+	for _, k := range []string{"A", "_x", "ANTHROPIC_API_KEY", "TERM", "DISABLE_TELEMETRY"} {
+		if err := CheckEnvKey(k); err != nil {
+			t.Errorf("CheckEnvKey(%q) = %v", k, err)
+		}
+	}
+	for _, k := range []string{"", "1A", "A-B", "HOME", "PATH", "USER", "https_proxy", "NO_PROXY", "GIT_CONFIG_KEY_0", "npm_config_cache"} {
+		if err := CheckEnvKey(k); err == nil {
+			t.Errorf("CheckEnvKey(%q) = nil", k)
 		}
 	}
 }

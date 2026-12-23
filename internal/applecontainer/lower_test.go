@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/fspath"
@@ -23,6 +21,8 @@ import (
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/volstore"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")

@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/seccomp"
+
+	"golang.org/x/sys/unix"
 )
 
 func (o *Options) defaults() {

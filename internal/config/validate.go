@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/netip"
 	"path/filepath"
@@ -58,10 +59,32 @@ func VolumeSuffixes() []string {
 }
 
 var (
-	envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	memoryRE = regexp.MustCompile(`^[0-9]+[bkmgBKMG]?$`)
-	domainRE = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	envKeyRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	profileRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
+	memoryRE  = regexp.MustCompile(`^[0-9]+[bkmgBKMG]?$`)
+	domainRE  = regexp.MustCompile(`^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
+
+// CheckEnvKey reports whether key may be set by config env or a credential
+// profile: a valid variable name that agent-sandbox does not set itself.
+func CheckEnvKey(key string) error {
+	switch {
+	case !envKeyRE.MatchString(key):
+		return fmt.Errorf("%q is not a valid variable name", key)
+	case reservedEnv(key):
+		return fmt.Errorf("%q is reserved; agent-sandbox sets it", key)
+	}
+	return nil
+}
+
+// CheckProfileName reports whether name is a valid credential profile name
+// (spec 3.6): the same shape as a sandbox name.
+func CheckProfileName(name string) error {
+	if !profileRE.MatchString(name) {
+		return fmt.Errorf("invalid profile name %q: use lowercase letters, digits and '-', starting with a letter or digit, at most 31 characters", name)
+	}
+	return nil
+}
 
 // reservedEnv reports whether config env may not set key: agent-sandbox sets
 // these itself, and letting config override them would undo its settings.
@@ -171,12 +194,14 @@ func (f *file) validate(path string, env Env, project bool) error {
 			bad("worktree_copy", "%v", err)
 		}
 	}
-	for k := range f.Env {
-		switch {
-		case !envKeyRE.MatchString(k):
-			bad("env", "%q is not a valid variable name", k)
-		case reservedEnv(k):
-			bad("env", "%q is reserved; agent-sandbox sets it", k)
+	for _, k := range slices.Sorted(maps.Keys(f.Env)) {
+		if err := CheckEnvKey(k); err != nil {
+			bad("env", "%v", err)
+		}
+	}
+	if f.Profile != nil && *f.Profile != "" {
+		if err := CheckProfileName(*f.Profile); err != nil {
+			bad("profile", "%v", err)
 		}
 	}
 	if r := f.Resources; r != nil {

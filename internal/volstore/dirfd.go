@@ -11,10 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/unix"
-
 	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/project"
+
+	"golang.org/x/sys/unix"
 )
 
 // openPinnedDir opens an absolute directory component-by-component from /

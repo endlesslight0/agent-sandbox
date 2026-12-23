@@ -9,13 +9,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/seccomp"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
@@ -73,7 +73,7 @@ func TestExecArgsGolden(t *testing.T) {
 		UID:       1000, GID: 1000,
 		Workdir: "/home/u/src/proj/pkg",
 		TTY:     true,
-		Env:     SessionEnv(cfg.Env, plan.Env),
+		Env:     SessionEnv(cfg.Env, nil, plan.Env),
 		Cmd:     []string{"claude", "--help"},
 	}))
 }
@@ -176,10 +176,13 @@ func TestProxyEnv(t *testing.T) {
 
 // Session env order: pass-through names, anti-telemetry defaults, config env
 // sorted by key (which may override the pass-through/default names), then
-// wrapperEnv entries (cache/GIT_CONFIG/proxy), which win over config env.
+// the credential profile's key names (key-only, no values in argv; they
+// override config env), then wrapperEnv entries (cache/GIT_CONFIG/proxy),
+// which win over both.
 func TestSessionEnvArgsOrdering(t *testing.T) {
 	env := SessionEnv(
 		map[string]string{"TERM": "xterm", "DISABLE_TELEMETRY": "0", "A": "1"},
+		[]string{"OPENAI_API_KEY", "A"},
 		[]string{"GOCACHE=/cache", "HTTP_PROXY=http://127.0.0.1:3128"},
 	)
 	want := []string{
@@ -192,6 +195,8 @@ func TestSessionEnvArgsOrdering(t *testing.T) {
 		"--env", "A=1",
 		"--env", "DISABLE_TELEMETRY=0",
 		"--env", "TERM=xterm",
+		"--env", "A",
+		"--env", "OPENAI_API_KEY",
 		"--env", "GOCACHE=/cache",
 		"--env", "HTTP_PROXY=http://127.0.0.1:3128",
 	}

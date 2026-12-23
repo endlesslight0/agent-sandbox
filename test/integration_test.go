@@ -93,9 +93,14 @@ func (e *sandboxEnv) environ() []string {
 
 // run runs agent-sandbox in dir. It is safe to call from goroutines.
 func (e *sandboxEnv) run(dir, stdin string, args ...string) result {
+	return e.runEnv(nil, dir, stdin, args...)
+}
+
+// runEnv is run with extra variables in agent-sandbox's environment.
+func (e *sandboxEnv) runEnv(extra []string, dir, stdin string, args ...string) result {
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = e.environ()
+	cmd.Env = append(e.environ(), extra...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb

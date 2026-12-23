@@ -13,8 +13,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
@@ -29,6 +27,8 @@ import (
 	"k8c.io/agent-sandbox/internal/trust"
 	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // pruneWorld is one project with an exited sandbox, its home volume and

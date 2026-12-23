@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/project"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func readMetadataDir(t *testing.T, projectDir, projectID string) (string, bool) {

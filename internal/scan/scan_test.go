@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/hostfs"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func mk(t *testing.T, root string, files map[string]string) {

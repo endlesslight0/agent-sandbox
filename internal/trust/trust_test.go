@@ -147,11 +147,12 @@ network = "open"
 allow_cidrs = ["10.0.0.1"]
 env = { FOO = "bar" }
 mounts = [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
+profile = "personal"
 `, 0o644)
 	write(t, filepath.Join(root, DirName, "Containerfile"), "ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\n", 0o644)
 	c := evaluate(t, root, NewStore(t.TempDir(), "p-1"))
 	s := c.Summary()
-	for _, want := range []string{`network = "open"`, `allow_cidrs = ["10.0.0.1"]`, "[env]", `FOO = "bar"`, "[[mounts]]", "Containerfile: present"} {
+	for _, want := range []string{`network = "open"`, `allow_cidrs = ["10.0.0.1"]`, "[env]", `FOO = "bar"`, "[[mounts]]", `profile = "personal"`, "Containerfile: present"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("summary lacks %q:\n%s", want, s)
 		}

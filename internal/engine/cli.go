@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -118,6 +119,9 @@ func (c CLI) Stream(ctx context.Context, s Stdio, args ...string) (int, error) {
 	// session is unaffected.
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.In, s.Out, s.Err
+	if len(s.Env) > 0 {
+		cmd.Env = mergeEnv(os.Environ(), s.Env)
+	}
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP)
@@ -196,4 +200,24 @@ func ExitCode(ctx context.Context, err error) (int, error) {
 		return ee.Code, nil
 	}
 	return -1, err
+}
+
+// mergeEnv returns base without the variables add sets, followed by add. A
+// session exec forwards add's keys with key-only --env KEY, so an inherited
+// host variable of the same name must not survive: the engine CLI would
+// otherwise forward the host's value instead of add's.
+func mergeEnv(base, add []string) []string {
+	names := make(map[string]bool, len(add))
+	for _, kv := range add {
+		k, _, _ := strings.Cut(kv, "=")
+		names[k] = true
+	}
+	out := make([]string, 0, len(base)+len(add))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if !names[k] {
+			out = append(out, kv)
+		}
+	}
+	return append(out, add...)
 }

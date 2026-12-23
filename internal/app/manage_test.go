@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/BurntSushi/toml"
-
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/config"
@@ -28,6 +26,8 @@ import (
 	"k8c.io/agent-sandbox/internal/podman"
 	"k8c.io/agent-sandbox/internal/podman/podmantest"
 	"k8c.io/agent-sandbox/internal/project"
+
+	"github.com/BurntSushi/toml"
 )
 
 func networkCleanupEnv(t *testing.T, f *applecontainertest.Fake) *env {

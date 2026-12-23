@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/applecontainer/applecontainertest"
 	"k8c.io/agent-sandbox/internal/engine"
@@ -26,6 +24,8 @@ import (
 	"k8c.io/agent-sandbox/internal/prune"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/volstore"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 func client(f *applecontainertest.Fake) applecontainer.Client {

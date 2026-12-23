@@ -12,9 +12,8 @@ import (
 	"strconv"
 	"strings"
 
-	"k8c.io/agent-sandbox/internal/engine"
-
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/labels"
 	"k8c.io/agent-sandbox/internal/mounts"
 )
@@ -154,15 +153,20 @@ var passEnv = []string{"TERM", "COLORTERM", "LANG", "ZELLIJ"}
 var sessionEnv = []string{"DISABLE_TELEMETRY=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"}
 
 // SessionEnv orders session env: config env sorted by key, then the
+// credential profile's key names (sorted, bare: SessionEnvArgs emits them as
+// key-only --env KEY, and the engine CLI copies each value from its own
+// environment, engine.Stdio.Env; values never enter argv, spec 3.6), then the
 // wrapper's own wrapperEnv entries (cache vars, GIT_CONFIG_*, allowlist
-// proxy), which therefore win over config env. Pass-through names and the
+// proxy), which therefore win over both. Pass-through names and the
 // anti-telemetry defaults are emitted earlier by SessionEnvArgs and are not
-// reserved, so config env may override those.
-func SessionEnv(cfgEnv map[string]string, wrapperEnv []string) []string {
+// reserved, so config env and the profile may override those; the profile
+// overrides config env.
+func SessionEnv(cfgEnv map[string]string, profileKeys, wrapperEnv []string) []string {
 	var env []string
 	for _, k := range slices.Sorted(maps.Keys(cfgEnv)) {
 		env = append(env, k+"="+cfgEnv[k])
 	}
+	env = append(env, slices.Sorted(slices.Values(profileKeys))...)
 	return append(env, wrapperEnv...)
 }
 

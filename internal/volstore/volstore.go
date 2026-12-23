@@ -16,12 +16,12 @@ import (
 	"strings"
 	"syscall"
 
-	"golang.org/x/sys/unix"
-
 	"k8c.io/agent-sandbox/internal/config"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/hostfs"
 	"k8c.io/agent-sandbox/internal/project"
+
+	"golang.org/x/sys/unix"
 )
 
 // dirName is the directory under the agent-sandbox data dir that holds the

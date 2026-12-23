@@ -12,10 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/term"
-
 	"k8c.io/agent-sandbox/internal/applecontainer"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/credstore"
 	"k8c.io/agent-sandbox/internal/engine"
 	"k8c.io/agent-sandbox/internal/flock"
 	"k8c.io/agent-sandbox/internal/fspath"
@@ -31,6 +30,8 @@ import (
 	"k8c.io/agent-sandbox/internal/selfbin"
 	"k8c.io/agent-sandbox/internal/volstore"
 	"k8c.io/agent-sandbox/internal/worktree"
+
+	"golang.org/x/term"
 )
 
 // runState is the shared input and output of the host-specific run
@@ -50,6 +51,10 @@ type runState struct {
 	binHash   string
 	command   []string
 	tty       bool
+	// profileEnv is the session's credential profile (spec 3.6): its keys go
+	// on the exec argv as key-only --env KEY, its values only into the exec
+	// CLI's environment (newSandbox's Stdio.Env).
+	profileEnv map[string]string
 	// networkCreated is set by buildRun (Apple) when this start created the
 	// sandbox network, or may have (an ambiguous create error); a failed
 	// start then removes it under the sandbox lock (withSandboxLock).
@@ -151,6 +156,11 @@ type RunOptions struct {
 	GC      bool     // worktree mode: git gc on the host before starting
 	Replace bool     // replace a running sandbox that does not match
 	Git     string   // overrides the config's git mode for this run; "" means the config's
+	// Profile is the credential profile for this session when ProfileSet
+	// (the --profile flag was given; "" then means none); otherwise the
+	// config's profile key applies (spec 3.6).
+	Profile    string
+	ProfileSet bool
 	// OnSession, if set, is called just before the session's exec, and
 	// OnRetry when the idle-race retry resumes startup. The CLI uses them to
 	// stop treating SIGINT/SIGTERM as fatal while the session runs and to
@@ -200,6 +210,13 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 			return 1, err
 		}
 		cfg.Git = o.Git
+	}
+	// As soon as the approved config names it, before any host state is
+	// created (runtime dir, worktree, baseline, images, container): a
+	// missing profile or an unreachable keychain must leave nothing behind.
+	profileEnv, err := e.loadProfile(ctx, sessionProfile(o, cfg))
+	if err != nil {
+		return 1, err
 	}
 	gitDir, caseDirs, err := e.projectGitDirs(proj.Root)
 	if err != nil {
@@ -333,6 +350,7 @@ func Run(ctx context.Context, o RunOptions) (int, error) {
 		container: container, envFile: envFile, dataDir: p.DataDir,
 		uid: uid, gid: gid, hostAddrs: hostAddrs, binHash: binHash,
 		command: command, tty: term.IsTerminal(int(os.Stdin.Fd())),
+		profileEnv: profileEnv,
 	}
 	replan := func(ctx context.Context) ([]string, string, error) {
 		pass := o
@@ -415,7 +433,7 @@ func (e *env) newSandbox(rs *runState) *sandbox.Sandbox {
 	p := e.paths
 	return &sandbox.Sandbox{
 		Engine:       e.pm,
-		Stdio:        engine.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr},
+		Stdio:        engine.Stdio{In: os.Stdin, Out: os.Stdout, Err: os.Stderr, Env: credstore.Environ(rs.profileEnv)},
 		Log:          os.Stderr,
 		Container:    rs.container,
 		DataDir:      p.DataDir,

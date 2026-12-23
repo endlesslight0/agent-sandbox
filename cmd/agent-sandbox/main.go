@@ -13,14 +13,15 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/spf13/cobra"
-
 	"k8c.io/agent-sandbox/internal/app"
 	"k8c.io/agent-sandbox/internal/config"
+	"k8c.io/agent-sandbox/internal/credstore"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/proxy"
 	"k8c.io/agent-sandbox/internal/prune"
+
+	"github.com/spf13/cobra"
 )
 
 // commands are the implementations the CLI dispatches to; tests replace them.
@@ -34,6 +35,9 @@ type commands struct {
 	worktreeRm   func(ctx context.Context, name string, force, deleteBranch bool, out io.Writer) error
 	scaffold     func(ctx context.Context, o app.InitOptions, out io.Writer) error
 	prune        func(ctx context.Context, o app.PruneOptions, out io.Writer) error
+	login        func(ctx context.Context, o app.LoginOptions, out io.Writer) error
+	logout       func(ctx context.Context, name string, out io.Writer) error
+	profiles     func(ctx context.Context, out io.Writer) error
 	session      func(uid, gid int, cmd []string, log io.Writer) int
 }
 
@@ -48,6 +52,9 @@ func main() {
 		worktreeRm:   app.WorktreeRm,
 		scaffold:     app.Init,
 		prune:        app.Prune,
+		login:        app.Login,
+		logout:       app.Logout,
+		profiles:     app.Profiles,
 		session:      initd.SessionMain,
 	}))
 }
@@ -69,7 +76,8 @@ func main() {
 // Ctrl-C reaches it through the terminal).
 //
 // Other user commands (trust, prune, build, ...) and hidden internal commands
-// keep the default signal disposition: _init has its own signal.Notify loop,
+// keep the default signal disposition (login restores the terminal itself
+// when a signal arrives during hidden input): _init has its own signal.Notify loop,
 // _proxy must die on SIGTERM so _init notices via SIGCHLD, _session execs,
 // and _sessions and _ready are short probes.
 func runWithSignals(args []string, stderr io.Writer, cmds commands) int {
@@ -145,6 +153,7 @@ func usesSignalContext(args []string) bool {
 	subcommands := map[string]bool{
 		"init": true, "trust": true, "build": true, "status": true,
 		"stop": true, "worktree": true, "prune": true,
+		"login": true, "logout": true, "profiles": true,
 		"_init": true, "_proxy": true, "_session": true, "_sessions": true, "_ready": true,
 	}
 	for i := 0; i < len(args); i++ {
@@ -154,7 +163,7 @@ func usesSignalContext(args []string) bool {
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
 			switch a {
-			case "-n", "--name", "--git":
+			case "-n", "--name", "--git", "--profile":
 				i++ // flag value
 			}
 			continue
@@ -190,10 +199,10 @@ func runContext(ctx context.Context, args []string, stderr io.Writer, cmds comma
 }
 
 func newRootCmd(code *int, cmds commands) *cobra.Command {
-	var name, git string
+	var name, git, profile string
 	var strict, gc, replace bool
 	root := &cobra.Command{
-		Use:           "agent-sandbox [-n NAME [--git MODE]] [--strict] [--gc] [--replace] [-- CMD ARGS...]",
+		Use:           "agent-sandbox [-n NAME [--git MODE]] [--profile PROFILE] [--strict] [--gc] [--replace] [-- CMD ARGS...]",
 		Short:         "Run AI coding agents in a per-project rootless podman sandbox",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -214,7 +223,10 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 			if cmd.Flags().Changed("git") && !cmd.Flags().Changed("name") {
 				return errors.New("--git requires -n NAME")
 			}
-			c, err := cmds.run(cmd.Context(), app.RunOptions{Name: name, Cmd: args, Strict: strict, GC: gc, Replace: replace, Git: git})
+			c, err := cmds.run(cmd.Context(), app.RunOptions{
+				Name: name, Cmd: args, Strict: strict, GC: gc, Replace: replace, Git: git,
+				Profile: profile, ProfileSet: cmd.Flags().Changed("profile"),
+			})
 			*code = c
 			return err
 		},
@@ -223,10 +235,12 @@ func newRootCmd(code *int, cmds commands) *cobra.Command {
 	root.Flags().StringVar(&git, "git", "", "git mode for this run, overriding the config: ro or worktree (requires -n)")
 	root.Flags().BoolVar(&strict, "strict", false, "refuse to start while findings of an earlier post-session scan still exist")
 	root.Flags().BoolVar(&gc, "gc", false, "worktree mode: run git gc on the host first, so the agent cannot touch unpacked objects")
+	root.Flags().StringVar(&profile, "profile", "", "credential profile whose variables this session gets (see login), overriding the config's; \"\" for none")
 	root.Flags().BoolVar(&replace, "replace", false, "stop a running sandbox whose config, git mode, image or binary differs (ending its sessions) and start a new one")
 	root.AddCommand(
 		newScaffoldCmd(cmds), newTrustCmd(cmds.trust), newBuildCmd(cmds.build),
 		newStatusCmd(cmds), newStopCmd(cmds), newWorktreeCmd(cmds), newPruneCmd(cmds),
+		newLoginCmd(cmds), newLogoutCmd(cmds), newProfilesCmd(cmds),
 		newPID1Cmd(code), newProxyCmd(), newSessionsCmd(), newReadyCmd(code), newSessionCmd(code, cmds),
 	)
 	return root
@@ -471,6 +485,53 @@ func newProxyCmd() *cobra.Command {
 	cmd.Flags().StringArrayVar(&domains, "allow-domain", nil, "allowed host: exact, or *.suffix")
 	cmd.Flags().StringArrayVar(&cidrs, "allow-cidr", nil, "allowed IP literal range")
 	return cmd
+}
+
+func newLoginCmd(cmds commands) *cobra.Command {
+	var preset string
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "login [PROFILE] [--preset " + strings.Join(credstore.PresetNames(), "|") + "] [--yes]",
+		Short: "Store a credential profile (KEY=VALUE variables for sessions) in the keychain",
+		Long: "Store a credential profile in the host keychain: variables a session gets with --profile or the\n" +
+			"profile config key. If stdin is a terminal it prompts, without echoing values; otherwise it reads KEY=VALUE\n" +
+			"lines from stdin. A PROFILE named like a preset (" + strings.Join(credstore.PresetNames(), ", ") + ") prompts for that\n" +
+			"agent's variables; PROFILE defaults to the preset's name. Replacing an existing profile asks first;\n" +
+			"without a terminal it needs --yes.",
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			o := app.LoginOptions{Preset: preset, Yes: yes}
+			if len(args) == 1 {
+				o.Name = args[0]
+			}
+			return cmds.login(cmd.Context(), o, cmd.OutOrStdout())
+		},
+	}
+	cmd.Flags().StringVar(&preset, "preset", "", "prompt for an agent's variables: "+strings.Join(credstore.PresetNames(), ", "))
+	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "replace an existing profile without asking")
+	return cmd
+}
+
+func newLogoutCmd(cmds commands) *cobra.Command {
+	return &cobra.Command{
+		Use:   "logout PROFILE",
+		Short: "Remove a credential profile from the keychain",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return cmds.logout(cmd.Context(), args[0], cmd.OutOrStdout())
+		},
+	}
+}
+
+func newProfilesCmd(cmds commands) *cobra.Command {
+	return &cobra.Command{
+		Use:   "profiles",
+		Short: "List the credential profiles and their variable names (never values)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmds.profiles(cmd.Context(), cmd.OutOrStdout())
+		},
+	}
 }
 
 func newTrustCmd(trustFn func(context.Context) error) *cobra.Command {

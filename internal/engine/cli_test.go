@@ -171,3 +171,28 @@ func TestStreamStopsWithContext(t *testing.T) {
 		t.Errorf("Stream ran %v, want it stopped at the context", d)
 	}
 }
+
+// MergeEnv drops inherited variables the session sets: with key-only
+// --env KEY the engine CLI copies its own value, so a host ANTHROPIC_API_KEY
+// must not survive next to the profile's.
+func TestMergeEnv(t *testing.T) {
+	base := []string{"PATH=/bin", "ANTHROPIC_API_KEY=host", "HOME=/h", "ANTHROPIC_API_KEY=dup", "NOVALUE"}
+	got := mergeEnv(base, []string{"ANTHROPIC_API_KEY=profile", "NEW=1"})
+	want := []string{"PATH=/bin", "HOME=/h", "NOVALUE", "ANTHROPIC_API_KEY=profile", "NEW=1"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("MergeEnv = %q, want %q", got, want)
+	}
+}
+
+// Stream passes Stdio.Env to the child's environment, not its argv.
+func TestStreamEnv(t *testing.T) {
+	t.Setenv("ASB_TEST_SECRET", "host")
+	var out bytes.Buffer
+	code, err := (CLI{Bin: "/bin/sh"}).Stream(context.Background(), Stdio{Out: &out, Env: []string{"ASB_TEST_SECRET=profile"}}, "-c", `printf %s "$ASB_TEST_SECRET"`)
+	if err != nil || code != 0 {
+		t.Fatalf("Stream = %d, %v", code, err)
+	}
+	if out.String() != "profile" {
+		t.Errorf("child saw %q, want profile", out.String())
+	}
+}

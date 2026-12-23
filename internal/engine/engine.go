@@ -21,8 +21,11 @@ type Stdio struct {
 	In  io.Reader
 	Out io.Writer
 	Err io.Writer
-	// Env is added to the child process environment (K=V). It never enters
-	// argv; Apple sessions use it for the secret values.
+	// Env is added to the child process environment (K=V), replacing
+	// inherited variables of the same names (MergeEnv). It never enters argv:
+	// a session exec names each key with a key-only --env KEY and the engine
+	// CLI copies the value from its own environment. Credential profile
+	// values reach sessions only this way (spec 3.6).
 	Env []string
 }
 

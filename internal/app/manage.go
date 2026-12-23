@@ -615,6 +615,7 @@ const configTemplate = `# agent-sandbox project config. Changes need approval: '
 # readonly      = []                  # extra read-only paths, project-relative
 # worktree_copy = []                  # worktree mode: untracked files copied into a new worktree
 # env           = {}
+# profile       = "claude"            # keychain credential profile for sessions (see 'agent-sandbox login')
 # mounts        = []                  # [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
 ` + cachesTemplateLine + `
 # resources     = { memory = "8g", cpus = 4, pids = 4096 }

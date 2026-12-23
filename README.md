@@ -70,12 +70,13 @@ The integration tests use `AGENT_SANDBOX_CONFIG_DIR` and `AGENT_SANDBOX_DATA_DIR
 they never change `XDG_*`, which would also move podman's own configuration and image store. On macOS, integration
 projects live under `$HOME` (not `$TMPDIR`, which is also the runtime dir).
 
-Agents can authenticate through `~/.config/agent-sandbox/secrets.env` (see [Secrets](#secrets)):
+Agents can authenticate through a keychain profile (see [Credential profiles](#credential-profiles)) or
+`~/.config/agent-sandbox/secrets.env` (see [Secrets](#secrets)):
 
 ```sh
 claude setup-token               # on the host, once
-printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "<token>" > ~/.config/agent-sandbox/secrets.env
-chmod 600 ~/.config/agent-sandbox/secrets.env
+agent-sandbox login claude       # paste the token; stored in the keychain
+agent-sandbox --profile claude -- claude
 ```
 
 ## macOS (Apple container)
@@ -237,6 +238,42 @@ OPENAI_API_KEY=sk-...
   other credentials a project needs (a kubeconfig, a registry token), prefer a read-only entry in `mounts` scoped to
   that project.
 
+## Credential profiles
+
+A credential profile is a named set of `KEY=VALUE` variables stored in the host keychain: the macOS login keychain,
+or the Secret Service `login` collection on Linux (gnome-keyring, KWallet; a D-Bus session is required). A session
+started with `--profile NAME`, or with `profile = "NAME"` in the config, gets those variables. Setting up a profile is
+optional; `secrets.env` keeps working, and a profile's values win over it.
+
+```sh
+agent-sandbox login claude              # preset: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) or ANTHROPIC_API_KEY
+agent-sandbox login opencode            # preset: OPENCODE_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY
+agent-sandbox login work --preset claude   # a second profile with the claude prompts
+agent-sandbox login ci -y < vars.env    # no terminal: KEY=VALUE lines from stdin; -y replaces an existing one
+agent-sandbox profiles                  # profile names and variable names, never values
+agent-sandbox logout work
+agent-sandbox --profile claude -- claude
+```
+
+- When stdin is a terminal, `login` prompts for each preset variable (Enter skips it) and then for any other
+  variables; values are read without echo, and with stderr redirected the prompts go to the terminal (`/dev/tty`). A profile needs at least one variable. Logging in to an existing profile asks before
+  replacing it; without a terminal it refuses unless `--yes` is given. Ctrl-C, Ctrl-\ or Ctrl-Z during hidden input
+  abort the login (nothing is saved) and restore the terminal. When stdin is not a terminal it reads `KEY=VALUE` lines (blank lines and `#` comments are skipped).
+- Profile keys follow the config `env` rules: valid names, none of the variables the wrapper sets itself (see
+  [Configuration](#configuration)). A profile holds at most about 2 KB (the macOS keychain's limit).
+- A profile is read from the keychain every time a session starts and given only to that session: its values go
+  into the environment of the `podman exec` / `container exec` process, and the exec command line names only the keys
+  (`--env KEY`). agent-sandbox never writes values to a file or a command line, and they are not part of the sandbox
+  container's configuration (not in `podman inspect` / `container inspect`); the sandbox's init and allowlist proxy
+  never see them.
+- So a profile is not part of the sandbox's config: editing a profile or switching `--profile` takes effect in the
+  next session without `stop` or `--replace`, and sessions of one sandbox can use different profiles.
+- `--profile NAME` overrides the config's `profile`; `--profile=""` runs a session without one. `profile` may be set in
+  the global or the project config (a project config is shown in the trust prompt).
+- Session variable order: `secrets.env` (container environment), then config `env`, then the profile, then the
+  wrapper's own variables; later ones win.
+- The agent can read the values of the profile its session uses (see [Residual risks](#residual-risks)).
+
 ## Usage
 
 ```sh
@@ -260,7 +297,7 @@ race), and the scan's engine call and state-lock wait are bounded.
 
 | Command | |
 |---|---|
-| `agent-sandbox [-n NAME [--git MODE]] [--strict] [--gc] [--replace] [-- CMD ARGS...]` | run a session; the exit code is the command's; `--replace` replaces a running sandbox whose config, git mode, image or binary is out of date; `--git ro\|worktree` overrides `git` for this run (requires `-n`, never replaces a sandbox running in another mode) |
+| `agent-sandbox [-n NAME [--git MODE]] [--profile PROFILE] [--strict] [--gc] [--replace] [-- CMD ARGS...]` | run a session; the exit code is the command's; `--replace` replaces a running sandbox whose config, git mode, image or binary is out of date; `--git ro\|worktree` overrides `git` for this run (requires `-n`, never replaces a sandbox running in another mode); `--profile` gives this session a credential profile's variables, overriding `profile` (`--profile=""` for none) |
 | `agent-sandbox init [--base IMAGE] [--caches LIST]` | create `.agent-sandbox/{config.toml,Containerfile}` and trust them; `--base` sets `base` in `config.toml`; `--caches go,npm` sets `caches` (default: detected from `go.mod`/`go.work`, `package.json`, `requirements.txt`/`pyproject.toml`/`setup.py`/`setup.cfg`/`Pipfile` at the project root; `--caches=` for none) |
 | `agent-sandbox trust` | review `.agent-sandbox/` against the last approved version and approve it |
 | `agent-sandbox build [--no-cache] [--pull]` | rebuild images; `--pull` refreshes image and the agents |
@@ -268,6 +305,9 @@ race), and the scan's engine call and state-lock wait are bounded.
 | `agent-sandbox stop [-n NAME \| --all]` | stop a sandbox of this project now (`--all`: all of this project's) |
 | `agent-sandbox worktree list` | worktree-mode worktrees: branch, commits ahead, dirty, running, path |
 | `agent-sandbox worktree rm NAME [--force] [--delete-branch]` | remove a worktree (the branch stays by default) |
+| `agent-sandbox login [PROFILE] [--preset claude\|opencode] [-y]` | store a credential profile in the keychain; see [Credential profiles](#credential-profiles) |
+| `agent-sandbox logout PROFILE` | remove a credential profile |
+| `agent-sandbox profiles` | list credential profiles and their variable names |
 | `agent-sandbox prune KIND... [--orphaned \| --all-projects] [--base] [--force] [--dry-run] [-y]` | remove this project's `containers`, `volumes`, `images`, `state` or `all`; see [Cleaning up](#cleaning-up) |
 
 Inside the sandbox the project is at the same path as on the host, the working directory follows yours, and `$HOME`
@@ -296,6 +336,7 @@ idle_timeout  = "10m"
 readonly      = []                  # extra read-only paths, project-relative
 worktree_copy = []                  # worktree mode: untracked files copied into a new worktree (.env.local)
 env           = {}                  # extra session environment
+profile       = "claude"            # keychain credential profile for sessions (see Credential profiles)
 mounts        = []                  # [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
 caches        = ["go"]              # go | npm | pip: per-project cache volumes (host dirs on macOS)
 resources     = { memory = "8g", cpus = 4, pids = 4096 }
@@ -510,6 +551,14 @@ agent-sandbox narrows what an agent can do; it does not make running one risk-fr
   shared by all projects, so a leaked token is a leak for all of them. On both engines the values are part of the
   sandbox container's environment, visible to the host user through `podman inspect` (Linux) or `container inspect`
   (macOS).
+- Credential profiles: the agent can read the values of the profile its session uses, and send them anywhere in `open`
+  and `restricted` mode. Only key names appear on the host command line (`--env KEY`); the values are in the
+  environment of the host `podman exec` / `container exec` process while the session runs, readable by your user and
+  root, and other sessions of the same sandbox (same uid) can read a session's `/proc/<pid>/environ`. On Linux, podman
+  may record an exec session's configuration, including its environment, in its own state under
+  `~/.local/share/containers` while the session runs. The keychain
+  items are readable by any process of your user without a prompt: on macOS they are created through
+  `/usr/bin/security`, which they trust, and on Linux the `login` collection is unlocked for the desktop session.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
   with an attacker's API key.
 - `open` mode can reach the host through `host.containers.internal` (Linux) or the sandbox network's gateway

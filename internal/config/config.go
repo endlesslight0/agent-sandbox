@@ -57,6 +57,9 @@ type Config struct {
 	AllowCaseInsensitiveFS bool
 	GitUserName            string // worktree mode commit identity; "" means agent-sandbox (<name>)
 	GitUserEmail           string // "" means agent-sandbox@localhost
+	// Profile is the keychain credential profile whose env sessions get
+	// (spec 3.6); "" means none. The --profile flag overrides it.
+	Profile string
 }
 
 // Defaults returns the configuration used when no file sets a key.
@@ -141,6 +144,7 @@ type file struct {
 	AllowCaseInsensitiveFS *bool   `toml:"allow_case_insensitive_fs"`
 	GitUserName            *string `toml:"git_user_name"`
 	GitUserEmail           *string `toml:"git_user_email"`
+	Profile                *string `toml:"profile"`
 }
 
 type fileResources struct {
@@ -225,6 +229,9 @@ func (c *Config) apply(f *file) {
 	}
 	if f.GitUserEmail != nil {
 		c.GitUserEmail = *f.GitUserEmail
+	}
+	if f.Profile != nil {
+		c.Profile = *f.Profile
 	}
 	c.AllowCIDRs = appendUnique(c.AllowCIDRs, f.AllowCIDRs...)
 	c.AllowDomains = appendUnique(c.AllowDomains, f.AllowDomains...)

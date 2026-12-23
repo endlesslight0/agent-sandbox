@@ -3,9 +3,9 @@ package labels
 import (
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/project"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // The labels are persisted on podman objects, so this test spells them out

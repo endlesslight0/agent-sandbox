@@ -139,11 +139,16 @@ func (e *appleEnv) cleanup() {
 }
 
 func (e *appleEnv) run(dir, stdin string, args ...string) result {
+	return e.runEnv(nil, dir, stdin, args...)
+}
+
+// runEnv is run with extra variables in agent-sandbox's environment.
+func (e *appleEnv) runEnv(extra []string, dir, stdin string, args ...string) result {
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(append(os.Environ(),
 		"AGENT_SANDBOX_CONFIG_DIR="+filepath.Join(e.cfgHome, "agent-sandbox"),
-		"AGENT_SANDBOX_DATA_DIR="+e.dataHome)
+		"AGENT_SANDBOX_DATA_DIR="+e.dataHome), extra...)
 	cmd.Stdin = strings.NewReader(stdin)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -183,6 +188,29 @@ func TestAppleFirstSession(t *testing.T) {
 
 // The guest hostname matches what podman's --hostname gives a Linux sandbox,
 // and a session cannot change it.
+// Credential profiles reach Apple sessions through `container exec`'s
+// environment (spec 3.6), never `container inspect`.
+func TestAppleProfileEnv(t *testing.T) {
+	e := newAppleProject(t)
+	testProfileEnv(t, profileHarness{
+		run: func(extra []string, stdin string, args ...string) result {
+			return e.runEnv(extra, e.root, stdin, args...)
+		},
+		inspect: func() string {
+			var out []byte
+			for _, c := range e.containers() {
+				b, err := exec.Command("container", "inspect", c.ID).Output()
+				if err != nil {
+					t.Fatal(err)
+				}
+				out = append(out, b...)
+			}
+			return string(out)
+		},
+		afterSession: func(string) {},
+	})
+}
+
 func TestAppleHostnameMatchesLinux(t *testing.T) {
 	e := newAppleProject(t)
 	got := e.mustRun(e.root, "", "--", "sh", "-c",

@@ -70,15 +70,25 @@ agent: a change that weakens isolation is a bug even if the tests pass.
   `_init --lock-ancestor` guest self-binds for host-bind providers and host-directory-backed volumes (Apple
   containers have CAP_SYS_ADMIN). Linux containers drop CAP_SYS_ADMIN and the podman plan has no ancestor-lock
   mounts; runtime named-volume overlays (home/cache) live only inside the session-owned volume, not host files.
-- Secrets use native `--env-file` on the container start: `podman run --env-file` on Linux and
-  `container run --env-file` on macOS. Do not remove `EnvFile` or add custom secret parsing or forwarding on exec;
-  secret values stay out of argv (only the `--env-file <path>` argument appears). Session argv carries only session
-  env through `sandbox.SessionEnvArgs` (`internal/sandbox/args.go`): pass-through names `TERM`, `COLORTERM`, `LANG`,
-  `ZELLIJ`; anti-telemetry defaults `DISABLE_TELEMETRY=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; then
-  `SessionEnv(cfg.Env, wrapperEnv)` (config env sorted by key, then cache vars, worktree `GIT_CONFIG_*` entries and
-  the allowlist proxy). On macOS `buildExecArgv` also appends `HOME=<raw $HOME>` and the `GIT_CONFIG`
-  `safe.directory=*` entries. `internal/config` validation refuses only `HOME`, `PATH`, `USER`,
-  proxy variables, `GIT_CONFIG*` keys and the cache preset variables in config `env`; the secrets file is only
+- `secrets.env` uses native `--env-file` on the container start: `podman run --env-file` on Linux and
+  `container run --env-file` on macOS. Do not remove `EnvFile` or add custom parsing of that file or forwarding of
+  it on exec; its values stay out of argv (only the `--env-file <path>` argument appears).
+- Credential profiles (`internal/credstore`, spec 3.6) live in the host keychain via `github.com/zalando/go-keyring`
+  (pure Go: macOS `/usr/bin/security`, Linux Secret Service). Keychain access goes only through the
+  `credstore.Backend` interface with per-call timeouts and read-back verification after `Set`; never call
+  go-keyring's package-level `MockInit` (tests use `credstoretest.Mem`). Profile values reach a session only through
+  `engine.Stdio.Env` (the `podman exec` / `container exec` process environment, merged by `engine.MergeEnv`, which
+  must drop inherited variables of the same names) with key-only `--env KEY` in the exec argv; never put values in
+  argv, a file, the run argv or the container config, and never add profiles to the policy hash (they are per
+  session). Errors and listings never contain values.
+- Session argv carries only session env through `sandbox.SessionEnvArgs` (`internal/sandbox/args.go`): pass-through
+  names `TERM`, `COLORTERM`, `LANG`, `ZELLIJ`; anti-telemetry defaults `DISABLE_TELEMETRY=1`,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; then `SessionEnv(cfg.Env, profileKeys, wrapperEnv)` (config env
+  sorted by key, then the profile's key names, key-only, then cache vars, worktree `GIT_CONFIG_*` entries and the
+  allowlist proxy). On macOS `buildExecArgv` also appends `HOME=<raw $HOME>` and the `GIT_CONFIG`
+  `safe.directory=*` entries. `internal/config` validation (`config.CheckEnvKey`, shared by config
+  `env` and profile keys) refuses only `HOME`, `PATH`, `USER`, proxy variables, `GIT_CONFIG*` keys and the cache
+  preset variables; the secrets file is only
   checked with `Lstat` for a regular non-symlink file + mode 0600 and is not parsed by agent-sandbox. Keep config
   validation and session argv construction consistent with that list, and do not document pass-through/anti-telemetry
   keys as reserved.

@@ -151,7 +151,8 @@ agent-sandbox prune {containers|volumes|images|state|all}... [--orphaned | --all
      the labels, the image, the content-addressed path of the staged agent-sandbox binary and the `--host-addr`
      values, so it covers the network mode, `allow_cidrs`, `allow_domains`, `idle_timeout`, mounts and deny-list
      overlays, resources and the secrets env file path on both engines while a new binary only makes the sandbox
-     stale (below). On Apple container the hash also includes the host source of every staged read-only file in mount
+     stale (below). Credential profiles (section 3.6) are not part of it: they are per session, not container
+     policy, and never appear in the `run` argv. On Apple container the hash also includes the host source of every staged read-only file in mount
      order (section 12.3), and staged binary sources are normalized on both engines. A sandbox started under an older
      policy would not enforce the current policy; with `--replace`, stop and remove it instead and continue as if
      absent (its other sessions end);
@@ -281,6 +282,7 @@ idle_timeout  = "10m"
 readonly      = []                  # extra read-only overlays (project-relative), on top of the built-in deny-list
 worktree_copy = []                  # worktree mode: untracked files/dirs copied from root into a new worktree
 env           = {}                  # extra env for sessions (reserved keys refused, see validation)
+profile       = "claude"            # keychain credential profile for sessions, see 3.6; "" for none
 mounts        = []                  # [{ src = "~/.kube/kind.yaml", dst = "~/.kube/config", ro = true }]
 caches        = ["go"]              # presets, see 3.5; volumes are per project
 resources     = { memory = "8g", cpus = 4, pids = 4096 }
@@ -339,6 +341,8 @@ Validation:
   var a cache preset sets (`GOMODCACHE`, `GOCACHE`, `npm_config_cache`, `PIP_CACHE_DIR`). Pass-through variables
   (`TERM`, `COLORTERM`, `LANG`, `ZELLIJ`) and anti-telemetry defaults are passed to sessions (section 4.3) but are
   not refused by config validation.
+- `profile` is `""` or a profile name (`[a-z0-9][a-z0-9-]{0,30}`); a project `profile = ""` disables a global one.
+  The profile's existence is checked when a session starts, not at load (section 3.6).
 - `allow_case_insensitive_fs` is global only; setting it in a project config is an error (macOS, section 12).
 - `resources.memory` must match a size like `8g` or `512m`; `resources.cpus` and `resources.pids` must be positive,
   and on macOS `resources.cpus` must be a whole number (Apple container's `--cpus` takes an integer).
@@ -422,7 +426,7 @@ Build output is streamed to the terminal. A failed build exits non-zero and neve
 - If the hash is missing or different:
   - TTY: show a unified diff against the snapshot (everything is new on first sight), print a summary of the
     security-relevant settings (`network`, `allow_cidrs`, `allow_domains`, `git`, `mounts`, `readonly`, `env`,
-    `worktree_copy`, the Containerfile, and the global-only `allow_case_insensitive_fs`) and ask `y/N`. On yes,
+    `worktree_copy`, `profile`, the Containerfile, and the global-only `allow_case_insensitive_fs`) and ask `y/N`. On yes,
     update the store.
   - No TTY: exit 1 with `untrusted sandbox config; run 'agent-sandbox trust'`.
 - The prompt needs a terminal on both stdin and stderr.
@@ -558,6 +562,66 @@ is shared between projects: a shared home would let an agent in project A plant 
   direct child of the project directory; paths outside or mismatched, a symlinked project directory (a symlink/
   not-a-directory error) and invalid metadata while the directory exists are still refused. Unknown directories or
   invalid metadata under the host volume store are still never removed.
+
+### 3.6 Credential profiles
+
+A credential profile is a named set of `KEY=VALUE` variables in the host keychain that a session gets as its
+environment. It is optional: `secrets.env` (section 3.2) keeps working, and a profile is the way to keep agent
+credentials out of plaintext files and out of the container's configuration.
+
+Storage (`internal/credstore`) uses `github.com/zalando/go-keyring`, which is pure Go on both hosts, so the binary
+stays `CGO_ENABLED=0`:
+
+- macOS: the login keychain through `/usr/bin/security`. A write sends `add-generic-password -U` to `security -i` on
+  stdin with the secret base64-encoded, so it never appears in argv; reads use `find-generic-password -w`, listing
+  parses `dump-keychain` (attributes only).
+- Linux: the Secret Service `login` collection over the D-Bus session bus (gnome-keyring, KWallet), items with the
+  attributes `service` and `username`. agent-sandbox refuses before calling the library unless godbus would find a
+  bus without autolaunching one: `DBUS_SESSION_BUS_ADDRESS` set to anything but an `autolaunch:` address, or a
+  `/run/user/<uid>/bus` socket. Otherwise the library would fail with an untyped error or run `dbus-launch`.
+
+Each profile is one item: service `agent-sandbox`, account the profile name (`[a-z0-9][a-z0-9-]{0,30}`), secret the
+JSON `{"version":1,"env":{...}}`, at most 2048 bytes (the macOS keychain limits service, account and password to about
+3000 bytes, and go-keyring base64-encodes the password). go-keyring takes no context and its Secret Service prompt
+wait has no deadline, so every call runs with a timeout (2 minutes, room for an unlock prompt) and honours
+cancellation. Every write is read back and compared, because `security -i` may not report a failed write. Keychain
+access goes only through the `credstore.Backend` interface; go-keyring's package-level mock is never used. Error
+messages never contain values.
+
+Keys follow the config `env` rules (`config.CheckEnvKey`, section 3.1): valid names, none of the reserved variables.
+Values must be non-empty and contain no NUL; they may contain newlines (a process environment is not line-based).
+
+Commands:
+
+- `login [PROFILE] [--preset claude|opencode] [-y]` creates or replaces a profile. A `PROFILE` named like a preset implies
+  it; `PROFILE` defaults to the preset's name. When stdin is a terminal it prompts for each preset variable (Enter
+  skips it) and then for any other variables, reading values without echo; the mode follows stdin alone, so a
+  redirected stderr sends the prompts to `/dev/tty` (and login refuses if that cannot be opened) instead of reading
+  the terminal as echoed `KEY=VALUE` lines; hidden input turns echo off itself (no reader goroutine touches the
+  terminal), after catching SIGINT, SIGQUIT, SIGTSTP, SIGTERM and SIGHUP, each of which aborts the login with the
+  terminal restored, so Ctrl-\ or Ctrl-Z cannot exit or suspend the process with echo off. Replacing an existing
+  profile needs confirmation, or `--yes`; when stdin is not a terminal it reads `KEY=VALUE` lines from stdin (blank
+  lines and `#` comments skipped, no prompts) and refuses to replace an existing profile without `--yes`.
+  A profile needs at least one variable.
+- `logout PROFILE` removes a profile; `profiles` lists names and variable names, never values.
+- Presets: `claude` asks for `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token` on the host) and
+  `ANTHROPIC_API_KEY`; `opencode` for `OPENCODE_API_KEY`, `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. Their endpoints
+  are in the default allowlist; other providers need `allow_domains`.
+
+Delivery. A session uses `--profile NAME`, else the config's `profile`; `--profile=""` runs one without a profile.
+The profile is read once per invocation, right after the approved config is loaded (the project config may name
+it, so after the trust check) and before any host state is created (runtime dir, worktree, baseline, images,
+container), so a missing profile or an unreachable keychain leaves nothing behind. `_init` cannot carry it: PID 1 does not start sessions, and each
+session is a separate `exec` that gets only the container's environment and its own `--env` flags. So the values go
+into the environment of the `podman exec` / `container exec` CLI process (`engine.Stdio.Env`), and the exec argv
+names only the keys as key-only `--env KEY`, which both engines resolve from their own environment, as for `TERM`
+(section 4.3). Inherited host variables of the same names are removed from that environment first
+(`engine.MergeEnv`), so a host value is never forwarded instead. Values are never written to a file by
+agent-sandbox, never in argv and never in the container's configuration (`inspect`), and PID 1 and the allowlist proxy
+never see them. Since the profile is per session it is not part of the `agent-sandbox.config` hash (section 2.4):
+editing or switching a profile takes effect in the next session, and sessions of one sandbox can use different
+profiles. Order: container environment (`secrets.env`), then config `env`, then the profile, then the wrapper's own
+variables (section 4.3).
 
 ## 4. Runtime
 
@@ -706,6 +770,7 @@ podman exec [-it] --user <uid>:<gid> --workdir <mapped cwd>
   --env TERM --env COLORTERM --env LANG --env ZELLIJ
   --env DISABLE_TELEMETRY=1 --env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   --env <config env, sorted by key>
+  --env <credential profile keys, sorted, key-only: values come from the exec CLI's environment, section 3.6>
   --env <cache env> [--env GIT_CONFIG_COUNT=... in worktree mode] [--env HTTP(S)_PROXY/NO_PROXY in allowlist mode]
   <container> <cmd...>
 ```
@@ -715,12 +780,15 @@ On macOS the same `--env` entries are passed to
 --uid U --gid G -- <cmd...>`; `HOME=<raw $HOME>` and the `GIT_CONFIG` `safe.directory=*` entries are appended to
 the session env there (section 12.3). `ZELLIJ` is passed so agents detect the multiplexer (Claude Code avoids DECSTBM
 scroll regions under zellij); it is a bare marker, the zellij socket is not mounted. Secret values are not part of
-exec argv; they reach the container environment at container start via `--env-file` (section 3.2).
+exec argv: `secrets.env` reaches the container environment at container start via `--env-file` (section 3.2), and a
+credential profile's values reach only its session through the exec CLI's environment, with key-only `--env KEY` in
+argv (section 3.6).
 
 Exec'd processes run as the host UID with no capabilities. `no-new-privileges` blocks setuid binaries and `sudo`.
-Wrapper-set env (`GIT_CONFIG_*`, cache vars, allowlist proxy) is passed after config `env`, and validation refuses
-those keys in config `env` (section 3.1); pass-through names and the anti-telemetry defaults are emitted before
-config `env` and are not reserved by validation.
+Wrapper-set env (`GIT_CONFIG_*`, cache vars, allowlist proxy) is passed after config `env` and the profile keys, and
+validation refuses those keys in config `env` and profiles (section 3.1); pass-through names and the anti-telemetry
+defaults are emitted before config `env` and are not reserved by validation. Profile keys come after config `env`,
+so a profile wins over it.
 
 On macOS, where the runtime has no `no-new-privileges` option and no user namespace, every session is started as
 `agent-sandbox _session --uid U --gid G -- CMD`: the wrapper passes the requested identities explicitly, and the shim
@@ -957,6 +1025,8 @@ Fail closed, and never fall back to less isolation.
 | mount source refused / reserved env key     | error naming the entry and the rule it hit                                      |
 | trust not approved                          | exit 1 with diff (TTY) or `run 'agent-sandbox trust'`                          |
 | secrets.env has the wrong mode/type         | refuse with chmod hint / not a regular file                                     |
+| profile missing / keychain unreachable      | refuse right after the trust check, before any host state is created; `agent-sandbox login NAME` / Secret Service or unlock hint |
+| keychain write not read back identically    | `login` fails; nothing reported as saved                                        |
 | image build fails                           | stream output, exit non-zero, running container untouched; Apple builder wedge names `container builder delete` |
 | `_init` cannot apply nftables               | init exits non-zero; wrapper prints logs + `modprobe nf_tables` hint, removes container |
 | no expected nameserver in resolv.conf       | init exits non-zero (same handling as above)                                    |
@@ -1024,6 +1094,7 @@ internal/app         # command wiring, run flow, platform host files (host_darwi
 internal/project     # root discovery, IDs, cwd mapping, project root/hostname checks
 internal/config      # TOML load/merge/validate, defaults (incl. allow_domains), mount validation
 internal/trust       # hash, snapshot, diff, prompt
+internal/credstore   # credential profiles in the host keychain (go-keyring), presets, timeouts (3.6)
 internal/image       # base (go:embed Containerfile per base) + project build, hashing, pruning
 internal/engine      # Engine interface, shared types, CLI runner, staged copies
 internal/podman      # podman implementation: thin CLI wrapper, --format json
@@ -1060,7 +1131,11 @@ internal/hostfs      # Darwin case probing, mount points, local mount points, sh
 - project root discovery (a `.git` dir, a `.git` file, none), ID hashing, cwd mapping;
 - config merging, validation and mount-source refusal (including symlink tricks, ancestors of the project root and
   data dir, `$XDG_RUNTIME_DIR`, rw dotfiles under `$HOME`), reserved `env` keys and env-name validation, secrets file
-  mode/type checks, cpus whole-number refusal on macOS, and on macOS case/firmlink path aliases;
+  mode/type checks, the `profile` key, cpus whole-number refusal on macOS, and on macOS case/firmlink path aliases;
+- credential profiles (section 3.6): name/env validation, record round-trip and read-back verification through an
+  in-memory `credstore.Backend`, listing without values, call timeouts and cancellation, the size limit, the D-Bus and
+  `security` availability checks, the login flows (presets, replace confirmation, stdin lines), `engine.MergeEnv`, and
+  that profile values reach only `Stdio.Env` while the exec argv names only the keys;
 - `.git/config` parsing: `core.hooksPath` (relative, absolute, via `[include]`, symlinked/`..` path handling), include
   targets inside the project, `extensions.refStorage`;
 - trust hashing (order, mode and content sensitivity) and the snapshot diff;
@@ -1090,6 +1165,11 @@ home/cache state, plus the case-sensitive APFS opt-in `.ENVRC`/`.GIT` siblings a
 refusals for deny-list/config/home overlays, and host-volume recovery/prune/cleanup through the CLI. Linux behaviour
 is additionally covered by the Linux goldens and unit tests when no Linux box is available.
 
+- credential profiles (`TestProfileEnv`, `TestAppleProfileEnv`; skipped without a reachable keychain): the value
+  round-trips exactly into a `--profile` session, a host variable of the same name is not forwarded instead, a session
+  without the profile lacks it, `inspect` does not contain it, an edited profile applies to the next session without
+  `--replace`, a missing profile fails before start, and on Linux podman's state database and container userdata no
+  longer hold it after the session;
 - `curl` to the host LAN IP, `host.containers.internal`, the pasta gateway, and a LAN resolver on port 53
   (restricted mode); DNS through pasta's resolver still works;
 - `curl https://example.com` (allowlist mode), while an allowed domain succeeds; an allowed test domain that
@@ -1130,6 +1210,14 @@ The README states these plainly:
 - The agent can read the tokens in `secrets.env`. In `open` and `restricted` modes it can send them anywhere. They are
   shared by all projects, so a leaked token is a leak for all of them. On both engines the values are part of the
   sandbox container's environment, visible on the host through `podman inspect`/`container inspect` as the user.
+- Credential profiles (section 3.6): the agent can read the values of its session's profile and, in `open` and
+  `restricted` modes, send them anywhere. Key names (never values) appear in the host exec argv. The values are in the
+  environment of the host `podman exec` / `container exec` process while the session runs (readable by the user and
+  root), and same-uid sessions of the sandbox can read a session's `/proc/<pid>/environ`. On Linux, podman may record
+  an exec session's configuration, including its environment, in its state under `~/.local/share/containers` while
+  the session runs. The keychain items are readable without a prompt by any process of the user: on macOS they are
+  created through `/usr/bin/security` and trust it, and on Linux the `login` collection is unlocked for the desktop
+  session.
 - `allowlist` reduces exfiltration but does not stop it: the agent can send data through an allowed API, for example
   with an attacker's API key.
 - `open` mode can reach the host through `host.containers.internal` (Linux) or the sandbox network's gateway
@@ -1379,8 +1467,9 @@ directory the new components stay root's.
 Sessions: `container exec -i [-t] --uid U --gid G --workdir W <--env ...>
 <container> /opt/agent-sandbox/bin/agent-sandbox _session --uid U --gid G -- CMD` uses the same session env as
 Linux (`TERM`/`COLORTERM`/`LANG`/`ZELLIJ` pass-through names, anti-telemetry defaults, config env sorted by key,
-then cache/GIT_CONFIG/proxy wrapper env); no secret names or values are passed on exec argv, since secrets reach the
-container environment at container start via `--env-file` (section 3.2). `HOME` is passed explicitly (Apple exec has
+credential profile keys as key-only `--env KEY`, then cache/GIT_CONFIG/proxy wrapper env); no secret values are
+passed on exec argv: `secrets.env` reaches the container environment at container start via `--env-file` (section
+3.2), and profile values reach `container exec` through its process environment (section 3.6). `HOME` is passed explicitly (Apple exec has
 no passwd entry for the host uid); `safe.directory=*` is added through `GIT_CONFIG_COUNT`/`KEY`/`VALUE` in both git
 modes because for about the first second after the sandbox starts the root of a virtiofs mount appears root-owned
 (0:0), and git refuses such a repository (verified; the first command of a fresh sandbox fails otherwise). Home and

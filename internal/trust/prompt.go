@@ -15,7 +15,8 @@ import (
 )
 
 // securityKeys are the config keys the trust prompt summarizes (spec 3.4).
-var securityKeys = []string{"network", "allow_cidrs", "allow_domains", "git", "mounts", "readonly", "env", "worktree_copy"}
+// profile names the host keychain credentials sessions get (spec 3.6).
+var securityKeys = []string{"network", "allow_cidrs", "allow_domains", "git", "mounts", "readonly", "env", "worktree_copy", "profile"}
 
 // Summary lists the security-relevant settings of the staged copy.
 func (c *Check) Summary() string {

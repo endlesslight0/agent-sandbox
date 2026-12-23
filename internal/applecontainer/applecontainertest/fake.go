@@ -25,6 +25,7 @@ type Fake struct {
 	mu         sync.Mutex
 	calls      [][]string
 	tailLimits []int
+	streamEnvs [][]string
 }
 
 var _ engine.Runner = (*Fake)(nil)
@@ -80,11 +81,21 @@ func (f *Fake) TailLimits() []int {
 
 // Stream implements engine.Runner; Out is written to stdio.Out.
 func (f *Fake) Stream(_ context.Context, s engine.Stdio, args ...string) (int, error) {
+	f.mu.Lock()
+	f.streamEnvs = append(f.streamEnvs, slices.Clone(s.Env))
+	f.mu.Unlock()
 	r := f.handle(args)
 	if s.Out != nil {
 		_, _ = io.WriteString(s.Out, r.Out)
 	}
 	return r.Code, r.Err
+}
+
+// StreamEnvs returns the Stdio.Env of every Stream call, in order.
+func (f *Fake) StreamEnvs() [][]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.streamEnvs)
 }
 
 // Calls returns all recorded calls.

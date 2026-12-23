@@ -13,6 +13,8 @@ import (
 	"k8c.io/agent-sandbox/internal/project"
 	"k8c.io/agent-sandbox/internal/sandbox"
 	"k8c.io/agent-sandbox/internal/selfbin"
+
+	"golang.org/x/sys/unix"
 )
 
 // newEngine picks podman on non-Apple hosts.
@@ -59,7 +61,7 @@ func (e *env) buildExecArgv(rs *runState, plan mounts.Plan, tree string, gitEnv 
 		GID:       rs.gid,
 		Workdir:   workdir(e.cwd, rs.proj.Root, tree),
 		TTY:       rs.tty,
-		Env:       sandbox.SessionEnv(rs.cfg.Env, sessionEnv(rs.cfg, plan, gitEnv)),
+		Env:       sandbox.SessionEnv(rs.cfg.Env, rs.profileKeys(), sessionEnv(rs.cfg, plan, gitEnv)),
 		Cmd:       rs.command,
 	}
 	return sandbox.ExecArgs(execIn)
@@ -79,3 +81,9 @@ func (e *env) ensureSandbox(ctx context.Context, rs *runState, replan func(conte
 	}
 	return sb, nil
 }
+
+// The termios ioctl requests for login's hidden input (noEcho).
+const (
+	ioctlGetTermios = unix.TCGETS
+	ioctlSetTermios = unix.TCSETS
+)

@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8c.io/agent-sandbox/internal/app"
 	"k8c.io/agent-sandbox/internal/image"
 	"k8c.io/agent-sandbox/internal/initd"
 	"k8c.io/agent-sandbox/internal/trust"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 type recorder struct {
@@ -55,6 +55,18 @@ func (r *recorder) cmds() commands {
 		},
 		prune: func(_ context.Context, o app.PruneOptions, _ io.Writer) error {
 			r.calls = append(r.calls, fmt.Sprintf("prune %+v scope=%d base=%v force=%v dry=%v yes=%v", o.Kinds, o.Scope, o.Base, o.Force, o.DryRun, o.Yes))
+			return r.err
+		},
+		login: func(_ context.Context, o app.LoginOptions, _ io.Writer) error {
+			r.calls = append(r.calls, fmt.Sprintf("login name=%s preset=%s yes=%v", o.Name, o.Preset, o.Yes))
+			return r.err
+		},
+		logout: func(_ context.Context, name string, _ io.Writer) error {
+			r.calls = append(r.calls, "logout "+name)
+			return r.err
+		},
+		profiles: func(context.Context, io.Writer) error {
+			r.calls = append(r.calls, "profiles")
 			return r.err
 		},
 		scaffold: func(_ context.Context, o app.InitOptions, _ io.Writer) error {
@@ -94,6 +106,8 @@ func TestArgs(t *testing.T) {
 		{[]string{"--replace"}, app.RunOptions{Name: "default", Replace: true}},
 		{[]string{"-n", "wt", "--git", "worktree"}, app.RunOptions{Name: "wt", Git: "worktree"}},
 		{[]string{"--git=ro", "--name=x"}, app.RunOptions{Name: "x", Git: "ro"}},
+		{[]string{"--profile", "claude", "--", "claude"}, app.RunOptions{Name: "default", Cmd: []string{"claude"}, Profile: "claude", ProfileSet: true}},
+		{[]string{"--profile="}, app.RunOptions{Name: "default", ProfileSet: true}},
 	}
 	for _, tt := range tests {
 		r := &recorder{}
@@ -196,6 +210,16 @@ func TestManagementCommands(t *testing.T) {
 		{[]string{"prune", "state", "--yes"}, "prune {Containers:false Volumes:false Images:false State:true} scope=0 base=false force=false dry=false yes=true", 0},
 		{[]string{"prune", "everything"}, "", 1},
 		{[]string{"prune", "all", "--orphaned", "--all-projects"}, "", 1},
+		{[]string{"login", "claude"}, "login name=claude preset= yes=false", 0},
+		{[]string{"login", "--preset", "opencode"}, "login name= preset=opencode yes=false", 0},
+		{[]string{"login", "work", "--preset=claude", "-y"}, "login name=work preset=claude yes=true", 0},
+		{[]string{"login", "ci", "--yes"}, "login name=ci preset= yes=true", 0},
+		{[]string{"login"}, "login name= preset= yes=false", 0},
+		{[]string{"login", "a", "b"}, "", 1},
+		{[]string{"logout", "claude"}, "logout claude", 0},
+		{[]string{"logout"}, "", 1},
+		{[]string{"profiles"}, "profiles", 0},
+		{[]string{"profiles", "x"}, "", 1},
 	} {
 		r := &recorder{}
 		var stderr bytes.Buffer
@@ -342,6 +366,10 @@ func TestSignalContextRouting(t *testing.T) {
 		{"worktree", "list"},
 		{"prune", "all"},
 		{"-n", "dev", "trust"},
+		{"login", "claude"},
+		{"logout", "claude"},
+		{"profiles"},
+		{"--profile", "x", "profiles"},
 	}
 	for _, args := range defaultSignals {
 		if usesSignalContext(args) {
@@ -354,6 +382,8 @@ func TestSignalContextRouting(t *testing.T) {
 		{"-n", "dev", "--", "claude"},
 		{"--", "_proxy"},
 		{"--strict", "-n", "x"},
+		{"--profile", "login"},
+		{"--profile", "claude", "--", "claude"},
 	}
 	for _, args := range mainRun {
 		if !usesSignalContext(args) {
