@@ -35,10 +35,17 @@ type CacheVolume struct {
 	EnvVar string // session env var pointing at Dst
 }
 
+// GoModSuffix and GoModCacheDst are the "go" preset's module cache volume,
+// which the allowlist-mode module download also writes.
+const (
+	GoModSuffix   = "go-mod"
+	GoModCacheDst = "/cache/go-mod"
+)
+
 // CachePresets maps the caches config values to their volumes (spec 3.5).
 var CachePresets = map[string][]CacheVolume{
 	"go": {
-		{Suffix: "go-mod", Dst: "/cache/go-mod", EnvVar: "GOMODCACHE"},
+		{Suffix: GoModSuffix, Dst: GoModCacheDst, EnvVar: "GOMODCACHE"},
 		{Suffix: "go-build", Dst: "/cache/go-build", EnvVar: "GOCACHE"},
 	},
 	"npm": {{Suffix: "npm", Dst: "/cache/npm", EnvVar: "npm_config_cache"}},
@@ -145,8 +152,13 @@ func (f *file) validate(path string, env Env, project bool) error {
 		errs = append(errs, fmt.Errorf("%s: %s: %s", path, key, fmt.Sprintf(format, a...)))
 	}
 
-	if project && f.AllowCaseInsensitiveFS != nil {
-		bad("allow_case_insensitive_fs", "is global only; a project cannot relax host protection")
+	if project {
+		if f.AllowCaseInsensitiveFS != nil {
+			bad("allow_case_insensitive_fs", "is global only; a project cannot relax host protection")
+		}
+		if f.ProjectsDir != nil {
+			bad("projects_dir", "is global only")
+		}
 	}
 
 	for key, v := range map[string]*string{"git_user_name": f.GitUserName, "git_user_email": f.GitUserEmail} {
@@ -216,6 +228,12 @@ func (f *file) validate(path string, env Env, project bool) error {
 		}
 		if r.PIDs != nil && *r.PIDs <= 0 {
 			bad("resources.pids", "must be positive")
+		}
+	}
+
+	if f.ProjectsDir != nil {
+		if d := *f.ProjectsDir; !filepath.IsAbs(d) || filepath.Clean(d) != d {
+			bad("projects_dir", "%q must be a clean absolute path", d)
 		}
 	}
 	for i, m := range f.Mounts {

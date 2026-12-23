@@ -24,13 +24,41 @@ var DefaultAllowDomains = []string{
 	"models.dev",
 }
 
-// AllowDomainsWithDefaults returns the defaults plus the configured domains.
+// CacheAllowDomains are allowed in allowlist mode for each configured cache
+// preset: the package registry the cache is for. Only dedicated hosts: large
+// Go module and toolchain zips redirect to storage.googleapis.com, which is
+// not added, as anyone can create a bucket there.
+var CacheAllowDomains = map[string][]string{
+	"go":  {"proxy.golang.org", "sum.golang.org"},
+	"npm": {"registry.npmjs.org"},
+	"pip": {"pypi.org", "files.pythonhosted.org"},
+}
+
+// CacheDomains returns the hosts the given cache presets allow, in order.
+func CacheDomains(caches []string) []string {
+	var out []string
+	for _, c := range caches {
+		for _, d := range CacheAllowDomains[c] {
+			if !slices.Contains(out, d) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// AllowDomainsWithDefaults returns the defaults, the hosts of the configured
+// caches and the configured domains.
 func (c Config) AllowDomainsWithDefaults() []string {
 	out := slices.Clone(DefaultAllowDomains)
-	for _, d := range c.AllowDomains {
+	for _, d := range append(CacheDomains(c.Caches), c.AllowDomains...) {
 		if !slices.Contains(out, d) {
 			out = append(out, d)
 		}
 	}
 	return out
 }
+
+// ValidDomain reports whether d is a lowercase domain or *.domain, the form
+// allow_domains accepts.
+func ValidDomain(d string) bool { return domainRE.MatchString(d) }

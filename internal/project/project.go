@@ -108,17 +108,30 @@ func CheckRoot(root, home string, protected []string) error {
 	return checkRoot(root, home, protected, runtime.GOOS)
 }
 
+// CheckMountChars refuses a path a project root cannot have because the
+// engine's mount syntax cannot express it: ':' or ',' everywhere, '=' on
+// macOS. CheckRoot applies it to the root; the clone offer applies it to the
+// target directory first, so it never leaves a clone a run would refuse.
+func CheckMountChars(p string) error { return checkMountChars(p, runtime.GOOS) }
+
+func checkMountChars(p, goos string) error {
+	bad := fspath.MountPathBadChars(p, goos)
+	if strings.ContainsAny(bad, ":,") {
+		return fmt.Errorf("%s contains ':' or ',', which podman mount syntax cannot express", p)
+	}
+	if strings.Contains(bad, "=") {
+		return fmt.Errorf("%s contains '=', which Apple container's --mount syntax cannot express", p)
+	}
+	return nil
+}
+
 // checkRoot is CheckRoot for the host platform goos, which selects the
 // mount-syntax rules and the macOS /.vol alias check.
 func checkRoot(root, home string, protected []string, goos string) error {
 	root = fspath.Canonical(root)
 	home = fspath.Canonical(home)
-	bad := fspath.MountPathBadChars(root, goos)
-	if strings.ContainsAny(bad, ":,") {
-		return fmt.Errorf("project root %s contains ':' or ',', which podman mount syntax cannot express", root)
-	}
-	if strings.Contains(bad, "=") {
-		return fmt.Errorf("project root %s contains '=', which Apple container's --mount syntax cannot express", root)
+	if err := checkMountChars(root, goos); err != nil {
+		return fmt.Errorf("project root %w", err)
 	}
 	if goos == "darwin" && fspath.IsVolAlias(root) {
 		return fmt.Errorf("project root %s is a /.vol alias, which cannot be checked against the protected paths", root)

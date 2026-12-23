@@ -11,10 +11,10 @@ import (
 func TestCheckCaseSensitive(t *testing.T) {
 	detect := func(p string) (bool, error) { return !strings.HasPrefix(p, "/vol/ci"), nil }
 	dirs := []string{"/vol/cs/proj", "/vol/other"}
-	if err := CheckCaseSensitive(dirs, false, detect); err != nil {
-		t.Errorf("case-sensitive volumes: %v", err)
+	if detected, err := CheckCaseSensitive(dirs, false, detect); err != nil || detected {
+		t.Errorf("case-sensitive volumes: %v, %v", detected, err)
 	}
-	err := CheckCaseSensitive([]string{"/vol/cs/proj", "/vol/ci/proj"}, false, detect)
+	_, err := CheckCaseSensitive([]string{"/vol/cs/proj", "/vol/ci/proj"}, false, detect)
 	if err == nil {
 		t.Fatal("case-insensitive volume accepted without the opt-in")
 	}
@@ -23,10 +23,13 @@ func TestCheckCaseSensitive(t *testing.T) {
 			t.Errorf("error lacks %q: %v", want, err)
 		}
 	}
-	if err := CheckCaseSensitive([]string{"/vol/ci/proj"}, true, detect); err != nil {
-		t.Errorf("with the opt-in: %v", err)
+	if detected, err := CheckCaseSensitive([]string{"/vol/ci/proj"}, true, detect); err != nil || !detected {
+		t.Errorf("with the opt-in: %v, %v; want detected", detected, err)
 	}
-	if err := CheckCaseSensitive([]string{"/vol/ci/proj"}, false, func(string) (bool, error) {
+	if detected, err := CheckCaseSensitive([]string{"/vol/cs/proj"}, true, detect); err != nil || detected {
+		t.Errorf("with the opt-in on a case-sensitive volume: %v, %v; want not detected", detected, err)
+	}
+	if _, err := CheckCaseSensitive([]string{"/vol/ci/proj"}, false, func(string) (bool, error) {
 		return false, errors.New("probe failed")
 	}); err == nil || !strings.Contains(err.Error(), "probe failed") {
 		t.Errorf("detect error swallowed: %v", err)

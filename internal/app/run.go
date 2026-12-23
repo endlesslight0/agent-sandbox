@@ -803,10 +803,11 @@ func projectCaseDirsFor(root, gitDir string, ok bool) []string {
 // case-sensitive volume the opt-in still enables the case-folded scan and
 // protected-file baseline (spec 7).
 func checkCaseGate(cfg config.Config, dirs []string, detect func(string) (bool, error)) (bool, error) {
-	if err := fspath.CheckCaseSensitive(caseDirs(cfg, dirs), cfg.AllowCaseInsensitiveFS, detect); err != nil {
+	detected, err := fspath.CheckCaseSensitive(caseDirs(cfg, dirs), cfg.AllowCaseInsensitiveFS, detect)
+	if err != nil {
 		return false, err
 	}
-	return cfg.AllowCaseInsensitiveFS, nil
+	return cfg.AllowCaseInsensitiveFS || detected, nil
 }
 
 func (e *env) caseGate(cfg config.Config, dirs []string) (bool, error) {

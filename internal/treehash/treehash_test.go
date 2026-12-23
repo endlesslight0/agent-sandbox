@@ -82,3 +82,16 @@ func TestDirMissing(t *testing.T) {
 		t.Error("expected error for missing dir")
 	}
 }
+
+// File hashes an in-memory one-file tree exactly like Dir hashes it on disk.
+func TestFileMatchesDirOfOneFile(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "Containerfile"), "FROM x\n", 0o644)
+	want, err := Dir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := File("Containerfile", []byte("FROM x\n"), 0o644); got != want {
+		t.Errorf("File = %s, Dir = %s", got, want)
+	}
+}

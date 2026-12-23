@@ -86,6 +86,36 @@ func TestBaseContextEmbedded(t *testing.T) {
 	}
 }
 
+// BaseTagFor is the one read-only tag computation (doctor and setup): it
+// must name the tag EnsureBase builds, from the staged context, for the
+// embedded Containerfile and an override alike.
+func TestBaseTagForMatchesTheStagedContext(t *testing.T) {
+	root := t.TempDir()
+	override := filepath.Join(root, "debian")
+	if err := os.Mkdir(override, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"Containerfile": "FROM x\n", "extra.sh": "echo\n"} {
+		if err := os.WriteFile(filepath.Join(override, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, base := range []string{"fedora:45", "debian:12"} {
+		dir, cleanup, err := BaseContext(base, root, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		staged, err := BaseTag(dir)
+		cleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := BaseTagFor(base, root); err != nil || got != staged {
+			t.Errorf("%s: BaseTagFor = %q, %v; the staged context's tag is %q", base, got, err, staged)
+		}
+	}
+}
+
 func TestBaseContextOverride(t *testing.T) {
 	root := t.TempDir()
 	override := filepath.Join(root, "debian")

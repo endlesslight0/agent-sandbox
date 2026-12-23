@@ -158,6 +158,25 @@ func TestCheckRoot(t *testing.T) {
 	}
 }
 
+func TestCheckMountChars(t *testing.T) {
+	base := tempReal(t)
+	for _, p := range []string{filepath.Join(base, "a:b"), filepath.Join(base, "a,b")} {
+		if err := CheckMountChars(p); err == nil || !strings.Contains(err.Error(), "':'") || !strings.Contains(err.Error(), "','") {
+			t.Errorf("CheckMountChars(%q) = %v, want ':' and ',' refusal", p, err)
+		}
+	}
+	if err := CheckMountChars(filepath.Join(base, "ok")); err != nil {
+		t.Errorf("CheckMountChars(ok) = %v", err)
+	}
+	eq := filepath.Join(base, "a=b")
+	if err := checkMountChars(eq, "darwin"); err == nil || !strings.Contains(err.Error(), "'='") {
+		t.Errorf("darwin checkMountChars(%q) = %v, want '=' refusal", eq, err)
+	}
+	if err := checkMountChars(eq, "linux"); err != nil {
+		t.Errorf("linux checkMountChars(%q) = %v", eq, err)
+	}
+}
+
 // The mount-syntax check follows the host platform: '=' is refused only for
 // macOS.
 func TestCheckRootEqualsFollowsHostOS(t *testing.T) {

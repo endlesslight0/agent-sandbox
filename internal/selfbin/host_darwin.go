@@ -21,3 +21,13 @@ func HashForHost(_ string) (string, error) {
 	}
 	return HashBytes(b), nil
 }
+
+// checkGuestStatic checks the embedded linux/arm64 guest binary. Without
+// one there is nothing to check: staging refuses with the 'make build' hint.
+func checkGuestStatic() error {
+	b, err := LinuxBinary()
+	if err != nil {
+		return nil
+	}
+	return checkStaticBytes(b)
+}

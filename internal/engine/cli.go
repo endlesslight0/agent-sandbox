@@ -34,7 +34,7 @@ func (c CLI) bin() string {
 // Output implements Runner.
 func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	killGroupOnCancel(cmd)
+	KillGroupOnCancel(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -49,7 +49,7 @@ func (c CLI) Output(ctx context.Context, args ...string) ([]byte, error) {
 // command prints.
 func (c CLI) OutputTail(ctx context.Context, max int, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, c.bin(), args...)
-	killGroupOnCancel(cmd)
+	KillGroupOnCancel(cmd)
 	stdout, stderr := &TailBuffer{Max: max}, &TailBuffer{Max: max}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
@@ -153,14 +153,14 @@ func (c CLI) Stream(ctx context.Context, s Stdio, args ...string) (int, error) {
 	return 0, nil
 }
 
-// killGroupOnCancel makes a cancelled Output kill the CLI's whole process
+// KillGroupOnCancel makes a cancelled Output kill the CLI's whole process
 // group: the engine CLI can run the real work in a child of its own (a shell
 // wrapper), and exec kills only the direct child, while a grandchild holding
 // stdout open would keep Wait blocked past the context. WaitDelay bounds the
 // wait for I/O too, so an escaped process cannot block it forever. Not for
 // Stream: an interactive session must stay in the terminal's foreground
 // process group to receive Ctrl-C.
-func killGroupOnCancel(cmd *exec.Cmd) {
+func KillGroupOnCancel(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return killGroup(cmd.Process) }
 	cmd.WaitDelay = time.Second

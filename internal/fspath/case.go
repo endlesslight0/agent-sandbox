@@ -14,19 +14,24 @@ import (
 // bypass exists under podman machine). Directories are safe.
 //
 // detect is injected so the decision is testable everywhere; the app passes
-// CaseSensitive.
-func CheckCaseSensitive(dirs []string, allow bool, detect func(string) (bool, error)) error {
+// CaseSensitive. Each dir is probed once; detected reports whether any of
+// them is on a case-insensitive filesystem (only possible with allow).
+func CheckCaseSensitive(dirs []string, allow bool, detect func(string) (bool, error)) (detected bool, err error) {
 	for _, dir := range dirs {
 		cs, err := detect(dir)
 		if err != nil {
-			return fmt.Errorf("checking whether %s is on a case-sensitive filesystem: %w", dir, err)
+			return false, fmt.Errorf("checking whether %s is on a case-sensitive filesystem: %w", dir, err)
 		}
-		if cs || allow {
+		if cs {
 			continue
 		}
-		return fmt.Errorf("%s is on a case-insensitive filesystem: writing .ENVRC can modify the read-only-protected .envrc on the host, and the agent can plant code the host later runs. Move the project to a case-sensitive volume (diskutil apfs addVolume <container-disk> \"Case-sensitive APFS\" Code) or set allow_case_insensitive_fs = true in the global config to detect such changes after each session instead of preventing them", dir)
+		if allow {
+			detected = true
+			continue
+		}
+		return false, fmt.Errorf("%s is on a case-insensitive filesystem: writing .ENVRC can modify the read-only-protected .envrc on the host, and the agent can plant code the host later runs. Move the project to a case-sensitive volume (diskutil apfs addVolume <container-disk> \"Case-sensitive APFS\" Code) or set allow_case_insensitive_fs = true in the global config to detect such changes after each session instead of preventing them", dir)
 	}
-	return nil
+	return detected, nil
 }
 
 // WalkCase resolves components below base using their exact on-disk spelling

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -33,22 +34,23 @@ func Dir(root string) (string, error) {
 			return err
 		}
 		mode := info.Mode()
-		fmt.Fprintf(h, "%s\x00%o\x00", filepath.ToSlash(rel), uint32(mode))
+		name := filepath.ToSlash(rel)
 		switch {
 		case mode.IsRegular():
 			b, err := os.ReadFile(p)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(h, "%d\x00", len(b))
-			h.Write(b)
+			hashFileEntry(h, name, b, mode)
 		case mode&fs.ModeSymlink != 0:
 			target, err := os.Readlink(p)
 			if err != nil {
 				return err
 			}
+			hashMode(h, name, mode)
 			fmt.Fprintf(h, "%d\x00%s", len(target), target)
 		case mode.IsDir():
+			hashMode(h, name, mode)
 		default:
 			return fmt.Errorf("%s: unsupported file type %s", p, mode.Type())
 		}
@@ -58,4 +60,22 @@ func Dir(root string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// File returns the hash Dir would return for a directory holding one regular
+// file called name, so callers can hash an in-memory tree.
+func File(name string, content []byte, mode fs.FileMode) string {
+	h := sha256.New()
+	hashFileEntry(h, name, content, mode)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashMode(w io.Writer, name string, mode fs.FileMode) {
+	fmt.Fprintf(w, "%s\x00%o\x00", name, uint32(mode))
+}
+
+func hashFileEntry(w io.Writer, name string, content []byte, mode fs.FileMode) {
+	hashMode(w, name, mode)
+	fmt.Fprintf(w, "%d\x00", len(content))
+	_, _ = w.Write(content)
 }

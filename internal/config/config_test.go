@@ -206,7 +206,7 @@ func TestAllowDomainsWithDefaults(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 	for _, d := range DefaultAllowDomains {
-		if !domainRE.MatchString(d) {
+		if !ValidDomain(d) {
 			t.Errorf("default %q is not a valid allow_domains entry", d)
 		}
 	}
@@ -239,6 +239,56 @@ func TestCheckEnvKey(t *testing.T) {
 		if err := CheckEnvKey(k); err == nil {
 			t.Errorf("CheckEnvKey(%q) = nil", k)
 		}
+	}
+}
+
+func TestCacheDomains(t *testing.T) {
+	if CachePresets["go"][0].Suffix != GoModSuffix || CachePresets["go"][0].Dst != GoModCacheDst {
+		t.Errorf("go preset = %+v, want suffix %q and dst %q", CachePresets["go"][0], GoModSuffix, GoModCacheDst)
+	}
+	if got, want := CacheDomains([]string{"pip", "go", "unknown", "go"}), []string{
+		"pypi.org", "files.pythonhosted.org", "proxy.golang.org", "sum.golang.org",
+	}; !slices.Equal(got, want) {
+		t.Errorf("CacheDomains = %q, want %q", got, want)
+	}
+	c := Config{Caches: []string{"npm"}, AllowDomains: []string{"example.com"}}
+	got := c.AllowDomainsWithDefaults()
+	for _, want := range []string{"registry.npmjs.org", "example.com", "api.anthropic.com"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("AllowDomainsWithDefaults = %q, missing %q", got, want)
+		}
+	}
+	if len(got) != len(DefaultAllowDomains)+2 {
+		t.Errorf("AllowDomainsWithDefaults = %q, want no duplicates", got)
+	}
+}
+
+func TestValidDomain(t *testing.T) {
+	for _, d := range []string{"example.com", "*.example.com", "localhost"} {
+		if !ValidDomain(d) {
+			t.Errorf("ValidDomain(%q) = false", d)
+		}
+	}
+	for _, d := range []string{"Example.com", "a b", "", "example.com/path"} {
+		if ValidDomain(d) {
+			t.Errorf("ValidDomain(%q) = true", d)
+		}
+	}
+}
+
+// projects_dir stays global while the project overrides profile; both keys
+// load together.
+func TestLoadProfileWithProjectsDir(t *testing.T) {
+	c, err := load(t, "profile = \"claude\"\nprojects_dir = \"/Volumes/cs\"\n", `profile = "work"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Profile != "work" || c.ProjectsDir != "/Volumes/cs" {
+		t.Errorf("profile %q, projects_dir %q; want work, /Volumes/cs", c.Profile, c.ProjectsDir)
+	}
+	_, err = load(t, "", "profile = \"work\"\nprojects_dir = \"/Volumes/cs\"\n")
+	if err == nil || !strings.Contains(err.Error(), "projects_dir: is global only") {
+		t.Errorf("project projects_dir = %v, want the global-only refusal", err)
 	}
 }
 
@@ -285,5 +335,53 @@ func TestValidateRefusesFractionalCPUsDarwin(t *testing.T) {
 	}
 	if _, err := load(t, "", `resources = { cpus = 2 }`); err != nil {
 		t.Errorf("integer cpus: %v", err)
+	}
+}
+
+// projects_dir must be a clean absolute path and is global only.
+func TestValidateProjectsDir(t *testing.T) {
+	for _, tc := range []struct{ name, global, project, want string }{
+		{"relative projects dir", `projects_dir = "rel/dir"`, "", "projects_dir"},
+		{"unclean projects dir", `projects_dir = "/a/../b"`, "", "projects_dir"},
+		{"absolute projects dir", `projects_dir = "/Volumes/cs"`, "", ""},
+		{"projects dir in project", "", `projects_dir = "/Volumes/cs"`, "global only"},
+	} {
+		_, err := load(t, tc.global, tc.project)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %s", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestQuoteStrings(t *testing.T) {
+	if got := QuoteStrings([]string{"go", `a"b`}); got != `"go", "a\"b"` {
+		t.Errorf("QuoteStrings = %s", got)
+	}
+	if got := QuoteStrings(nil); got != "" {
+		t.Errorf("QuoteStrings(nil) = %q", got)
+	}
+}
+
+// Every global-only key is refused by the validation layer itself, so a
+// caller validating without Load gets the same rule.
+func TestValidateRefusesGlobalOnlyKeysInProject(t *testing.T) {
+	for key, line := range map[string]string{
+		"allow_case_insensitive_fs": `allow_case_insensitive_fs = true`,
+		"projects_dir":              `projects_dir = "/Volumes/cs"`,
+	} {
+		p := filepath.Join(t.TempDir(), "project.toml")
+		writeFile(t, p, line+"\n")
+		f, err := decodeFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.validate(p, Env{}, true)
+		if err == nil || !strings.Contains(err.Error(), key+": is global only") {
+			t.Errorf("%s in a project: validate = %v", key, err)
+		}
 	}
 }

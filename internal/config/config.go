@@ -14,6 +14,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -55,8 +56,11 @@ type Config struct {
 	// read-only-protected file. Changes are then detected after the session
 	// instead of prevented. Global only.
 	AllowCaseInsensitiveFS bool
-	GitUserName            string // worktree mode commit identity; "" means agent-sandbox (<name>)
-	GitUserEmail           string // "" means agent-sandbox@localhost
+	// ProjectsDir is where agent-sandbox offers to clone a project that is
+	// on a case-insensitive volume. Global only.
+	ProjectsDir  string
+	GitUserName  string // worktree mode commit identity; "" means agent-sandbox (<name>)
+	GitUserEmail string // "" means agent-sandbox@localhost
 	// Profile is the keychain credential profile whose env sessions get
 	// (spec 3.6); "" means none. The --profile flag overrides it.
 	Profile string
@@ -142,6 +146,7 @@ type file struct {
 	// AllowCaseInsensitiveFS is global only: validate rejects it in a project
 	// file because a project may not relax host protection.
 	AllowCaseInsensitiveFS *bool   `toml:"allow_case_insensitive_fs"`
+	ProjectsDir            *string `toml:"projects_dir"`
 	GitUserName            *string `toml:"git_user_name"`
 	GitUserEmail           *string `toml:"git_user_email"`
 	Profile                *string `toml:"profile"`
@@ -224,6 +229,9 @@ func (c *Config) apply(f *file) {
 	if f.AllowCaseInsensitiveFS != nil {
 		c.AllowCaseInsensitiveFS = *f.AllowCaseInsensitiveFS
 	}
+	if f.ProjectsDir != nil {
+		c.ProjectsDir = *f.ProjectsDir
+	}
 	if f.GitUserName != nil {
 		c.GitUserName = *f.GitUserName
 	}
@@ -265,4 +273,15 @@ func appendUnique[T comparable](dst []T, src ...T) []T {
 		}
 	}
 	return dst
+}
+
+// QuoteStrings renders strings as the comma-separated items of a TOML-style
+// list (without the brackets), for the files init scaffolds and the trust
+// prompt.
+func QuoteStrings(vs []string) string {
+	quoted := make([]string, len(vs))
+	for i, v := range vs {
+		quoted[i] = strconv.Quote(v)
+	}
+	return strings.Join(quoted, ", ")
 }
